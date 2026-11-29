@@ -28,6 +28,7 @@ import { ensureDocumentSearch, registerDocumentSearchFunctions } from './documen
 import { ensureTopicEmbeddingSchema } from './topicEmbeddings.js';
 import { migrateLegacyAnalytics } from './legacyAnalyticsMigration.js';
 import { stringArray } from './kinds/topic/topic.js';
+import { isFlowKind, prepareFlowDocument, guardFlowDeletion, migrateFlowDocuments, reconcileFlowDocumentWrite } from './flowDocuments.js';
 export interface DocumentChange {
   id: string;
   kind: string;
@@ -52,6 +53,8 @@ export interface DocumentEnvelope {
 
 export interface CreateDocumentInput {
   kind: string;
+  /** Internal stable-ID import/controller path; not exposed by generic MCP create. */
+  id?: string;
   labels?: Record<string, string>;
   spec?: Record<string, unknown>;
   /** Optional initial status (controller-owned). Defaults to `{}`. */
@@ -86,6 +89,8 @@ export interface GetDocumentInput {
 
 export interface UpdateDocumentInput {
   id: string;
+  /** Internal reviewed Gmail receipt/routing migration, never an authored CRUD option. */
+  reviewedFlowTopologyMigration?: boolean;
   /** The resource_version the caller believes is current (CAS guard). */
   expectedResourceVersion: number;
   /**
@@ -368,6 +373,7 @@ export function openStore(dbFilePath: string): Store {
     migrateAgentMessages(db);
     migrateResourceIds(db);
     migrateLegacyAnalytics(db);
+    migrateFlowDocuments(db);
     ensureHostTaskSchema(db);
     ensureDocumentSearch(db);
     ensureTopicEmbeddingSchema(db);
@@ -519,6 +525,10 @@ export function openStore(dbFilePath: string): Store {
   }
 
   function createDocument(input: CreateDocumentInput): DocumentEnvelope {
+    if (isFlowKind(input.kind)) {
+      input = { ...input, ...prepareFlowDocument(db, input.kind, input.spec ?? {}, input.status) };
+    }
+    if (input.id !== undefined && !isFlowKind(input.kind)) throw new Error('Stable-ID creation is reserved for flow configuration imports.');
     if (input.kind === 'Workstream' && input.spec?.title === 'Inbox' && input.spec.pinned === false) {
       throw new Error('Inbox is always pinned.');
     }
@@ -569,7 +579,7 @@ export function openStore(dbFilePath: string): Store {
       }
     }
     const now = nowSeconds();
-    const id = randomUUID();
+    const id = input.id ?? randomUUID();
     const labels = input.labels ?? {};
     const spec = input.spec ?? {};
     const status = input.status ?? {};
@@ -579,7 +589,7 @@ export function openStore(dbFilePath: string): Store {
 
     // BEGIN IMMEDIATE so the version bump + insert are one atomic unit and take
     // the write lock up front (single-writer model).
-    db.exec('BEGIN IMMEDIATE');
+    db.exec('SAVEPOINT document_create');
     let resourceVersion: number;
     try {
       db.prepare(
@@ -597,9 +607,9 @@ export function openStore(dbFilePath: string): Store {
       ).run(id, input.kind, labelsJson, specJson, statusJson,
         input.kind === AGENT_KIND ? normalizeAgentName(String(spec.name)) : null, now, now, resourceVersion);
 
-      db.exec('COMMIT');
+      db.exec('RELEASE document_create');
     } catch (err) {
-      db.exec('ROLLBACK');
+      db.exec('ROLLBACK TO document_create; RELEASE document_create');
       throw err;
     }
 
@@ -697,6 +707,9 @@ export function openStore(dbFilePath: string): Store {
 
   function updateDocument(input: UpdateDocumentInput, validatePreconditions?: () => void): DocumentEnvelope {
     const existing = getDocument({ id: input.id });
+    if (existing && isFlowKind(existing.kind)) {
+      input = { ...input, ...prepareFlowDocument(db, existing.kind, input.spec, input.status, existing, input.reviewedFlowTopologyMigration) };
+    }
     input = { ...input, spec: normalizeTopicAssignment(existing, input.spec) };
     if (existing?.kind === 'Workstream' && existing.spec.title === 'Inbox') {
       if (input.spec.title !== 'Inbox') throw new Error('The Inbox workstream cannot be renamed.');
@@ -719,7 +732,7 @@ export function openStore(dbFilePath: string): Store {
 
     // BEGIN IMMEDIATE so the version bump + conditional update are one atomic
     // unit under the write lock (single-writer model).
-    db.exec('BEGIN IMMEDIATE');
+    db.exec('SAVEPOINT document_update');
     try {
       validatePreconditions?.();
       db.prepare(
@@ -760,7 +773,7 @@ export function openStore(dbFilePath: string): Store {
         const live = db
           .prepare('SELECT resource_version FROM resources WHERE id = ? AND deleted_at IS NULL')
           .get(input.id) as unknown as { resource_version: number } | undefined;
-        db.exec('ROLLBACK');
+        db.exec('ROLLBACK TO document_update; RELEASE document_update');
         if (!live) {
           throw new NotFoundError(input.id);
         }
@@ -770,14 +783,15 @@ export function openStore(dbFilePath: string): Store {
       const updated = db
         .prepare('SELECT * FROM resources WHERE id = ?')
         .get(input.id) as unknown as ResourceRow;
-      db.exec('COMMIT');
+      const reconciled = reconcileFlowDocumentWrite(db, existing, rowToEnvelope(updated));
+      db.exec('RELEASE document_update');
       const document = rowToEnvelope(updated);
-      notifyDocumentsChanged([document]);
+      notifyDocumentsChanged([document, ...reconciled.map(id => getDocument({ id })!)]);
       return document;
     } catch (err) {
       // ConflictError/NotFoundError already rolled back above; guard the rest.
       if (!(err instanceof ConflictError) && !(err instanceof NotFoundError)) {
-        db.exec('ROLLBACK');
+        db.exec('ROLLBACK TO document_update; RELEASE document_update');
       }
       throw err;
     }
@@ -791,9 +805,13 @@ export function openStore(dbFilePath: string): Store {
     db.exec('BEGIN IMMEDIATE');
     try {
       const updated: DocumentEnvelope[] = [];
+      const reconciledDocuments: DocumentEnvelope[] = [];
       for (const requested of inputs) {
         let input = requested;
         const document = getDocument({ id: input.id });
+        if (document && isFlowKind(document.kind)) {
+          input = { ...input, ...prepareFlowDocument(db, document.kind, input.spec, input.status, document) };
+        }
         input = { ...input, spec: normalizeTopicAssignment(document, input.spec) };
         if (document?.kind === AGENT_KIND) input.spec = validateAgent(input.spec, input.id);
         if (document?.kind === AGENT_MESSAGE_KIND) {
@@ -836,10 +854,12 @@ export function openStore(dbFilePath: string): Store {
           throw new ConflictError(input.id, input.expectedResourceVersion, live.resource_version);
         }
         const row = db.prepare('SELECT * FROM resources WHERE id = ?').get(input.id) as unknown as ResourceRow;
+        const reconciled = reconcileFlowDocumentWrite(db, document, rowToEnvelope(row));
         updated.push(rowToEnvelope(row));
+        reconciledDocuments.push(...reconciled.map(id => getDocument({ id })!));
       }
       db.exec('COMMIT');
-      notifyDocumentsChanged(updated);
+      notifyDocumentsChanged([...updated, ...reconciledDocuments]);
       return updated;
     } catch (error) {
       db.exec('ROLLBACK');
@@ -850,6 +870,7 @@ export function openStore(dbFilePath: string): Store {
   function deleteDocument(input: DeleteDocumentInput): DocumentEnvelope {
     if (input.id === SYSTEM_IMPORT_AGENT_ID) throw new Error('The System Import agent cannot be deleted.');
     const target = getDocument({ id: input.id });
+    if (target) guardFlowDeletion(db, target);
     if (target?.kind === AGENT_MESSAGE_KIND) validateMessage(target.spec, input.id);
     guardMessageReferences(input.id);
     const now = nowSeconds();
@@ -919,6 +940,7 @@ export function openStore(dbFilePath: string): Store {
 
   function restoreDocument(input: RestoreDocumentInput): DocumentEnvelope {
     const deleted = getDocument({ id: input.id, includeDeleted: true });
+    if (deleted && isFlowKind(deleted.kind)) prepareFlowDocument(db, deleted.kind, deleted.spec, deleted.status, deleted);
     if (deleted?.kind === AGENT_KIND) validateAgent(deleted.spec, input.id);
     const restoredSpec = deleted?.kind === AGENT_MESSAGE_KIND ? validateMessage(deleted.spec, input.id, true) : null;
     const now = nowSeconds();

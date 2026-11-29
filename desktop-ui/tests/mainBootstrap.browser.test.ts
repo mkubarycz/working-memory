@@ -121,3 +121,110 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each(cases)(
     }
   }, 20000,
 );
+
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
+  { name: 'close', maximized: false, unmaximize: false },
+  { name: 'quit', maximized: false, unmaximize: false },
+  { name: 'quit maximized', maximized: true, unmaximize: false },
+  { name: 'close after unmaximize', maximized: false, unmaximize: true },
+  { name: 'close spanning monitors', maximized: false, unmaximize: false },
+])('retains exact native window geometry across $name and relaunch', async (fixture, context) => {
+  const executable: unknown = createRequire(import.meta.url)('electron');
+  if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
+  const directory = await mkdtemp(join(tmpdir(), 'wm-native-window-state-'));
+  try {
+    const entry = join(directory, 'fixture.ts'), launcher = join(directory, 'fixture.cjs');
+    const stateModule = fileURLToPath(new URL('../src/main/windowState.ts', import.meta.url));
+    await writeFile(entry, `
+      import { app, BrowserWindow, screen } from 'electron';
+      import { readFileSync, writeFileSync } from 'node:fs';
+      import assert from 'node:assert/strict';
+      import { readWindowBounds, resolveWindowBounds, trackWindowState } from ${JSON.stringify(stateModule)};
+      app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+      const stateFile = ${JSON.stringify(join(directory, 'window-state.json'))};
+      const expectedFile = ${JSON.stringify(join(directory, 'expected.json'))};
+      const pause = () => new Promise(resolve => setTimeout(resolve, 350));
+      const guard = setTimeout(() => app.exit(98), 7000);
+      app.whenReady().then(async () => {
+        const primary = screen.getPrimaryDisplay();
+        const displays = screen.getAllDisplays().map(display => ({
+          workArea: display.workArea, primary: display.id === primary.id,
+        }));
+        const options = { defaultWidth: 1280, defaultHeight: 820, minWidth: 900, minHeight: 600 };
+        const restoring = process.argv.includes('--restore');
+        const saved = restoring ? await readWindowBounds(stateFile) : null;
+        let initial = {
+          x: primary.workArea.x + 80, y: primary.workArea.y + 80, width: 1000, height: 700,
+        };
+        if (${fixture.name === 'close spanning monitors'}) {
+          const upper = displays.find(({ workArea: area }) =>
+            area.y + area.height <= primary.workArea.y
+            && primary.workArea.y - (area.y + area.height) < 64
+            && area.x <= initial.x && area.x + area.width >= initial.x + 1100);
+          if (!upper) { app.exit(77); return; }
+          initial = { ...initial, y: upper.workArea.y + upper.workArea.height - 500 };
+        }
+        const window = new BrowserWindow({
+          ...(restoring ? resolveWindowBounds(saved, displays, options) : initial),
+          minWidth: 900, minHeight: 600, show: false,
+        });
+        const flush = trackWindowState(window, stateFile);
+        if (restoring) {
+          const expected = JSON.parse(readFileSync(expectedFile, 'utf8'));
+          assert.deepEqual(window.getBounds(), expected.bounds, 'restored native bounds');
+          assert.deepEqual(window.getNormalBounds(), expected.bounds, 'restored native normal bounds');
+          if (saved?.maximized) window.maximize();
+          await pause();
+          assert.equal(window.isMaximized(), expected.maximized, 'restored native maximized state');
+          assert.deepEqual(window.getNormalBounds(), expected.bounds, 'normal bounds after maximizing');
+          if (window.isMaximized()) {
+            window.unmaximize();
+            await pause();
+            assert.deepEqual(window.getBounds(), expected.bounds, 'native bounds after unmaximizing');
+          }
+          clearTimeout(guard);
+          app.quit();
+          return;
+        }
+        assert.deepEqual(window.getBounds(), initial, 'initial native bounds');
+        window.setBounds({ ...initial, x: initial.x + 25, y: initial.y + 20, width: 1050, height: 740 });
+        await pause();
+        const expected = { bounds: window.getNormalBounds(), maximized: ${fixture.maximized} };
+        assert.deepEqual(expected.bounds, { ...initial, x: initial.x + 25, y: initial.y + 20, width: 1050, height: 740 });
+        if (${fixture.maximized || fixture.unmaximize}) {
+          window.maximize();
+          await pause();
+          assert.equal(window.isMaximized(), true, 'native maximization');
+          if (${fixture.unmaximize}) {
+            window.unmaximize();
+            await pause();
+            assert.equal(window.isMaximized(), false, 'native unmaximization');
+          }
+        }
+        // Leave a debounce pending immediately before the final lifecycle save.
+        window.emit('resize');
+        writeFileSync(expectedFile, JSON.stringify(expected));
+        app.on('before-quit', flush);
+        clearTimeout(guard);
+        if (${fixture.name.startsWith('close')}) {
+          window.close();
+          assert.deepEqual(JSON.parse(readFileSync(stateFile, 'utf8')), { ...expected.bounds, maximized: expected.maximized });
+        }
+        app.quit();
+      }).catch(error => { console.error(error); app.exit(1); });
+    `);
+    await build({
+      entryPoints: [entry], outfile: launcher, bundle: true, platform: 'node', format: 'cjs', external: ['electron'],
+    });
+    for (const args of [[], ['--restore']]) {
+      const result = spawnSync(executable, [launcher, ...args], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '' }, encoding: 'utf8', timeout: 10000,
+      });
+      expect(result.error).toBeUndefined();
+      if (result.status === 77) context.skip();
+      expect(result.status, result.stderr).toBe(0);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 30000);

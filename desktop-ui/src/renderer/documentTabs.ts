@@ -8,18 +8,19 @@ export interface DocumentTabsState {
   tabs: DocumentVM[];
   selectedKey: string | null;
   previewKey?: string | null;
+  pinnedKeys?: string[];
   /** Session-only, least to most recently viewed; each open key appears at most once. */
   selectionHistory?: string[];
 }
 
 export interface PersistedDocumentTabs {
   version: 1;
-  tabs: Array<{ kind: string; identifier: string }>;
+  tabs: Array<{ kind: string; identifier: string; pinned?: boolean }>;
   selectedKey: string | null;
 }
 
 const MAX_PERSISTED_TABS = 50;
-const PERMANENT_TAB_KINDS = new Set(['settings', 'search', 'topic-backlog', 'container-app', 'host-task', 'host-task-create']);
+const PERMANENT_TAB_KINDS = new Set(['settings', 'search', 'topic-backlog', 'container-app', 'host-task', 'host-task-create', 'flow', 'connection']);
 
 export function searchDocument(): DocumentVM {
   return { kind: 'search', id: 'document-search', title: 'Search' };
@@ -71,6 +72,8 @@ export function documentTabIcon(document: DocumentVM): string {
     case 'settings': return 'gear';
     case 'search': return 'search';
     case 'host-task': return 'checklist';
+    case 'flow': return 'type-hierarchy';
+    case 'connection': return 'plug';
     case 'host-task-create': return 'add';
     default: return 'file';
   }
@@ -88,7 +91,10 @@ export function createDocumentOpenGuard() {
 }
 
 function documentRouteKind(kind: string): string {
-  return normalizeScopeKind(kind) === 'agentmessage' ? 'agent-message' : kind;
+  const normalized = normalizeScopeKind(kind);
+  if (normalized === 'agentmessage') return 'agent-message';
+  if (normalized === 'flow' || normalized === 'connection') return normalized;
+  return normalized === 'runner' ? 'host-task' : kind;
 }
 
 function canonicalSelectedKey(key: string | null): string | null {
@@ -172,13 +178,32 @@ export function documentTabDropIndex(
 export function reorderDocumentTab(state: DocumentTabsState, key: string, targetIndex: number): DocumentTabsState {
   const sourceIndex = state.tabs.findIndex(document => documentTabKey(document) === key);
   if (sourceIndex < 0 || !Number.isInteger(targetIndex)) return state;
-  const boundary = Math.max(0, Math.min(targetIndex, state.tabs.length));
+  const boundary = documentTabReorderBoundary(state, key, targetIndex);
   const insertionIndex = sourceIndex < boundary ? boundary - 1 : boundary;
   if (sourceIndex === insertionIndex) return state;
   const tabs = [...state.tabs];
   const [document] = tabs.splice(sourceIndex, 1);
   tabs.splice(insertionIndex, 0, document);
   return { ...state, tabs };
+}
+
+export function documentTabReorderBoundary(state: DocumentTabsState, key: string, targetIndex: number): number {
+  const pinned = new Set(state.pinnedKeys);
+  const count = state.tabs.filter(tab => pinned.has(documentTabKey(tab))).length;
+  return pinned.has(key)
+    ? Math.max(0, Math.min(targetIndex, count))
+    : Math.max(count, Math.min(targetIndex, state.tabs.length));
+}
+
+export function setDocumentTabPinned(state: DocumentTabsState, key: string, pinned: boolean): DocumentTabsState {
+  const document = state.tabs.find(tab => documentTabKey(tab) === key);
+  if (!document || !!state.pinnedKeys?.includes(key) === pinned) return state;
+  const pinnedKeys = (state.pinnedKeys ?? []).filter(candidate => candidate !== key);
+  const tabs = state.tabs.filter(tab => documentTabKey(tab) !== key);
+  const boundary = tabs.filter(tab => pinnedKeys.includes(documentTabKey(tab))).length;
+  tabs.splice(boundary, 0, document);
+  if (pinned) pinnedKeys.push(key);
+  return { ...state, tabs, pinnedKeys, previewKey: pinned && state.previewKey === key ? null : state.previewKey };
 }
 
 export function serializeDocumentTabs(state: DocumentTabsState): string {
@@ -189,6 +214,7 @@ export function serializeDocumentTabs(state: DocumentTabsState): string {
     tabs: tabs.map((document) => ({
       kind: documentRouteKind(document.kind),
       identifier: document.id ?? ('id' in document ? document.id : undefined) ?? document.title,
+      ...(state.pinnedKeys?.includes(documentTabKey(document)) ? { pinned: true } : {}),
     })),
     selectedKey: tabs.some((document) => documentTabKey(document) === canonicalSelectedKey(state.selectedKey))
       ? canonicalSelectedKey(state.selectedKey) : tabs[0] ? documentTabKey(tabs[0]) : null,
@@ -214,8 +240,12 @@ export function parseDocumentTabs(value: string | null): PersistedDocumentTabs |
         || !tab.kind.trim()
         || typeof tab.identifier !== 'string'
         || !tab.identifier.trim()
+        || (tab.pinned !== undefined && typeof tab.pinned !== 'boolean')
       ) return null;
-      tabs.push({ kind: documentRouteKind(tab.kind), identifier: tab.identifier });
+      tabs.push({
+        kind: documentRouteKind(tab.kind), identifier: tab.identifier,
+        ...(tab.pinned ? { pinned: true } : {}),
+      });
     }
     return { version: 1, tabs, selectedKey: canonicalSelectedKey(candidate.selectedKey) };
   } catch {
@@ -243,6 +273,16 @@ export function selectDocumentTab(state: DocumentTabsState, key: string): Docume
 }
 
 function selectedState(state: DocumentTabsState, next: DocumentTabsState): DocumentTabsState {
+  if (next.pinnedKeys) {
+    const pinned = new Set(next.pinnedKeys);
+    const pinnedTabs = next.tabs.filter(tab => pinned.has(documentTabKey(tab)));
+    next = {
+      ...next,
+      tabs: [...pinnedTabs, ...next.tabs.filter(tab => !pinned.has(documentTabKey(tab)))],
+      pinnedKeys: pinnedTabs.map(documentTabKey),
+      previewKey: next.previewKey && pinned.has(next.previewKey) ? null : next.previewKey,
+    };
+  }
   const withHistory = { ...next, selectionHistory: selectionHistory(state) };
   return next.selectedKey
     ? selectDocumentTab(withHistory, next.selectedKey)
@@ -276,10 +316,12 @@ export function openDocumentTab(
     });
   }
   const previewIndex = state.tabs.findIndex((tab) => documentTabKey(tab) === state.previewKey);
+  const boundary = state.tabs.filter(tab => state.pinnedKeys?.includes(documentTabKey(tab))).length;
   return selectedState(state, {
+    ...state,
     tabs: preview && previewIndex >= 0
       ? state.tabs.map((tab, candidate) => candidate === previewIndex ? document : tab)
-      : [document, ...state.tabs],
+      : [...state.tabs.slice(0, boundary), document, ...state.tabs.slice(boundary)],
     selectedKey: key,
     previewKey: preview ? key : state.previewKey,
   });
@@ -300,13 +342,18 @@ export function updateDocumentTab(
   const index = state.tabs.findIndex((tab) => documentTabKey(tab) === key);
   if (index < 0) return state;
   const nextKey = documentTabKey(document);
+  const replacementKey = state.pinnedKeys?.includes(nextKey) ? nextKey : key;
   const next = {
     ...state,
     tabs: state.tabs
-      .filter((tab, candidate) => candidate === index || documentTabKey(tab) !== nextKey)
-      .map((tab) => documentTabKey(tab) === key ? document : tab),
+      .filter(tab => documentTabKey(tab) === replacementKey
+        || (documentTabKey(tab) !== key && documentTabKey(tab) !== nextKey))
+      .map(tab => documentTabKey(tab) === replacementKey ? document : tab),
     selectedKey: state.selectedKey === key ? nextKey : state.selectedKey,
     selectionHistory: selectionHistory(state).map(candidate => candidate === key ? nextKey : candidate),
+    ...(state.pinnedKeys ? {
+      pinnedKeys: state.pinnedKeys.map(candidate => candidate === key ? nextKey : candidate),
+    } : {}),
     previewKey: state.previewKey === key
       ? state.tabs.some((tab, candidate) => candidate !== index && documentTabKey(tab) === nextKey)
         ? null : nextKey
@@ -324,14 +371,14 @@ export function closeDocumentTab(state: DocumentTabsState, key: string): Documen
   if (state.selectedKey !== key) return selectedState(state, { ...state, tabs, previewKey });
   const fallback = tabs[Math.min(index, tabs.length - 1)];
   return selectedState(state, {
-    tabs, selectedKey: history.at(-1) ?? (fallback ? documentTabKey(fallback) : null), previewKey,
+    ...state, tabs, selectedKey: history.at(-1) ?? (fallback ? documentTabKey(fallback) : null), previewKey,
   });
 }
 
 export function closeOtherDocumentTabs(state: DocumentTabsState, key: string): DocumentTabsState {
   const tab = state.tabs.find((candidate) => documentTabKey(candidate) === key);
   if (!tab) return state;
-  return selectedState(state, { tabs: [tab], selectedKey: key, previewKey: state.previewKey === key ? key : null });
+  return selectedState(state, { ...state, tabs: [tab], selectedKey: key, previewKey: state.previewKey === key ? key : null });
 }
 
 export function closeDocumentTabsToRight(state: DocumentTabsState, key: string): DocumentTabsState {
@@ -342,7 +389,7 @@ export function closeDocumentTabsToRight(state: DocumentTabsState, key: string):
     ? state.selectedKey
     : key;
   return selectedState(state, {
-    tabs, selectedKey,
+    ...state, tabs, selectedKey,
     previewKey: tabs.some((tab) => documentTabKey(tab) === state.previewKey) ? state.previewKey : null,
   });
 }

@@ -327,15 +327,17 @@ describe('desktop tree icon contract', () => {
     expect(styles).toMatch(/\.desktop-status-bar\s*{[^}]*grid-column:\s*1\s*\/\s*-1/s);
   });
 
-  it('gates the host-task entry, restore, and content and exposes instance feature settings', () => {
+  it('keeps canonical Runner views independent of the legacy host-task flag and exposes instance feature settings', () => {
     const app = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/App.svelte'), 'utf8');
     const settings = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/documents/SettingsView.svelte'), 'utf8');
     expect(app).toContain('id="desktop-tab-host-tasks"');
-    expect(app).toContain("reference.kind === 'host-task' && instanceFeatures.hostTasks");
-    expect(app.includes("activeDocument?.kind === 'host-task' && instanceFeatures.hostTasks")).toBe(true);
-    expect(app.includes('await window.workingMemory.createHostScript()')).toBe(true);
-    expect(app.includes("documentError = 'Host tasks is turned off.")).toBe(true);
-    expect(app).toContain("['log', 'container-apps', 'host-tasks'] : ['log', 'container-apps']");
+    expect(app).toContain("reference.kind === 'host-task'");
+    expect(app).not.toContain("reference.kind === 'host-task' && instanceFeatures.hostTasks");
+    expect(app).not.toContain("activeDocument?.kind === 'host-task' && instanceFeatures.hostTasks");
+    expect(app).toContain('<RunnerEditor');
+    expect(app).not.toContain('onAdd={addHostTask}');
+    expect(app).not.toContain("documentError = 'Host tasks is turned off.");
+    expect(app).toContain("['log', 'container-apps', 'flows', 'host-tasks', 'connections']");
     expect(app).toContain('onFeaturesChanged={applyFeatures}');
     expect(settings).toContain("tab === 'features'");
     expect(settings).toContain('<FeaturesView');

@@ -55,7 +55,7 @@ describe('container app contracts and renderer', () => {
     const model = readFileSync(resolve(desktopRoot, 'src/renderer/containerApps.ts'), 'utf8');
     const styles = readFileSync(resolve(desktopRoot, 'src/renderer/style.css'), 'utf8');
 
-    expect(app.indexOf('>Log</button>')).toBeLessThan(app.indexOf('>Container Apps</button>'));
+    expect(app.indexOf('id="desktop-tab-log"')).toBeLessThan(app.indexOf('id="desktop-tab-container-apps"'));
     expect(app).toContain('role="tablist" aria-label="Desktop views"');
     expect(app).toContain('id="desktop-tab-log"');
     expect(app).toContain('aria-controls="desktop-panel-log"');
@@ -74,7 +74,7 @@ describe('container app contracts and renderer', () => {
     expect(app).not.toContain("{#if activeHeaderTab === 'log'}");
     expect(styles).toContain('.chat-rail [hidden] { display: none !important; }');
     expect(app).toContain("let activeHeaderTab = $state<HeaderTab>('log');");
-    expect(app).toContain("['log', 'container-apps']");
+    expect(app).toContain("['log', 'container-apps', 'flows', 'host-tasks', 'connections']");
     expect(app).toContain("event.key === 'ArrowLeft'");
     expect(app).toContain("event.key === 'ArrowRight'");
     expect(app).toContain("event.key === 'Home'");

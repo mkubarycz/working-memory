@@ -47,6 +47,8 @@ export function instanceToolPermissions(name: string, args: Record<string, unkno
   }
   const host = /^wm-host-task-(create|read|update|delete|run|job-read)$/.exec(name);
   if (host) return required('tools', host[1] === 'job-read' ? 'read' : host[1] as PermissionOperation);
+  const flowConfig = /^ws-(flow|runner|connection)-(create|read|update|delete)$/.exec(name);
+  if (flowConfig) return required('settings', flowConfig[2] as PermissionOperation);
   const namespaced = /^ws-(workstream|topic|topictype|alert|agent-message|agent|containerclaim|commandjournal|config)-(.+)$/.exec(name);
   if (!namespaced) return null;
   const category = ['config', 'topictype', 'agent', 'containerclaim'].includes(namespaced[1]) ? 'settings' : 'content';

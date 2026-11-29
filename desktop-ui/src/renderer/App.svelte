@@ -15,6 +15,11 @@
   import ContainerAppDetail from './ContainerAppDetail.svelte';
   import HostTasks from './HostTasks.svelte';
   import HostScripts from './HostScripts.svelte';
+  import RunnerEditor from './RunnerEditor.svelte';
+  import FlowView from './FlowView.svelte';
+  import FlowConnections from './FlowConnections.svelte';
+  import PlatformCatalog from './PlatformCatalog.svelte';
+  import type { RunnerDraft } from '../../../shared/flows';
   import InstanceConnection from './InstanceConnection.svelte';
   import InstancesView from './documents/InstancesView.svelte';
   import type { InstanceConnectionState } from '../shared/instanceIdentity';
@@ -97,6 +102,7 @@
     createDocumentOpenGuard,
     documentTabKey,
     documentTabDropIndex,
+    documentTabReorderBoundary,
     documentTabIcon,
     documentTabTooltip,
     documentTabResourceUri,
@@ -113,6 +119,7 @@
     settingsDocument,
     searchDocument,
     selectDocumentTab,
+    setDocumentTabPinned,
     updateDocumentTab,
     type DocumentTabsState,
   } from './documentTabs';
@@ -147,13 +154,12 @@
     type ToolDetail,
   } from './chatHistory';
 
-  type HeaderTab = 'log' | 'container-apps' | 'host-tasks';
+  type HeaderTab = 'log' | 'container-apps' | 'host-tasks' | 'flows' | 'connections';
   const HISTORY_PAGE_SIZE = 30;
-  const HEADER_TABS: HeaderTab[] = $derived(instanceFeatures.hostTasks
-    ? ['log', 'container-apps', 'host-tasks'] : ['log', 'container-apps']);
+  const HEADER_TABS: HeaderTab[] = ['log', 'container-apps', 'flows', 'host-tasks', 'connections'];
   let hostTasksRevision = $state(0);
   let hostTaskArguments = $state<Record<string, string>>({});
-  let hostTaskDrafts = $state<Record<string, HostScriptDraft | null>>({});
+  let hostTaskDrafts = $state<Record<string, RunnerDraft | null>>({});
   let hostScriptEditor = $state<{
     prepareChat(): Promise<{ taskId: string; version: number }>;
     refreshFromChat(): Promise<void>;
@@ -237,6 +243,7 @@
     });
   });
   let previewDocumentKey = $state<string | null>(null);
+  let pinnedDocumentKeys = $state<string[]>([]);
   let draggedDocumentKey = $state<string | null>(null);
   let documentTabDropTarget = $state<number | null>(null);
   const DOCUMENT_TAB_DRAG_TYPE = 'application/x-working-memory-tab';
@@ -247,6 +254,7 @@
     return {
       tabs: documents, selectedKey: selectedDocumentKey, previewKey: previewDocumentKey,
       selectionHistory: documentSelectionHistory,
+      pinnedKeys: pinnedDocumentKeys,
     };
   }
 
@@ -255,6 +263,7 @@
     selectedDocumentKey = next.selectedKey;
     previewDocumentKey = next.previewKey ?? null;
     documentSelectionHistory = next.selectionHistory ?? [];
+    pinnedDocumentKeys = next.pinnedKeys ?? [];
   }
 
   function promoteDocument(key = selectedDocumentKey): void {
@@ -1491,12 +1500,13 @@
       return;
     }
     const restored: DocumentVM[] = [];
+    const restoredPinnedKeys: string[] = [];
     const restoreErrors: string[] = [];
     const hostTaskNames = new Map<string, string>();
-    if (instanceFeatures.hostTasks && persisted.tabs.some(reference => reference.kind === 'host-task')) {
+    if (persisted.tabs.some(reference => reference.kind === 'host-task')) {
       try {
-        const state = await window.workingMemory.getHostScripts();
-        for (const task of state.snapshot?.tasks ?? []) hostTaskNames.set(task.id, task.draftName ?? task.name);
+        const state = await window.workingMemory.flowOperation({ action: 'snapshot' });
+        for (const task of state.runners) hostTaskNames.set(task.id, task.name);
       } catch (error) {
         restoreErrors.push(`Host task details: ${error instanceof Error ? error.message : String(error)}`);
       }
@@ -1504,8 +1514,15 @@
     for (const reference of persisted.tabs) {
       try {
         let document = restoreLocalDocumentTab(reference, activePanel, instanceFeatures.hostTasks, instanceFeatures.search);
-        if (!document && reference.kind === 'host-task' && instanceFeatures.hostTasks) {
-          document = hostTaskDocument({ id: reference.identifier, name: hostTaskNames.get(reference.identifier) ?? 'Host task' });
+        if (!document && reference.kind === 'host-task') {
+          if (hostTaskNames.has(reference.identifier)) document = hostTaskDocument({ id: reference.identifier, name: hostTaskNames.get(reference.identifier)! });
+        } else if (!document && reference.kind === 'connection') {
+          const connection = (await window.workingMemory.listRunnerConnections()).find(connection => connection.id === reference.identifier);
+          if (connection) document = { kind: 'connection', id: connection.id, title: connection.name };
+        } else if (!document && reference.kind === 'flow') {
+          const snapshot = await window.workingMemory.flowOperation({ action: 'snapshot' });
+          const flow = snapshot.flows.find(flow => flow.id === reference.identifier);
+          if (flow) document = { kind: 'flow', id: flow.id, title: flow.definition.name };
         } else if (!document && reference.kind === 'container-app') {
           const app = containerApps.find((candidate) => candidate.id === reference.identifier);
           if (app) document = containerAppDocument(app);
@@ -1518,6 +1535,7 @@
         if (document && !restored.some((candidate) =>
           documentTabKey(candidate) === documentTabKey(document!))) {
           restored.push(document);
+          if (reference.pinned) restoredPinnedKeys.push(documentTabKey(document));
         }
       } catch (error) {
         restoreErrors.push(
@@ -1530,11 +1548,20 @@
       const existingKeys = new Set(documents.map(documentTabKey));
       documents = [...documents, ...restored.filter((document) =>
         !existingKeys.has(documentTabKey(document)) && !closedDuringRestore.has(documentTabKey(document)))];
+      let state = documentTabsState();
+      for (const key of restoredPinnedKeys) {
+        if (!existingKeys.has(key)) state = setDocumentTabPinned(state, key, true);
+      }
+      setDocumentTabs(state);
       documentTabsPersistenceReady = true;
       return;
     }
     documents = restored;
     previewDocumentKey = null;
+    pinnedDocumentKeys = [];
+    let restoredState = documentTabsState();
+    for (const key of restoredPinnedKeys) restoredState = setDocumentTabPinned(restoredState, key, true);
+    setDocumentTabs(restoredState);
     endDocumentTabDrag();
     selectedDocumentKey = restored.some((document) =>
       documentTabKey(document) === persisted.selectedKey)
@@ -1546,7 +1573,7 @@
     );
     const selectedKind = documents.find(document => documentTabKey(document) === selectedDocumentKey)?.kind;
     activeHeaderTab = selectedAppId ? 'container-apps'
-      : selectedKind === 'host-task' || selectedKind === 'host-task-create' ? 'host-tasks' : 'log';
+      : selectedKind === 'connection' ? 'connections' : selectedKind === 'flow' ? 'flows' : selectedKind === 'host-task' || selectedKind === 'host-task-create' ? 'host-tasks' : 'log';
     focusedHeaderTab = activeHeaderTab;
     restoreDocumentSaveStatus(selectedDocumentKey);
     if (restoreErrors.length) {
@@ -1693,6 +1720,7 @@
     documentSaveErrors = {};
     input = reset.input;
     documents = reset.documents;
+    pinnedDocumentKeys = [];
     backlogExpanded.clear();
     selectedDocumentKey = null;
     documentSelectionHistory = [];
@@ -2018,15 +2046,6 @@
       }
       setDocumentTabs(next);
     }
-    if (!features.hostTasks) {
-      let next = documentTabsState();
-      for (const document of documents.filter(document => ['host-tasks', 'host-task', 'host-task-create'].includes(document.kind))) {
-        next = closeDocumentTab(next, documentTabKey(document));
-      }
-      setDocumentTabs(next);
-      if (activeHeaderTab === 'host-tasks') activeHeaderTab = 'log';
-      if (focusedHeaderTab === 'host-tasks') focusedHeaderTab = activeHeaderTab;
-    }
   }
 
   async function refreshFeatures(): Promise<void> {
@@ -2041,11 +2060,7 @@
     }
   }
 
-  function openHostTask(task: ScriptTask): void {
-    if (!instanceFeatures.hostTasks) {
-      documentError = 'Host tasks is turned off. Enable it in Settings > Features.';
-      return;
-    }
+  function openHostTask(task: { id: string; name: string }): void {
     documentOpens.invalidate();
     const next = openDocumentTab(documentTabsState(), hostTaskDocument(task), false);
     setDocumentTabs(next);
@@ -2068,9 +2083,20 @@
     }
   }
 
-  function updateHostTaskTitle(task: ScriptTask): void {
+  function updateHostTaskTitle(task: { id: string; name: string }): void {
     const next = updateDocumentTab(documentTabsState(), documentTabKey(hostTaskDocument(task)), hostTaskDocument(task));
     documents = next.tabs;
+  }
+
+  function openFlow(id: string, title: string): void {
+    documentOpens.invalidate();
+    setDocumentTabs(openDocumentTab(documentTabsState(), { kind: 'flow', id, title }, false));
+    activateHeaderTab('flows');
+  }
+  function openConnection(id: string, title: string): void {
+    documentOpens.invalidate();
+    setDocumentTabs(openDocumentTab(documentTabsState(), { kind: 'connection', id, title }, false));
+    activateHeaderTab('connections');
   }
 
   function openSettings(tab?: SettingsTab): void {
@@ -2123,7 +2149,8 @@
     if (kind === 'host-task') {
       const generation = environmentGeneration;
       try {
-        const task = (await window.workingMemory.getHostScript(identifier)).task;
+        const task = (await window.workingMemory.flowOperation({ action: 'snapshot' })).runners.find(runner => runner.id === identifier);
+        if (!task) throw new Error('Runner not found.');
         if (generation === environmentGeneration) openHostTask(task);
       }
       catch (cause) { documentError = cause instanceof Error ? cause.message : String(cause); }
@@ -2549,7 +2576,7 @@
       documentOpens.invalidate();
       setDocumentTabs(selectDocumentTab(documentTabsState(), key));
       const kind = documents.find(document => documentTabKey(document) === key)?.kind;
-      activateHeaderTab(kind === 'host-task' || kind === 'host-task-create' ? 'host-tasks' : 'log');
+      activateHeaderTab(kind === 'connection' ? 'connections' : kind === 'flow' ? 'flows' : kind === 'host-task' || kind === 'host-task-create' ? 'host-tasks' : 'log');
       restoreDocumentSaveStatus(key);
     }
   }
@@ -2609,6 +2636,13 @@
     documentTabMenu = null;
     applyDocumentTabs(closeDocumentTab(documentTabsState(), key));
   }
+  let flowCatalogRevision = $state(0);
+  function flowDeleted(id: string): void {
+    for (const document of documents.filter(document => document.kind === 'flow' && document.id === id)) {
+      closeDocument(documentTabKey(document));
+    }
+    flowCatalogRevision++;
+  }
 
   function prepareDocumentTabDrag(document: DocumentVM): void {
     const uri = documentTabResourceUri(document);
@@ -2665,7 +2699,10 @@
     event.preventDefault();
     event.dataTransfer.dropEffect = nativeTabDragFilePath ? 'copy' : 'move';
     const tabs = [...event.currentTarget.querySelectorAll<HTMLElement>('.document-tab')];
-    documentTabDropTarget = documentTabDropIndex(tabs.map(tab => tab.getBoundingClientRect()), event.clientX);
+    documentTabDropTarget = documentTabReorderBoundary(
+      documentTabsState(), draggedDocumentKey,
+      documentTabDropIndex(tabs.map(tab => tab.getBoundingClientRect()), event.clientX),
+    );
   }
 
   function dropDocumentTab(event: DragEvent & { currentTarget: HTMLDivElement }): void {
@@ -2695,13 +2732,15 @@
     documentTabMenuElement.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus();
   }
 
-  function runDocumentTabMenuAction(action: 'close' | 'others' | 'right'): void {
+  function runDocumentTabMenuAction(action: 'close' | 'others' | 'right' | 'pin'): void {
     const key = documentTabMenu?.key;
     documentTabMenu = null;
     if (!key) return;
     documentOpens.invalidate();
     const state = documentTabsState();
-    const next = action === 'close'
+    const next = action === 'pin'
+      ? setDocumentTabPinned(state, key, !pinnedDocumentKeys.includes(key))
+      : action === 'close'
       ? closeDocumentTab(state, key)
       : action === 'others'
         ? closeOtherDocumentTabs(state, key)
@@ -2948,6 +2987,7 @@
               use:keepSelectedTabVisible={key === selectedDocumentKey}
               class:selected={key === selectedDocumentKey}
               class:preview={key === previewDocumentKey}
+              class:pinned={pinnedDocumentKeys.includes(key)}
               class:dragging={key === draggedDocumentKey}
               class:drop-before={documentTabDropTarget === index}
               class:drop-after={documentTabDropTarget === documents.length && index === documents.length - 1}
@@ -3006,9 +3046,24 @@
                   <span aria-hidden="true" class="codicon codicon-settings-gear"></span>
                 </button>
               {/if}
-              <button class="document-tab-close" title={`Close ${document.title}`} aria-label={`Close ${document.title}`} onclick={() => closeDocument(key)}>
-                <span aria-hidden="true" class="codicon codicon-close"></span>
-              </button>
+              {#if pinnedDocumentKeys.includes(key)}
+                <button
+                  class="document-tab-pin"
+                  title={`Unpin ${document.title}`}
+                  aria-label={`Unpin ${document.title}`}
+                  onclick={() => {
+                    documentOpens.invalidate();
+                    documentTabMenu = null;
+                    applyDocumentTabs(setDocumentTabPinned(documentTabsState(), key, false));
+                  }}
+                >
+                  <span aria-hidden="true" class="codicon codicon-pinned"></span>
+                </button>
+              {:else}
+                <button class="document-tab-close" title={`Close ${document.title}`} aria-label={`Close ${document.title}`} onclick={() => closeDocument(key)}>
+                  <span aria-hidden="true" class="codicon codicon-close"></span>
+                </button>
+              {/if}
             </div>
           {/each}
         </div>
@@ -3024,6 +3079,10 @@
             onclick={(event) => event.stopPropagation()}
             onkeydown={navigateDocumentTabMenu}
           >
+            <button role="menuitem" onclick={() => runDocumentTabMenuAction('pin')}>
+              <span aria-hidden="true" class="codicon codicon-{pinnedDocumentKeys.includes(documentTabMenu.key) ? 'pinned-dirty' : 'pin'}"></span>
+              <span>{pinnedDocumentKeys.includes(documentTabMenu.key) ? 'Unpin tab' : 'Pin tab'}</span>
+            </button>
             <button role="menuitem" onclick={() => runDocumentTabMenuAction('close')}>
               <span aria-hidden="true" class="codicon codicon-close"></span><span>Close</span>
             </button>
@@ -3085,6 +3144,7 @@
           use:promoteOnDocumentInput={() => promoteDocument()}
           class:container-app-host={activeDocument?.kind === 'container-app'}
           class:topic-document={activeDocument?.kind === 'topic' || activeDocument?.kind === 'topic-create'}
+          class:platform-document={activeDocument?.kind === 'flow' || activeDocument?.kind === 'connection' || activeDocument?.kind === 'host-task'}
           class:settings-host={activeDocument?.kind === 'settings'}
           role="tabpanel"
           inert={environmentLoading}
@@ -3096,21 +3156,31 @@
           {#if documentError}<span class="document-error" role="alert">{documentError}</span>{/if}
           </div>
         {#key selectedDocumentKey}
-        {#if activeDocument?.kind === 'host-task' && instanceFeatures.hostTasks}
+        {#if activeDocument?.kind === 'connection'}
+          <FlowConnections connectionId={activeDocument.id} onOpenRunner={(id, name) => openHostTask({ id, name })} onTitle={title => {
+            if (activeDocument?.kind === 'connection') {
+              documents = updateDocumentTab(documentTabsState(), documentTabKey(activeDocument), { ...activeDocument, title }).tabs;
+            }
+          }} />
+        {:else if activeDocument?.kind === 'flow'}
+          <FlowView flowId={activeDocument.id}
+            onDeleted={flowDeleted}
+            onOpenRunner={(id, name) => openHostTask({ id, name })}
+            onTitle={title => {
+              if (activeDocument?.kind === 'flow') {
+                documents = updateDocumentTab(documentTabsState(), documentTabKey(activeDocument), { ...activeDocument, title }).tabs;
+              }
+            }}
+            onOpenTopic={id => void openResource('topic', id)}
+            onOpenDocument={id => void openResource('document', id)} />
+        {:else if activeDocument?.kind === 'host-task'}
           {#key selectedEnvironment?.mcpUrl}
-            <HostScripts bind:this={hostScriptEditor} chatBusy={busy || !!pendingRun}
-              attachmentBaseUrl={selectedAttachmentBaseUrl()} onOpenLink={openLink}
+            <RunnerEditor bind:this={hostScriptEditor} chatBusy={busy || !!pendingRun}
               taskId={activeDocument.id ?? ''}
-              initialArgumentsJson={hostTaskArguments[activeDocument.id ?? ''] ?? ''}
+              attachmentBaseUrl={selectedAttachmentBaseUrl()} onOpenLink={openLink}
               initialDraft={hostTaskDrafts[activeDocument.id ?? ''] ?? null}
-              onDraftChanged={(value) => {
-                if (activeDocument?.kind === 'host-task' && activeDocument.id) hostTaskDrafts[activeDocument.id] = value;
-              }}
-              onArgumentsChanged={(value) => {
-                if (activeDocument?.kind === 'host-task' && activeDocument.id) hostTaskArguments[activeDocument.id] = value;
-              }}
-              onTaskRead={updateHostTaskTitle}
-              onTasksChanged={() => { hostTasksRevision++; }} />
+              onDraftChanged={(id, value) => { hostTaskDrafts[id] = value; }}
+              onTaskRead={updateHostTaskTitle} />
           {/key}
         {:else if activeDocument?.kind === 'search' && instanceFeatures.search}
           <SearchView bind:state={searchState} bind:activeDrag={activeTreeDrag} onOpen={(kind, id) => openResource(kind, id)}
@@ -3502,6 +3572,7 @@
         <div class="desktop-header-tabs" role="tablist" aria-label="Desktop views">
           <button
             id="desktop-tab-log"
+            title="Log" aria-label="Log"
             role="tab"
             aria-selected={activeHeaderTab === 'log'}
             aria-controls="desktop-panel-log"
@@ -3509,9 +3580,11 @@
             onclick={() => activateHeaderTab('log')}
             onfocus={() => (focusedHeaderTab = 'log')}
             onkeydown={(event) => handleHeaderTabKeydown(event, 'log')}
-          >Log</button>
+          ><span class="codicon codicon-history" aria-hidden="true"></span><span class="sr-only">Log</span></button>
           <button
             id="desktop-tab-container-apps"
+            class:selected={activeDocument?.kind === 'container-app'}
+            title="Container Apps" aria-label="Container Apps"
             role="tab"
             aria-selected={activeHeaderTab === 'container-apps'}
             aria-controls="desktop-panel-container-apps"
@@ -3519,10 +3592,15 @@
             onclick={() => activateHeaderTab('container-apps')}
             onfocus={() => (focusedHeaderTab = 'container-apps')}
             onkeydown={(event) => handleHeaderTabKeydown(event, 'container-apps')}
-          >Container Apps</button>
-          {#if instanceFeatures.hostTasks}
+          ><span class="codicon codicon-server-environment" aria-hidden="true"></span><span class="sr-only">Container Apps</span></button>
+            <button id="desktop-tab-flows" class:selected={activeDocument?.kind === 'flow'} role="tab" aria-selected={activeHeaderTab === 'flows'}
+              aria-controls="desktop-panel-flows" tabindex={focusedHeaderTab === 'flows' ? 0 : -1}
+              onclick={() => activateHeaderTab('flows')} onfocus={() => focusedHeaderTab = 'flows'}
+              onkeydown={event => handleHeaderTabKeydown(event, 'flows')} title="Flows" aria-label="Flows"><span class="codicon codicon-type-hierarchy" aria-hidden="true"></span><span class="sr-only">Flows</span></button>
             <button
               id="desktop-tab-host-tasks"
+              class:selected={activeDocument?.kind === 'host-task' || activeDocument?.kind === 'host-task-create'}
+              title="Runners" aria-label="Runners"
               role="tab"
               aria-selected={activeHeaderTab === 'host-tasks'}
               aria-controls="desktop-panel-host-tasks"
@@ -3530,8 +3608,11 @@
               onclick={() => activateHeaderTab('host-tasks')}
               onfocus={() => (focusedHeaderTab = 'host-tasks')}
               onkeydown={(event) => handleHeaderTabKeydown(event, 'host-tasks')}
-            >Host Tasks</button>
-          {/if}
+            ><span class="codicon codicon-server-process" aria-hidden="true"></span><span class="sr-only">Runners</span></button>
+            <button id="desktop-tab-connections" class:selected={activeDocument?.kind === 'connection'} role="tab" aria-selected={activeHeaderTab === 'connections'}
+              aria-controls="desktop-panel-connections" tabindex={focusedHeaderTab === 'connections' ? 0 : -1}
+              onclick={() => activateHeaderTab('connections')} onfocus={() => focusedHeaderTab = 'connections'}
+              onkeydown={event => handleHeaderTabKeydown(event, 'connections')} title="Connections" aria-label="Connections"><span class="codicon codicon-plug" aria-hidden="true"></span><span class="sr-only">Connections</span></button>
         </div>
         <button
           class="icon-button"
@@ -3684,16 +3765,27 @@
           <p class="container-panel-error" role="alert">{containerAppError}</p>
         {/if}
       </div>
-      {#if instanceFeatures.hostTasks}
         <div id="desktop-panel-host-tasks" class="container-apps-panel"
           role="tabpanel" aria-labelledby="desktop-tab-host-tasks"
           hidden={activeHeaderTab !== 'host-tasks'} inert={activeHeaderTab !== 'host-tasks'}>
           {#key selectedEnvironment?.mcpUrl}
-            <HostTasks active={activeHeaderTab === 'host-tasks'} selectedId={activeDocument?.kind === 'host-task' ? activeDocument.id ?? '' : ''}
-              revision={hostTasksRevision} onSelect={openHostTask} onAdd={addHostTask} />
+            {#if activeHeaderTab === 'host-tasks'}<PlatformCatalog mode="runners" selectedId={activeDocument?.kind === 'host-task' ? activeDocument.id : ''}
+              onSelect={(id, name) => openHostTask({ id, name })} />{/if}
           {/key}
         </div>
-      {/if}
+        <div id="desktop-panel-flows" class="container-apps-panel" role="tabpanel" aria-labelledby="desktop-tab-flows"
+          hidden={activeHeaderTab !== 'flows'} inert={activeHeaderTab !== 'flows'}>
+          {#key selectedEnvironment?.mcpUrl}
+            {#if activeHeaderTab === 'flows'}<PlatformCatalog mode="flows" refreshRevision={flowCatalogRevision} selectedId={activeDocument?.kind === 'flow' ? activeDocument.id : ''} onSelect={openFlow} />{/if}
+          {/key}
+        </div>
+        <div id="desktop-panel-connections" class="container-apps-panel" role="tabpanel" aria-labelledby="desktop-tab-connections"
+          hidden={activeHeaderTab !== 'connections'} inert={activeHeaderTab !== 'connections'}>
+          {#key selectedEnvironment?.mcpUrl}
+            {#if activeHeaderTab === 'connections'}<PlatformCatalog mode="connections"
+              selectedId={activeDocument?.kind === 'connection' ? activeDocument.id : ''} onSelect={openConnection} />{/if}
+          {/key}
+        </div>
     {/if}
   </aside>
 

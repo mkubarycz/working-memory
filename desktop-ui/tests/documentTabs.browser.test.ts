@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildWorkstreamPanels } from '../../shared/panelData';
 import type { Topic, Workstream } from '../../shared/controlPlaneClient';
+import { build } from 'esbuild';
 
 it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
   'reorders actual desktop tabs, persists order and preserves selection, previews and close actions',
@@ -16,6 +17,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
     const directory = await mkdtemp(fileURLToPath(new URL('./.tabs-browser-', import.meta.url)));
+    const resolver = join(directory, 'resolver.cjs');
+    await build({ entryPoints: [fileURLToPath(new URL('../src/main/resolver.ts', import.meta.url))],
+      outfile: resolver, bundle: true, platform: 'node', format: 'cjs' });
     const workstreams: Workstream[] = ['first', 'second', 'third', 'fourth'].map(id => ({
       id, title: id, status: 'progress', position: 0, closure: null,
       opened_at: 1, updated_at: 1, closed_at: null, resourceVersion: 1,
@@ -31,6 +35,19 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       import App from '/src/renderer/App.svelte';
       import '/src/renderer/style.css';
       const state = window.__tabsTest = {};
+      const runnerId='00000000-0000-4000-8000-000000000001', flowId='00000000-0000-4000-8000-000000000002',
+        stageId='00000000-0000-4000-8000-000000000003', connectionId='00000000-0000-4000-8000-000000000004';
+      const account={id:connectionId,name:'Highlight account',clientId:'',authorizationUrl:'https://example.invalid/authorize',
+        tokenUrl:'https://example.invalid/token',scopes:'read',connected:false};
+      const wmConnection={id:'00000000-0000-4000-8000-000000000005',name:'Fixture Working Memory',type:'working-memory',
+        clientId:'00000000-0000-4000-8000-000000000006',connected:true};
+      const platform={flows:[{id:flowId,revision:1,definition:{name:'Highlight flow',enabled:false,stages:[
+        {id:stageId,name:'Ingest',runnerId,ingestIntervalSeconds:0,concurrency:1,minIntervalMs:0,settings:{},connectionId:null,next:null,topicTypeId:null,x:0,y:0} ]}}],
+        runners:[{id:runnerId,name:'Highlight runner',revision:1,publishedVersion:null,versions:[{version:1,hash:'a'.repeat(64),image:null,
+          definition:{name:'Highlight runner',description:'Fixture',source:'module.exports=async({item})=>({items:[item]});',timeoutMs:30000}}]}],
+        items:[],stageCounts:[],topicTypes:[],connections:[{id:connectionId,name:account.name,revision:1,concurrency:1,minIntervalMs:0},
+          {id:wmConnection.id,name:wmConnection.name,revision:1,concurrency:1,minIntervalMs:0}],queues:[]};
+      state.platform=platform;
       const model = (kind, id) => ({ kind, id: kind === 'topic' ? 'placement-canonical' : id,
         title: kind === 'topic' ? 'placement-preview' : state.titles?.[id] ?? id, status: kind === 'workstream' ? 'progress' : 'open',
         createdAt: 1, updatedAt: 1, closure: null, resourceVersion: state.version ?? 1, editable: !!state.editable,
@@ -44,6 +61,23 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         selectedKey: 'workstream:second',
       }));
       window.workingMemory = {
+        flowOperation: async () => structuredClone(platform),
+        deleteFlow: async (id, revision) => {
+          state.deletions ??= [];
+          state.deletions.push({id, revision});
+          if (state.deleteResult === 'refuse') throw new Error('Resolve pending flow items before deleting this Flow.');
+          if (state.deleteResult !== 'confirm') return false;
+          platform.flows = platform.flows.filter(flow => flow.id !== id);
+          return true;
+        },
+        flowRuntime: async () => ({running:0,error:null}),
+        listFlowConnections: async () => [structuredClone(account)],
+        listRunnerConnections: async () => [structuredClone(account),structuredClone(wmConnection)],
+        readConnectionSettings: async id => {
+          const connection = [account, wmConnection].find(connection => connection.id === id);
+          const queue = platform.connections.find(connection => connection.id === id);
+          return structuredClone({...connection,revision:queue.revision,concurrency:queue.concurrency,minIntervalMs:queue.minIntervalMs});
+        },
         getDesktopBuildInfo: async () => null,
         getConfig: async () => ({ endpoint: '', model: '', hasApiKey: false,
           credentialStorage: 'session', humanName: '', profiles: [], routing: {} }),
@@ -57,6 +91,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           (state.reads ??= []).push(id);
           if (state.hold === id) await new Promise(resolve => { state.release = () => { state.hold = null; resolve(); }; });
           if (state.fail === id) { state.fail = null; throw new Error('Synthetic refresh failure'); }
+          if (state.platformVMs?.[id]) return structuredClone(state.platformVMs[id]);
           return model(kind, id);
         },
         saveWorkstream: async (id, patch) => {
@@ -105,7 +140,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       optimizeDeps: { include: [
         'svelte', '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
         '@lezer/highlight', '@lezer/markdown', '@codemirror/state', '@codemirror/view',
-        '@codemirror/lang-javascript', '@codemirror/lang-json', 'chrono-node', 'markdown-it', 'turndown', 'zod',
+        '@codemirror/lang-javascript', '@codemirror/lang-json', '@xyflow/svelte', '@lezer/javascript',
+        'chrono-node', 'markdown-it', 'turndown', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'tabs-browser-fixture',
@@ -129,9 +165,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { toResourceDocumentViewModel } = require(${JSON.stringify(resolver)});
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
         app.whenReady().then(async () => {
-          const window = new BrowserWindow({ show: false, width: 1400, height: 900 });
+          const window = new BrowserWindow({ show: false, width: 1400, height: 900, webPreferences: { backgroundThrottling: false } });
           window.webContents.on('console-message', event => console.error(event.message));
           const evaluate = code => window.webContents.executeJavaScript(code);
           const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -408,6 +445,265 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait('document.querySelector(".live-update-error")?.textContent.includes("Synthetic native drag failure")');
           assert.equal(await evaluate('document.querySelector(".document-tab.dragging")'), null);
           console.log('tabs-browser: canonical active-topic highlight, native rail drops, exports, reorder and failure cleanup passed');
+          await select('placement-preview');
+          await wait('document.querySelector(".active-rail .active-row.selected")');
+          const topicStyle = await evaluate(\`(() => {
+            const style=getComputedStyle(document.querySelector('.active-rail .active-row.selected'));
+            return {background:style.backgroundColor,color:style.color,radius:style.borderRadius};
+          })()\`);
+          await evaluate('document.querySelector(".chat-rail .rail-reveal")?.click()');
+          await wait('document.querySelectorAll(".desktop-header-tabs [role=tab]").length===5');
+          assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".desktop-header-tabs [role=tab]")).map(tab=>tab.getAttribute("aria-label"))'),
+            ['Log','Container Apps','Flows','Runners','Connections']);
+          const railStyle = id => evaluate(\`(() => {
+            const style=getComputedStyle(document.getElementById(\${JSON.stringify(id)}).querySelector('.codicon'));
+            return {background:style.backgroundColor,color:style.color,radius:style.borderRadius};
+          })()\`);
+          await evaluate('document.getElementById("desktop-tab-flows").click()');
+          await wait('Array.from(document.querySelectorAll(".container-app-list-item")).some(b=>b.textContent.includes("Highlight flow"))');
+          await evaluate('Array.from(document.querySelectorAll(".container-app-list-item")).find(b=>b.textContent.includes("Highlight flow")).click()');
+          await wait('document.querySelector("#desktop-tab-flows.selected")');
+          assert.deepEqual(await railStyle('desktop-tab-flows'),topicStyle);
+          await evaluate('document.getElementById("desktop-tab-connections").click()');
+          assert.equal(await evaluate('document.querySelector("#desktop-tab-connections").getAttribute("aria-selected")'),'true');
+          assert.equal(await evaluate('!!document.querySelector("#desktop-tab-flows.selected")'),true,
+            'Browsing another rail must not move the active document highlight');
+          assert.equal(await evaluate('getComputedStyle(document.getElementById("desktop-tab-connections"),"::before").borderTopWidth'),'1px');
+          assert.equal(await evaluate('getComputedStyle(document.getElementById("desktop-tab-connections"),"::before").borderBottomWidth'),'0px');
+          assert.equal(await evaluate('getComputedStyle(document.getElementById("desktop-tab-flows")).borderTopColor'),'rgba(0, 0, 0, 0)');
+          assert.ok(await evaluate(\`(() => {
+            const button=document.getElementById('desktop-tab-flows'),icon=button.querySelector('.codicon');
+            return icon.getBoundingClientRect().left-button.getBoundingClientRect().left>=4;
+          })()\`));
+          assert.ok(await evaluate(\`document.getElementById('desktop-tab-connections').getBoundingClientRect().bottom>=
+            document.querySelector('.chat-rail .desktop-header').getBoundingClientRect().bottom-1\`),
+            'The active tab border must meet the panel without a bottom gap');
+          await wait('Array.from(document.querySelectorAll(".container-app-list-item")).some(b=>b.textContent.includes("Highlight account"))');
+          await evaluate('Array.from(document.querySelectorAll(".container-app-list-item")).find(b=>b.textContent.includes("Highlight account")).click()');
+          await wait('document.querySelector("#desktop-tab-connections.selected")');
+          assert.deepEqual(await railStyle('desktop-tab-connections'),topicStyle);
+          const inset = await evaluate(\`(() => {
+            const tab=document.getElementById('desktop-tab-connections'),icon=tab.querySelector('.codicon');
+            const frame=getComputedStyle(tab,'::before'),tabBounds=tab.getBoundingClientRect(),iconBounds=icon.getBoundingClientRect();
+            return {
+              left:iconBounds.left-tabBounds.left-parseFloat(frame.left)-parseFloat(frame.borderLeftWidth),
+              top:iconBounds.top-tabBounds.top-parseFloat(frame.top)-parseFloat(frame.borderTopWidth),
+              bottom:tabBounds.bottom-iconBounds.bottom,
+              frameRadius:parseFloat(frame.borderBottomLeftRadius),
+              frameTopRadius:parseFloat(frame.borderTopLeftRadius),
+              highlightRadius:parseFloat(getComputedStyle(icon).borderBottomLeftRadius)
+            };
+          })()\`);
+          assert.ok(inset.left>=1 && inset.left<=2,'The border/highlight side gap must be 1–2px');
+          assert.ok(inset.top>=1 && inset.top<=2,'The border/highlight top gap must be 1–2px');
+          assert.ok(inset.bottom<=9,'Trim another 2px from the space below the icon');
+          assert.equal(inset.frameTopRadius,inset.highlightRadius+2,'Keep the top curvature unchanged');
+          assert.equal(inset.frameRadius,0,'The lower stem must join an outward flare, not round inward');
+          for (const id of await evaluate('Array.from(document.querySelectorAll(".desktop-header-tabs [role=tab]")).filter((_,i,tabs)=>i===0||i===tabs.length-1).map(tab=>tab.id)')) {
+            await evaluate('document.getElementById('+JSON.stringify(id)+').click()');
+            await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(()=>resolve())))');
+            const join = await evaluate(\`(() => {
+              const tab=document.getElementById(\${JSON.stringify(id)}), bounds=tab.getBoundingClientRect();
+              const frame=getComputedStyle(tab,'::before'), header=tab.closest('.desktop-header'),rail=tab.closest('.chat-rail');
+              return {left:bounds.left+parseFloat(frame.left),right:bounds.right-parseFloat(frame.right),bottom:bounds.bottom,
+                header:getComputedStyle(header).backgroundColor,panel:getComputedStyle(rail).backgroundColor};
+            })()\`);
+            const viewport=await evaluate('({width:innerWidth,height:innerHeight})');
+            const image=(await window.webContents.capturePage()).resize(viewport), size=image.getSize(), pixels=image.toBitmap({scaleFactor:1});
+            assert.equal(pixels.length,size.width*size.height*4);
+            const rgbAt=(x,y)=>{
+              const offset=(Math.floor(y)*size.width+Math.floor(x))*4;
+              return [pixels[offset+2],pixels[offset+1],pixels[offset]];
+            };
+            const matches=(x,y,color)=>rgbAt(x,y).every((channel,i)=>Math.abs(channel-Number(color.match(/\\d+/g)[i]))<=2);
+            for (const x of [join.left-3,join.right+2]) {
+              assert.ok(matches(x,join.bottom-7,join.header),'The upper outside of each flare stays in the header: '+JSON.stringify({id,join,size,x,actual:rgbAt(x,join.bottom-7)}));
+              assert.ok(matches(x,join.bottom-1,join.panel),'Both lower corners must spread outward into the panel, including end tabs: '+JSON.stringify({id,join,size,x,actual:rgbAt(x,join.bottom-1)}));
+            }
+            assert.ok(matches((join.left+join.right)/2,join.bottom-1,join.panel),'The panel continues through the tab without a bottom border');
+          }
+          await evaluate('document.getElementById("desktop-tab-connections").click()');
+          await evaluate('document.getElementById("desktop-tab-host-tasks").click()');
+          await wait('Array.from(document.querySelectorAll(".container-app-list-item")).some(b=>b.textContent.includes("Highlight runner"))');
+          await evaluate('Array.from(document.querySelectorAll(".container-app-list-item")).find(b=>b.textContent.includes("Highlight runner")).click()');
+          await wait('document.querySelector("#desktop-tab-host-tasks.selected")');
+          assert.deepEqual(await railStyle('desktop-tab-host-tasks'),topicStyle);
+          await select('Highlight flow');
+          await wait('document.querySelector("#desktop-tab-flows.selected")');
+          await evaluate('document.querySelector(".document-tab.selected .document-tab-close").click()');
+          await wait('document.querySelector("#desktop-tab-host-tasks.selected")');
+          await select('placement-preview');
+          await wait('document.querySelectorAll(".desktop-header-tabs .selected").length === 0');
+          console.log('tabs-browser: right rail matches the active document and left topic styling');
+          await evaluate('localStorage.removeItem("working-memory.desktop.document-tabs:v1:tab-test")');
+          await window.loadURL(url);
+          await wait('document.querySelectorAll(".document-tab").length === 4');
+          async function pinMenu(id, label) {
+            const bounds = await evaluate(\`(() => {
+              const tab = [...document.querySelectorAll('.document-tab-select')].find(tab => tab.textContent.trim() === \${JSON.stringify(id)});
+              const bounds = tab.getBoundingClientRect();
+              return {x:Math.round(bounds.left+bounds.width/2),y:Math.round(bounds.top+bounds.height/2)};
+            })()\`);
+            window.webContents.sendInputEvent({type:'mouseDown',button:'right',...bounds,clickCount:1});
+            window.webContents.sendInputEvent({type:'mouseUp',button:'right',...bounds,clickCount:1});
+            await wait('document.querySelector(".document-tab-menu") !== null');
+            await evaluate(\`[...document.querySelectorAll('.document-tab-menu button')].find(button => button.textContent.trim() === \${JSON.stringify(label)}).click()\`);
+            await wait('document.querySelector(".document-tab-menu") === null');
+          }
+          const closeSlot = await evaluate(\`(() => {
+            const tab = [...document.querySelectorAll('.document-tab')].find(tab => tab.querySelector('.document-tab-label').textContent === 'third');
+            const bounds = tab.getBoundingClientRect(), button = tab.querySelector('.document-tab-close').getBoundingClientRect();
+            return {right: bounds.right-button.right, top: button.top-bounds.top, width: button.width, height: button.height};
+          })()\`);
+          await pinMenu('third', 'Pin tab');
+          assert.deepEqual(await order(), ['third', 'first', 'second', 'fourth']);
+          assert.equal(await selected(), 'third');
+          assert.deepEqual(await evaluate(\`(() => {
+            const tab = document.querySelector('.document-tab.pinned'), button = tab.querySelector('button.document-tab-pin');
+            const bounds = tab.getBoundingClientRect(), slot = button.getBoundingClientRect();
+            return {pins: tab.querySelectorAll('.codicon-pinned').length, closes: tab.querySelectorAll('.document-tab-close, .codicon-close').length,
+              label: button.getAttribute('aria-label'), title: button.title, draggable: button.draggable,
+              visible: getComputedStyle(button).visibility, display: getComputedStyle(button).display,
+              slot: {right: bounds.right-slot.right, top: slot.top-bounds.top, width: slot.width, height: slot.height}};
+          })()\`), {pins:1,closes:0,label:'Unpin third',title:'Unpin third',draggable:false,visible:'visible',display:'grid',slot:closeSlot});
+          await evaluate('window.__tabsTest.open("workstream","pin-preview")');
+          await wait('document.querySelector(".document-tab.preview") !== null');
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'first', 'second', 'fourth']);
+          await pinMenu('pin-preview', 'Pin tab');
+          assert.equal(await evaluate('document.querySelector(".document-tab.preview")'), null);
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'first', 'second', 'fourth']);
+          await evaluate('window.__tabsTest.open("workstream","later-preview")');
+          await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent === "later-preview"');
+          await evaluate('window.__tabsTest.open("workstream","replacement-preview")');
+          await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent === "replacement-preview"');
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'replacement-preview', 'first', 'second', 'fourth']);
+          await drag('fourth', 'third', false);
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'fourth', 'replacement-preview', 'first', 'second']);
+          await drag('third', 'second', true);
+          assert.deepEqual(await order(), ['pin-preview', 'third', 'fourth', 'replacement-preview', 'first', 'second']);
+          assert.equal(await selected(), 'replacement-preview');
+          assert.deepEqual((await persisted()).tabs.filter(tab=>tab.pinned).map(tab=>tab.identifier), ['pin-preview','third']);
+          await window.loadURL(url);
+          await wait('document.querySelectorAll(".document-tab").length === 5');
+          assert.deepEqual(await order(), ['pin-preview', 'third', 'fourth', 'first', 'second']);
+          assert.equal(await evaluate('document.querySelectorAll(".document-tab.pinned").length'), 2);
+          assert.equal(await selected(), 'pin-preview');
+          await pinMenu('pin-preview', 'Unpin tab');
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'fourth', 'first', 'second']);
+          await evaluate('window.__tabsTest.open("workstream","after-unpin")');
+          await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent === "after-unpin"');
+          assert.deepEqual(await order(), ['third', 'after-unpin', 'pin-preview', 'fourth', 'first', 'second']);
+          assert.deepEqual((await persisted()).tabs.filter(tab=>tab.pinned).map(tab=>tab.identifier), ['third']);
+          await window.loadURL(url);
+          await wait('document.querySelectorAll(".document-tab").length === 5');
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'fourth', 'first', 'second']);
+          assert.equal(await evaluate('document.querySelectorAll(".document-tab.pinned").length'), 1);
+          console.log('tabs-browser: native right-click pin/unpin, preview promotion, pin-group drag boundaries and restore passed');
+          await pinMenu('fourth', 'Pin tab');
+          await select('first');
+          const beforeUnpin = await order();
+          async function clickTabControl(id, selector) {
+            const bounds = await evaluate(\`(() => {
+              const tab = [...document.querySelectorAll('.document-tab')].find(tab => tab.querySelector('.document-tab-label').textContent === \${JSON.stringify(id)});
+              const bounds = tab.querySelector(\${JSON.stringify(selector)}).getBoundingClientRect();
+              return {x:Math.round(bounds.left+bounds.width/2),y:Math.round(bounds.top+bounds.height/2)};
+            })()\`);
+            window.webContents.sendInputEvent({type:'mouseDown',button:'left',...bounds,clickCount:1});
+            window.webContents.sendInputEvent({type:'mouseUp',button:'left',...bounds,clickCount:1});
+          }
+          await clickTabControl('fourth', '.document-tab-pin');
+          await wait(\`!document.querySelector('button[aria-label="Unpin fourth"]')\`);
+          assert.deepEqual(await order(), beforeUnpin);
+          assert.equal(await selected(), 'first');
+          assert.deepEqual((await persisted()).tabs.filter(tab=>tab.pinned).map(tab=>tab.identifier), ['third']);
+          assert.equal(await evaluate(\`document.querySelector('button[aria-label="Close fourth"] .codicon-close') !== null\`), true);
+          await clickTabControl('fourth', '.document-tab-close');
+          await wait('document.querySelectorAll(".document-tab").length === 4');
+          assert.deepEqual(await order(), beforeUnpin.filter(id=>id!=='fourth'));
+          assert.equal(await selected(), 'first');
+          for (const key of ['Return', 'Space']) {
+            if (key === 'Space') await pinMenu('third', 'Pin tab');
+            await select('first');
+            await evaluate(\`document.querySelector('button[aria-label="Unpin third"]').focus()\`);
+            window.webContents.sendInputEvent({type:'keyDown',keyCode:key});
+            if (key === 'Return') window.webContents.sendInputEvent({type:'char',keyCode:'\\r'});
+            window.webContents.sendInputEvent({type:'keyUp',keyCode:key});
+            await wait(\`document.querySelector('button[aria-label="Close third"]') !== null\`);
+            assert.deepEqual(await order(), ['third','pin-preview','first','second']);
+            assert.equal(await selected(), 'first');
+          }
+          await pinMenu('third', 'Pin tab');
+          await pinMenu('third', 'Close');
+          await wait('document.querySelectorAll(".document-tab").length === 3');
+          assert.deepEqual(await order(), ['pin-preview','first','second']);
+          console.log('tabs-browser: pin replaces X, pointer and keyboard unpin without closing or selecting, next X closes only its tab');
+          await evaluate(\`localStorage.setItem("working-memory.desktop.document-tabs:v1:tab-test",JSON.stringify({
+            version:1,tabs:[{kind:"Flow",identifier:"00000000-0000-4000-8000-000000000002",pinned:true},
+              {kind:"connection",identifier:"00000000-0000-4000-8000-000000000005"},
+              {kind:"workstream",identifier:"first"}],selectedKey:"Flow:00000000-0000-4000-8000-000000000002"
+          }))\`);
+          await window.loadURL(url);
+          await wait('document.querySelector(".flow-view .canvas .svelte-flow__node")');
+          assert.equal(await selected(),'Highlight flow','Corrupted saved Flow tabs must restore the native view and title');
+          assert.equal((await persisted()).selectedKey,'flow:00000000-0000-4000-8000-000000000002');
+          const platform=await evaluate('window.__tabsTest.platform');
+          const flow=platform.flows[0], nativeVM=toResourceDocumentViewModel({
+            kind:'Flow',metadata:{id:flow.id,labels:{},createdAt:1,updatedAt:2,deletedAt:null,resourceVersion:2},
+            spec:{definition:flow.definition},status:{}
+          });
+          const wmId='00000000-0000-4000-8000-000000000005';
+          const wmVM=toResourceDocumentViewModel({
+            kind:'Connection',metadata:{id:wmId,labels:{},createdAt:1,updatedAt:2,deletedAt:null,resourceVersion:2},
+            spec:{name:'Fixture Working Memory',workingMemory:{clientId:'00000000-0000-4000-8000-000000000006'}},status:{connected:true}
+          });
+          await evaluate('window.__tabsTest.platformVMs='+JSON.stringify({[flow.id]:nativeVM,[wmId]:wmVM}));
+          for(let iteration=0;iteration<3;iteration++) {
+            await select('first');
+            const reads=await evaluate('window.__tabsTest.reads.length');
+            await evaluate('window.__tabsTest.change('+JSON.stringify({
+              mcpUrl:'http://127.0.0.1:7717/mcp',change:{resourceVersion:iteration+2,reset:false,
+                changes:[{kind:'Flow',id:flow.id,resourceVersion:iteration+2,deleted:false}]}
+            })+')');
+            await wait('window.__tabsTest.reads.length>'+reads);
+            await select('Highlight flow');
+            await wait('window.__tabsTest.reads.filter(id=>id==='+JSON.stringify(flow.id)+').length==='+(iteration+1));
+            await wait('document.querySelector(".flow-view .canvas .svelte-flow__node")');
+            assert.equal(await selected(),'Highlight flow','Refresh must not replace the Flow diagram with JSON');
+            assert.ok((await persisted()).tabs.some(tab=>tab.kind==='flow'&&tab.identifier===flow.id&&tab.pinned),
+              'Refresh must retain the pinned Flow identity');
+          }
+          console.log('tabs-browser: generic Flow restore and repeated inactive refresh retain the native diagram');
+          await select('Fixture Working Memory');
+          await wait("document.querySelector('input.platform-page-title')?.value==='Fixture Working Memory'");
+          assert.equal((await persisted()).selectedKey,'connection:'+wmId,
+            'Working Memory connection tabs must restore alongside OAuth connections');
+          assert.ok(await evaluate('document.body.innerText.includes("No MCP client or owner credential is supplied to runners")'));
+          console.log('tabs-browser: Working Memory connection restores its native view');
+          await select('Highlight flow');
+          await wait(\`document.querySelector('.flow-view .platform-page-head [aria-label="Delete Flow"]')\`);
+          assert.ok(await evaluate(\`!!document.querySelector('.flow-view .platform-page-head [aria-label="Delete Flow"] .codicon-trash')\`),
+            'Delete Flow must use the trash glyph in the top header');
+          assert.equal(await evaluate(\`document.querySelector('[aria-label="Delete Flow"]').textContent.trim()\`),'',
+            'Delete Flow must have no visible text');
+          const deleteClick = () => evaluate(\`document.querySelector('[aria-label="Delete Flow"]').click()\`);
+          await deleteClick();
+          await wait('window.__tabsTest.deletions?.length===1');
+          assert.equal(await selected(),'Highlight flow','Cancelling deletion must retain the tab');
+          assert.ok(await evaluate('!!document.querySelector(".flow-view .svelte-flow__node")'));
+          assert.deepEqual(await evaluate('window.__tabsTest.deletions[0]'),{id:flow.id,revision:flow.revision});
+          await evaluate('window.__tabsTest.deleteResult="refuse"');
+          await deleteClick();
+          await wait(\`document.querySelector('.flow-view [role="alert"]')?.textContent.includes('pending flow items')\`);
+          assert.equal(await selected(),'Highlight flow','Refused deletion must retain the usable tab');
+          await evaluate('window.__tabsTest.deleteResult="confirm"');
+          await deleteClick();
+          await wait('!Array.from(document.querySelectorAll(".document-tab")).some(tab=>tab.textContent.includes("Highlight flow"))');
+          await wait('!JSON.parse(localStorage.getItem("working-memory.desktop.document-tabs:v1:tab-test")).tabs.some(tab=>tab.kind==="flow")');
+          await evaluate('document.getElementById("desktop-tab-flows").click()');
+          await wait('!Array.from(document.querySelectorAll(".container-app-list-item")).some(button=>button.textContent.includes("Highlight flow"))');
+          assert.equal(await evaluate('window.__tabsTest.platform.runners.length'),1);
+          assert.equal(await evaluate('window.__tabsTest.platform.connections.length'),2);
+          console.log('tabs-browser: top-header icon-only Flow deletion preserves cancellation/refusal, closes the tab and refreshes the catalog');
           window.destroy();
           app.exit(0);
         }).catch(error => { console.error(error); app.exit(1); });
@@ -420,6 +716,12 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       expect(stdout, stderr).toContain('tabs-browser: unsaved edits and inactive save completion passed');
       expect(stdout, stderr).toContain('tabs-browser: manual selection history and inactive close passed');
       expect(stdout, stderr).toContain('tabs-browser: canonical active-topic highlight, native rail drops, exports, reorder and failure cleanup passed');
+      expect(stdout, stderr).toContain('tabs-browser: right rail matches the active document and left topic styling');
+      expect(stdout, stderr).toContain('tabs-browser: generic Flow restore and repeated inactive refresh retain the native diagram');
+      expect(stdout, stderr).toContain('tabs-browser: Working Memory connection restores its native view');
+      expect(stdout, stderr).toContain('tabs-browser: top-header icon-only Flow deletion preserves cancellation/refusal, closes the tab and refreshes the catalog');
+      expect(stdout, stderr).toContain('tabs-browser: native right-click pin/unpin, preview promotion, pin-group drag boundaries and restore passed');
+      expect(stdout, stderr).toContain('tabs-browser: pin replaces X, pointer and keyboard unpin without closing or selecting, next X closes only its tab');
     } finally {
       await server.close();
       await rm(directory, { recursive: true, force: true });

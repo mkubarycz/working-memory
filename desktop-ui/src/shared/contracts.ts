@@ -9,6 +9,7 @@ import type {
 import type { PanelData } from '../../../shared/panelData';
 import type { DocumentChanges } from '../../../shared/documentChanges';
 import type { HostTaskDesktopApi } from './hostTasks';
+import type { FlowDesktopApi } from '../../../shared/flows';
 import type { InstanceIdentityApi } from './instanceIdentity';
 import type { WorkstreamSection } from '../../../shared/panelData';
 import type {
@@ -506,7 +507,7 @@ export interface DesktopBuildInfo {
   development: boolean;
 }
 
-export interface DesktopApi extends HostTaskDesktopApi, InstanceIdentityApi {
+export interface DesktopApi extends HostTaskDesktopApi, InstanceIdentityApi, FlowDesktopApi {
   getEmbeddingDashboard(): Promise<import('./embeddings').EmbeddingDashboard>;
   getEmbeddingDiagnostics(): Promise<import('./embeddings').EmbeddingDiagnostics>;
   setEmbeddingAction(action: import('./embeddings').EmbeddingAction): Promise<import('./embeddings').EmbeddingDashboard>;

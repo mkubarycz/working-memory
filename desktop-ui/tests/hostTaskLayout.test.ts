@@ -21,21 +21,23 @@ function attribute(node: Node, name: string): string | undefined {
   return Array.isArray(value) ? value.map((part: Node) => part.data ?? '').join('') : undefined;
 }
 
-it('places the task list beside Container Apps and task details in the document stage, not the footer', () => {
+it('places the canonical Runner list beside Container Apps and its editor in the document stage', () => {
   const source = readFileSync(resolve(root, 'src/renderer/App.svelte'), 'utf8');
   const entries = nodes(parse(source, { modern: true }));
   const main = entries.find(({ node }) => node.type === 'RegularElement' && node.name === 'main'
     && attribute(node, 'class') === 'main')!.node;
   const directElements = main.fragment.nodes.filter((node: Node) => node.type === 'RegularElement');
   expect(attribute(directElements[0], 'class')).toBe('stage-content');
-  expect(entries.filter(({ node }) => node.type === 'Component' && node.name === 'HostTasks')).toHaveLength(1);
-  for (const entry of entries.filter(({ node }) => node.type === 'Component' && node.name === 'HostTasks')) {
+  const catalogs = entries.filter(({ node }) => node.type === 'Component' && node.name === 'PlatformCatalog'
+    && attribute(node, 'mode') === 'runners');
+  expect(catalogs).toHaveLength(1);
+  for (const entry of catalogs) {
     expect(entry.parents).not.toContain(main);
     expect(entry.parents.some((parent) => attribute(parent, 'role') === 'tabpanel')).toBe(true);
     expect(entry.parents.some((parent) => attribute(parent, 'id') === 'desktop-panel-host-tasks')).toBe(true);
     expect(entry.parents.some(parent => parent.name === 'aside' && attribute(parent, 'class') === 'chat-rail')).toBe(true);
   }
-  const detail = entries.find(({ node }) => node.type === 'Component' && node.name === 'HostScripts')!;
+  const detail = entries.find(({ node }) => node.type === 'Component' && node.name === 'RunnerEditor')!;
   expect(detail.parents).toContain(main);
   expect(detail.parents.some(parent => attribute(parent, 'class')?.includes('document-host'))).toBe(true);
   const trigger = entries.find(({ node }) => node.type === 'RegularElement' && node.name === 'button'
@@ -43,20 +45,21 @@ it('places the task list beside Container Apps and task details in the document 
   expect(attribute(trigger.node, 'aria-haspopup')).toBeUndefined();
   expect(trigger.parents.some(parent => attribute(parent, 'role') === 'tablist')).toBe(true);
   expect(trigger.parents.some(parent => parent.name === 'footer')).toBe(false);
-  expect(source.indexOf('>Container Apps</button>')).toBeLessThan(source.indexOf('>Host Tasks</button>'));
+  expect(source.indexOf('id="desktop-tab-container-apps"')).toBeLessThan(source.indexOf('id="desktop-tab-host-tasks"'));
   expect(trigger.parents).not.toContain(main);
 
-  const panel = readFileSync(resolve(root, 'src/renderer/HostTasks.svelte'), 'utf8');
+  const panel = readFileSync(resolve(root, 'src/renderer/PlatformCatalog.svelte'), 'utf8');
   const panelNodes = nodes(parse(panel, { modern: true }));
   expect(panelNodes.some(({ node }) => node.name === 'dialog')).toBe(false);
-  expect(panelNodes.filter(({ node }) => node.type === 'Component' && node.name === 'HostScripts')).toHaveLength(1);
+  expect(entries.filter(({ node }) => node.type === 'Component' && node.name === 'RunnerEditor')).toHaveLength(1);
   expect(panel).not.toMatch(/Thrive|Windows|workflow|showModal/);
   expect(source.includes('openDocumentTab(documentTabsState(), hostTaskDocument(task), false)')).toBe(true);
-  expect(source.includes('await window.workingMemory.createHostScript()')).toBe(true);
+  expect(panel).toContain("action: 'runner-create'");
   expect(source.includes('newHostTaskDocument')).toBe(false);
-  expect(source).toContain("reference.kind === 'host-task' && instanceFeatures.hostTasks");
-  expect(source).toContain('onSelect={openHostTask}');
-  expect(source.includes('onAdd={addHostTask}')).toBe(true);
+  expect(source).toContain("reference.kind === 'host-task'");
+  expect(source).not.toContain("reference.kind === 'host-task' && instanceFeatures.hostTasks");
+  expect(source).toContain('onSelect={(id, name) => openHostTask({ id, name })}');
+  expect(source).not.toContain('onAdd={addHostTask}');
   expect(source).toContain('onTaskRead={updateHostTaskTitle}');
   expect(source).toContain('hidden={activeHeaderTab !== \'host-tasks\'} inert={activeHeaderTab !== \'host-tasks\'}');
   const styles = readFileSync(resolve(root, 'src/renderer/style.css'), 'utf8');

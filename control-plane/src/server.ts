@@ -38,6 +38,8 @@ import {
 import { openStore, type Store, ConflictError, NotFoundError } from './store.js';
 import { createDocumentChangeFeed } from './documentChangeFeed.js';
 import { HostTaskBroker, HOST_TASK_CLEANUP_INTERVAL_MS, type HostTaskOptions } from './hostTasks.js';
+import { FlowPlatform, FlowError } from './flows.js';
+import { RunnerConnections } from './runnerConnections.js';
 import { InstanceFeatureStore } from './instanceFeatures.js';
 import { Observability, ObservabilityConnectionError } from './observability.js';
 import { AccessError, InstanceAccess, type InstancePrincipal } from './instanceAccess.js';
@@ -272,7 +274,8 @@ export function createMcpServer(
       } catch (err) {
         return asError((err as Error).message);
       }
-      return asText(store.createDocument({ kind, labels, spec: validatedSpec, status }));
+      try { return asText(store.createDocument({ kind, labels, spec: validatedSpec, status })); }
+      catch (error) { return asError((error as Error).message); }
     },
   );
 
@@ -571,12 +574,12 @@ export function createMcpServer(
   return server;
 }
 
-async function readJsonBody(req: http.IncomingMessage): Promise<unknown> {
+async function readJsonBody(req: http.IncomingMessage, maxBytes = 1024 * 1024): Promise<unknown> {
   const chunks: Buffer[] = [];
   let bytes = 0;
   for await (const chunk of req) {
     bytes += Buffer.byteLength(chunk);
-    if (bytes > 1024 * 1024) throw new Error('JSON request exceeds the 1 MiB limit.');
+    if (bytes > maxBytes) throw new Error(maxBytes === 1024 * 1024 ? 'JSON request exceeds the 1 MiB limit.' : `JSON request exceeds the ${maxBytes} byte limit.`);
     chunks.push(chunk as Buffer);
   }
   if (chunks.length === 0) {
@@ -637,7 +640,9 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     throw error;
   }
   const hostTasks = new HostTaskBroker(store.db, opts);
+  const flows = new FlowPlatform(store, opts.hostTaskClock);
   const access = new InstanceAccess(store.db, hostTasks.identity, opts.hostTaskClock);
+  const runnerConnections = new RunnerConnections(store, flows, access, opts.hostTaskClock);
   const sessions = new McpSessions(store.db, opts.sessionDiagnostics);
   const observability = new Observability(store.db, () => hostTasks.features.observabilityEnabled);
   const embeddings = new EmbeddingIndexer(store.db, () => new InstanceFeatureStore(store.db).read().search, observability);
@@ -924,6 +929,46 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
           console.error('[backup] Database snapshot failed:', error);
           endJson(res, 500, { error: error instanceof Error ? error.message : 'Database snapshot failed.' });
         }
+      }
+      return;
+    }
+    if (url.pathname === '/flows/v1') {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        if (req.headers.origin || url.search) throw new FlowError(400, 'Use the trusted desktop connection.');
+        if (!hostTasks.identity.authenticate(token)) throw new FlowError(401, 'Sign in as the instance owner to manage Flows and Runners.');
+        if (req.method !== 'POST') throw new FlowError(405, 'Flows accepts POST only.');
+        if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') throw new FlowError(415, 'JSON required.');
+        endJson(res, 200, flows.operate(await readJsonBody(req, 3 * 1024 * 1024)));
+      } catch (error) {
+        if (error instanceof FlowError) endJson(res, error.status, { error: error.message });
+        else if (error instanceof z.ZodError || error instanceof SyntaxError) endJson(res, 400, { error: 'Invalid Flows request: ' + error.message });
+        else throw error;
+      }
+      return;
+    }
+    if (url.pathname === '/runner-connections/v1' || url.pathname === '/runner-connections/v1/issue'
+      || url.pathname === '/runner-connections/v1/provision') {
+      res.setHeader('Cache-Control', 'no-store');
+      try {
+        if (req.headers.origin || url.search) throw new AccessError(400, 'Runner connections do not accept browser Origin or query credentials.');
+        if (req.method !== 'POST') throw new AccessError(405, 'Runner connections accept POST only.');
+        if (req.headers['content-type']?.split(';')[0].trim() !== 'application/json') throw new AccessError(415, 'JSON required.');
+        if (url.pathname !== '/runner-connections/v1' && !hostTasks.identity.authenticate(token)) {
+          throw new AccessError(401, 'Sign in as the owner to provision or issue runner connections.');
+        }
+        const body = await readJsonBody(req);
+        if (url.pathname.endsWith('/provision')) {
+          const input = z.object({ renew: z.boolean().default(false) }).strict().parse(body);
+          endJson(res, 200, runnerConnections.provision(token, input.renew));
+        } else if (url.pathname.endsWith('/issue')) {
+          endJson(res, 200, runnerConnections.issue(body, '/runner-connections/v1'));
+        } else endJson(res, 200, runnerConnections.operate(token, body));
+      } catch (error) {
+        if (error instanceof AccessError || error instanceof FlowError) endJson(res, error.status, { error: error.message });
+        else if (error instanceof ConflictError) endJson(res, 409, { error: error.message });
+        else if (error instanceof z.ZodError || error instanceof SyntaxError) endJson(res, 400, { error: 'Invalid runner connection request: ' + error.message });
+        else throw error;
       }
       return;
     }

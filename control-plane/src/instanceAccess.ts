@@ -71,6 +71,48 @@ export class InstanceAccess {
       access: client.access === 'write' ? 'write' : 'read', permissions: permissions(client) } : null;
   }
 
+  authenticateClient(id: string): InstancePrincipal | null {
+    const client = this.db.prepare(`SELECT id,credential_hash,access,permissions FROM instance_clients
+      WHERE id=? AND revoked_at IS NULL AND expires_at>?`).get(id, this.clock());
+    return client ? { key: String(client.credential_hash), role: 'client', clientId: String(client.id),
+      access: client.access === 'write' ? 'write' : 'read', permissions: permissions(client) } : null;
+  }
+
+  approveRunnerClient(ownerToken: string, connectionId: string, renew = false): string {
+    this.requireOwner(ownerToken);
+    const label = `Working Memory runners (${connectionId})`;
+    const existing = this.db.prepare('SELECT * FROM instance_clients WHERE label=?').all(label);
+    if (existing.length > 1) throw new AccessError(409, 'Multiple dedicated runner clients exist. Review Settings > Access.');
+    if (existing[0]) {
+      const client = existing[0];
+      if (!renew) return String(client.id);
+      const grant = emptyInstancePermissions();
+      grant.content.create = true; grant.content.read = true; grant.content.update = true;
+      if (client.revoked_at !== null || JSON.stringify(permissions(client)) !== JSON.stringify(grant)) {
+        throw new AccessError(409, 'Revoked or changed runner grants cannot be renewed. Review Settings > Access explicitly.');
+      }
+      const requestId = randomUUID(), now = this.clock();
+      this.db.prepare(`INSERT INTO instance_access_requests
+        (id,secret_hash,label,client_id,access,source,state,created_at,expires_at,permissions)
+        VALUES(?,?,?,?,?,?,'pending',?,?,?)`)
+        .run(requestId, credentialHash(randomBytes(32).toString('base64url')), label, client.id, client.access,
+          'Owner-approved Working Memory connection renewal', now, now + requestLifetime, JSON.stringify(grant));
+      this.decide(ownerToken, requestId, true);
+      const issued = this.claimApproved(requestId);
+      if (issued.state !== 'issued') throw new AccessError(409, 'Runner client renewal was not completed.');
+      return issued.clientId;
+    }
+    const request = this.request({ label, access: 'write', refresh: false }, '', 'Working Memory Connection provisioning');
+    const grant = emptyInstancePermissions();
+    grant.content.create = true; grant.content.read = true; grant.content.update = true;
+    this.setPermissions(ownerToken, request.requestId, 'request', grant);
+    this.decide(ownerToken, request.requestId, true);
+    const issued = this.claim(request.requestId, request.requestSecret);
+    if (issued.state !== 'issued') throw new AccessError(409, 'Runner client approval was not completed.');
+    // No general-service bearer leaves the control plane. The broker uses the approved identity.
+    return issued.clientId;
+  }
+
   request(input: { label: string; access: 'read' | 'write'; refresh: boolean }, token: string, source: string) {
     this.limitRequests();
     const now = this.clock();
