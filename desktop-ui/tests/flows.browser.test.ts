@@ -202,7 +202,7 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
       app.setPath('userData',${JSON.stringify(join(directory, 'profile'))});
       app.whenReady().then(async()=>{
         ipcMain.handle('flows:operation',(_event,operation)=>operation);
-        const win=new BrowserWindow({show:false,width:1350,height:1200,
+        const win=new BrowserWindow({show:false,width:1350,height:1200,enableLargerThanScreen:true,
           webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:true,nodeIntegration:false}});
         const rendererErrors=[];
         win.webContents.on('console-message',event=>{
