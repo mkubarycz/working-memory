@@ -122,7 +122,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each(cases)(
   }, 20000,
 );
 
-it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).for([
   { name: 'close', maximized: false, unmaximize: false },
   { name: 'quit', maximized: false, unmaximize: false },
   { name: 'quit maximized', maximized: true, unmaximize: false },
@@ -151,10 +151,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
           workArea: display.workArea, primary: display.id === primary.id,
         }));
         const options = { defaultWidth: 1280, defaultHeight: 820, minWidth: 900, minHeight: 600 };
+        if (primary.workArea.width < 980 || primary.workArea.height < 650) { app.exit(77); return; }
         const restoring = process.argv.includes('--restore');
         const saved = restoring ? await readWindowBounds(stateFile) : null;
         let initial = {
-          x: primary.workArea.x + 80, y: primary.workArea.y + 80, width: 1000, height: 700,
+          x: primary.workArea.x + 30, y: primary.workArea.y + 10,
+          width: Math.min(1000, primary.workArea.width - 80),
+          height: Math.min(700, primary.workArea.height - 50),
         };
         if (${fixture.name === 'close spanning monitors'}) {
           const upper = displays.find(({ workArea: area }) =>
@@ -187,10 +190,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
           return;
         }
         assert.deepEqual(window.getBounds(), initial, 'initial native bounds');
-        window.setBounds({ ...initial, x: initial.x + 25, y: initial.y + 20, width: 1050, height: 740 });
+        const resized = { ...initial, x: initial.x + 25, y: initial.y + 20,
+          width: Math.min(1050, primary.workArea.width - 80),
+          height: Math.min(740, primary.workArea.height - 40) };
+        window.setBounds(resized);
         await pause();
         const expected = { bounds: window.getNormalBounds(), maximized: ${fixture.maximized} };
-        assert.deepEqual(expected.bounds, { ...initial, x: initial.x + 25, y: initial.y + 20, width: 1050, height: 740 });
+        assert.deepEqual(expected.bounds, resized);
         if (${fixture.maximized || fixture.unmaximize}) {
           window.maximize();
           await pause();
