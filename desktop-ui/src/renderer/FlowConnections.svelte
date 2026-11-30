@@ -8,7 +8,8 @@
   let connection = $state<OAuthConnection | WorkingMemoryConnection | null>(null), revision = $state(0);
   let concurrency = $state(1), minIntervalMs = $state(0), clientSecret = $state('');
   let entries = $state<ExecutionQueueEntry[]>([]), dirty = $state(false), tab = $state('settings');
-  let error = $state(''), notice = $state(''), busy = $state(false), mounted = true, loading = false;
+  let error = $state(''), notice = $state(''), busy = $state(false), mounted = true;
+  let loading: Promise<void> | null = null;
   const isGmail = $derived(connection && !('type' in connection) ? connection.authorizationUrl.startsWith('https://accounts.google.com/') : false);
   let gmailRunner = $state<{ id: string; name: string } | null>(null);
   async function connect() {
@@ -21,10 +22,9 @@
     await load(); notice = isGmail && gmailRunner ? 'Account connected. The Gmail starter runners are ready to build and test.'
       : 'Account connected. Select it in a Runner configuration.';
   }
-  async function load() {
-    if (loading) return;
-    loading = true;
-    try {
+  function load(resetDraft = false): Promise<void> {
+    if (loading) return loading;
+    loading = (async () => {
       const settings = await window.workingMemory.readConnectionSettings(connectionId);
       const snapshot = await window.workingMemory.flowOperation({ action: 'snapshot' });
       if (!mounted) return;
@@ -32,16 +32,23 @@
       const listing = snapshot.flows.flatMap(flow => flow.definition.stages).find(stage => /list\s+(gmail\s+)?messages/i.test(stage.name));
       const runner = snapshot.runners.find(runner => runner.id === listing?.runnerId);
       gmailRunner = runner ? { id: runner.id, name: runner.name } : null;
-      if (!dirty) {
+      if (!dirty || resetDraft) {
         connection = settings;
         revision = settings.revision; concurrency = settings.concurrency; minIntervalMs = settings.minIntervalMs;
+        dirty = false;
         onTitle(connection.name);
       }
-    } finally { loading = false; }
+    })().finally(() => { loading = null; });
+    return loading;
   }
   async function perform(action: () => Promise<void>) {
     busy = true; error = ''; notice = '';
-    try { await action(); } catch (cause) { error = cause instanceof Error ? cause.message : String(cause); }
+    try {
+      // Drain polls before mutating so their replies cannot cross the write boundary.
+      await loading;
+      if (!mounted) return;
+      await action();
+    } catch (cause) { if (mounted) error = cause instanceof Error ? cause.message : String(cause); }
     finally { busy = false; }
   }
   async function save() {
@@ -51,7 +58,7 @@
     else await window.workingMemory.saveFlowConnection({ id: connection.id, name: connection.name, clientId: connection.clientId,
         authorizationUrl: connection.authorizationUrl, tokenUrl: connection.tokenUrl, scopes: connection.scopes,
         revision, concurrency, minIntervalMs });
-    dirty = false; await load(); notice = 'Connection settings saved.';
+    await load(true); if (mounted) notice = 'Connection settings saved.';
   }
   onMount(() => {
     void perform(load);
@@ -81,6 +88,7 @@
         <p class="hint">Dedicated client: <code>{connection.clientId || 'Approval incomplete'}</code>.
           Expiry, revocation and permissions are checked on every call. Review the client in Settings &gt; Access.</p>
         <button disabled={busy} onclick={() => perform(async () => {
+          if (dirty) await save();
           await window.workingMemory.provisionWorkingMemoryConnection(true); await load();
           notice = 'Client access explicitly renewed. No runner was published or enabled.';
         })}>Approve 90-day renewal</button>
@@ -98,6 +106,7 @@
           <span class="codicon codicon-sign-in" aria-hidden="true"></span> {busy ? 'Working…' : isGmail ? 'Connect Gmail' : 'Sign in'}
         </button>
         <button disabled={busy || !connection.connected} onclick={() => perform(async () => {
+          if (dirty) await save();
           await window.workingMemory.disconnectFlowAccount(connectionId); await load(); notice = 'Account disconnected.';
         })}>Disconnect</button>
       </div>

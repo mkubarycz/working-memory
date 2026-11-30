@@ -18,6 +18,8 @@ export const runnerConnectionOperationSchema = z.discriminatedUnion('operation',
     spec: z.record(z.string(), z.unknown()) }).strict(),
 ]);
 export const runnerConnectionRequestSchema = z.object({
-  jobId: z.string().uuid(), sequence: z.number().int().nonnegative(),
+  jobId: z.string().uuid(),
+  // Deprecated: accepted for immutable published runner images, never used for authorization or ordering.
+  sequence: z.number().int().nonnegative().optional(),
   request: runnerConnectionOperationSchema,
 }).strict();

@@ -1,4 +1,4 @@
-import { createHash, createPublicKey, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createPublicKey, timingSafeEqual } from 'node:crypto';
 
 export const MAX_BYTES = 40 * 1024 * 1024;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
@@ -24,15 +24,6 @@ function clean(state, now) {
   for (const [id, device] of Object.entries(state.devices)) {
     if (device.state === 'pending' && device.expires <= now || device.state === 'revoked' && device.updated < now - 30 * 86400_000) delete state.devices[id];
   }
-}
-export function approve(state, code, now = Date.now()) {
-  if (!/^[A-F0-9]{12}$/.test(code)) throw new Error('Use the 12-character pairing code shown on the device.');
-  const device = Object.values(state.devices ?? {}).find(item => item.code === code && item.state === 'pending' && item.expires > now);
-  if (!device) throw new Error('No live pending device has that code.');
-  device.state = 'connected';
-  device.updated = now;
-  delete device.code;
-  return { id: device.id, name: device.name, state: device.state };
 }
 export function revoke(state, id, now = Date.now()) {
   if (!UUID.test(id) || !state.devices?.[id]) throw new Error('Device not found.');
@@ -93,32 +84,37 @@ export function createService(storage, configuration, now = Date.now) {
             || body.name.length > 80 || /[\u0000-\u001f\u007f]/.test(body.name)) fail(400, 'Invalid device registration.');
           if (!device) {
             if (Object.keys(state.devices).length >= 200) fail(429, 'Device capacity reached. Contact the owner.');
-            let code;
-            do { code = randomBytes(6).toString('hex').toUpperCase(); } while (Object.values(state.devices).some(item => item.code === code));
             device = state.devices[body.id] = { id: body.id, name: body.name, tokenHash: hash(body.token), proofHash: hash(body.proof),
-              code, expires: now() + 15 * 60_000, state: 'pending', updated: now() };
+              state: 'connected', updated: now() };
           } else if (!matches(body.token, device.tokenHash)) fail(409, 'Device registration conflict.');
         }
         if (!device) return { state: 'expired' };
         if (!matches(body.proof, device.proofHash)) fail(403, 'Invalid device proof.');
+        if (path === 'devices/register' && device.state === 'revoked') fail(403, 'Device credentials were revoked.');
         quota(device, 'polls', 60_000, 20, 1, now());
         if (path === 'devices/disconnect') {
           revoke(state, body.id, now());
           return { state: 'revoked' };
         }
-        return { state: device.state, ...(device.state === 'pending' ? { pairingCode: device.code, expiresAt: new Date(device.expires).toISOString() } : {}) };
+        if (device.state === 'pending') {
+          device.state = 'connected';
+          device.updated = now();
+          delete device.code;
+          delete device.expires;
+        }
+        return { state: device.state };
       });
       return { status: 200, body: result };
     }
     if (method === 'PUT' && path.startsWith('reports/')) {
       const name = path.slice('reports/'.length);
       if (!NAME.test(name) || !UUID.test(NAME.exec(name)[1])) fail(400, 'Invalid report name.');
-      if (!UUID.test(request.deviceId ?? '') || !SECRET.test(request.token ?? '')) fail(401, 'Device approval required.');
+      if (!UUID.test(request.deviceId ?? '') || !SECRET.test(request.token ?? '')) fail(401, 'Device credentials required.');
       const size = request.contentLength;
       if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_BYTES) fail(413, 'A bounded Content-Length is required (maximum 40 MiB).');
       await storage.mutate(state => {
         const device = state.devices[request.deviceId];
-        if (!device || !matches(request.token, device.tokenHash) || device.state !== 'connected') fail(403, 'Device is unapproved or revoked.');
+        if (!device || !matches(request.token, device.tokenHash) || device.state !== 'connected') fail(403, 'Device credentials are invalid, expired or revoked.');
         quota(device, 'uploads', 86400_000, 20, 1, now());
         quota(device, 'bytes', 86400_000, 200 * 1024 * 1024, size, now());
         quota(state, 'uploads', 86400_000, 200, 1, now());

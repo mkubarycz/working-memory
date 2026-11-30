@@ -202,8 +202,9 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
       app.setPath('userData',${JSON.stringify(join(directory, 'profile'))});
       app.whenReady().then(async()=>{
         ipcMain.handle('flows:operation',(_event,operation)=>operation);
+        // Offscreen rendering preserves the fixture viewport when macOS clamps ordinary windows to the display.
         const win=new BrowserWindow({show:false,width:1350,height:1200,enableLargerThanScreen:true,
-          webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:true,nodeIntegration:false}});
+          webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:true,nodeIntegration:false,offscreen:true}});
         const rendererErrors=[];
         win.webContents.on('console-message',event=>{
           if(event.level==='error') {rendererErrors.push(event.message);console.error('flows-browser renderer: '+event.message);}
@@ -212,7 +213,11 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
           catch(error){throw new Error(code+'\\n'+error.message);}};
         const wait=async code=>{const end=Date.now()+15000;while(Date.now()<end){
           if(await evaluate(code))return;await new Promise(r=>setTimeout(r,25));}
-          throw new Error(code+'\\n'+await evaluate('document.body.innerText'));};
+          throw new Error(code+'\\n'+JSON.stringify({native:win.getContentBounds(),focused:win.isFocused(),
+            renderer:await evaluate(\`({width:innerWidth,height:innerHeight,
+              canvas:document.querySelector('.canvas')?.getBoundingClientRect().toJSON(),
+              transform:document.querySelector('.svelte-flow__viewport') && getComputedStyle(document.querySelector('.svelte-flow__viewport')).transform,
+              active:document.activeElement?.getAttribute('aria-label')})\`)})+'\\n'+await evaluate('document.body.innerText'));};
         const click=label=>evaluate("Array.from((document.querySelector('dialog[open]')||document).querySelectorAll('button')).find(b=>b.getAttribute('aria-label')==="+JSON.stringify(label)+"||b.textContent.trim()==="+JSON.stringify(label)+").click()");
         const stageClick=async(index=0,double=false)=>{
           await evaluate(\`new Promise(resolve => {
@@ -238,6 +243,7 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
           await wait("!document.querySelector('dialog[open]')");
         };
         await win.loadURL('http://127.0.0.1:${address.port}/flows-test.html');
+        await wait("innerWidth===1350 && innerHeight===1200");
         if (${emptyCatalog}) {
           await wait("document.querySelector('[aria-label=\\"Connection name\\"]')?.value==='Gmail'");
           assert.deepEqual(await evaluate("window.__flowTest.snapshot.flows"),[]);

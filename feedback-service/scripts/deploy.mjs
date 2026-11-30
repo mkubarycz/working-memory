@@ -15,7 +15,7 @@ try {
   execFileSync('zip', ['-q', '-r', archive, 'host.json', 'package.json', 'package-lock.json', 'src', 'node_modules'], { cwd, stdio: 'pipe' });
   execFileSync('az', ['functionapp', 'deployment', 'source', 'config-zip', '-g', resourceGroup, '-n', app,
     '--src', archive, '--build-remote', 'false', '--only-show-errors', '--output', 'none'], { stdio: 'pipe' });
-  console.log(`Service package deployed to https://${app}.azurewebsites.net/api/configuration. Verify that endpoint and device pairing before shipping the desktop.`);
+  console.log(`Service package deployed to https://${app}.azurewebsites.net/api/configuration. Verify that endpoint and automatic device enrollment before shipping the desktop.`);
 } catch {
   console.error('Deployment failed. Check arguments, Azure login, Function App Node22 runtime, zip/npm availability and deployment permissions. Command output was suppressed to protect credentials.');
   process.exitCode = 1;

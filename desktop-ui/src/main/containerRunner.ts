@@ -21,13 +21,13 @@ process.stdin.on('end', async () => {
     for (const [name, descriptor] of Object.entries(parameters)) {
       if (['item', 'settings', 'context'].includes(name)) continue;
       if (!descriptor || descriptor.type !== 'working-memory') continue;
-      let sequence = 0, pending = Promise.resolve();
+      let pending = Promise.resolve();
       const call = request => {
         const result = pending.then(async () => {
           const response = await fetch(descriptor.url, {
             method: 'POST', redirect: 'error',
             headers: { Authorization: 'Bearer ' + descriptor.credential, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ jobId: descriptor.jobId, sequence: sequence++, request }),
+            body: JSON.stringify({ jobId: descriptor.jobId, request }),
             signal: AbortSignal.timeout(15000)
           });
           const body = await response.json();

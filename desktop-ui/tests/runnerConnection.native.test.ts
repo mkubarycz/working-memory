@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { build } from 'esbuild';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -15,12 +15,13 @@ import { projectRunner } from '../../control-plane/src/flowDocuments';
 import { ContainerProviderAdapter } from '../src/main/containerProvider';
 import { ExecFileCommandRunner } from '../src/main/dockerContainerService';
 import { createGmailFlowFixture } from '../../control-plane/tests/flowConfigFixture';
+import { RunnerConnections } from '../../control-plane/src/runnerConnections';
 import { FlowPlatformClient } from '../../shared/flowPlatformClient';
 import { createServer as createViteServer } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
-it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'keeps actual Connection editor settings and CAS coherent across native reads and preserves credentials on conflict', async () => {
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([true, false])(
+  'keeps Connection settings and CAS coherent through native reads and auth actions, retaining drafts on save failure (OAuth=%s)', async (oauthActions) => {
     await loadKinds();
     const directory = await mkdtemp(join(tmpdir(), 'wm-connection-settings-native-'));
     const store = openStore(':memory:');
@@ -37,6 +38,11 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           import {mount,unmount} from 'svelte';
           import FlowConnections from '/src/renderer/FlowConnections.svelte';
           let component;
+          const schedule=window.setInterval.bind(window);
+          window.setInterval=(callback,interval,...args)=>{
+            if(interval===3000)window.pollConnection=()=>callback(...args);
+            return schedule(callback,interval,...args);
+          };
           window.showConnection=async id=>{
             if(component)await unmount(component);
             component=mount(FlowConnections,{target:document.body,props:{connectionId:id,onTitle:()=>{}}});
@@ -77,21 +83,47 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           const window=new BrowserWindow({show:false,webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:true,nodeIntegration:false}});
           const connections=new FlowConnections(root,native,async()=>{throw new Error('No OAuth in fixture');});
           const api=new FlowPlatformClient(origin+'/mcp',process.env.WM_FIXTURE_OWNER);
-          let pending=null,lastSettings=null,lastSave=null;
+          let pending=null,lastSettings=null,lastSave=null,saveFailure=null,saveCalls=0;
+          let actionCalls=0,actionId=null,settingsBeforeAction=null;
+          const blockedReads=[];let activeReads=0,maxActiveReads=0;
+          const blockRead=(id,error=null)=>{
+            const delay={id,error,started:false,release:null};blockedReads.push(delay);return delay;
+          };
           const read=connections.readSettings.bind(connections);
           connections.readSettings=async(origin,id)=>{
-            const settings=await read(origin,id);lastSettings=settings;
-            if(pending&&pending.id===id) {
-              const edit=pending;pending=null;
-              const saved=await api.documents.update('Connection',id,settings.revision,edit.spec);
-              if(edit.oauth)await api.documents.authState(id,saved.metadata.resourceVersion,true);
-            }
-            return settings;
+            activeReads++;maxActiveReads=Math.max(maxActiveReads,activeReads);
+            try{
+              const settings=await read(origin,id);lastSettings=settings;
+              if(pending&&pending.id===id) {
+                const edit=pending;pending=null;
+                const saved=await api.documents.update('Connection',id,settings.revision,edit.spec);
+                if(edit.oauth)await api.documents.authState(id,saved.metadata.resourceVersion,true);
+              }
+              const delay=blockedReads.find(delay=>delay.id===id&&!delay.started);
+              if(delay){
+                delay.started=true;
+                await new Promise((resolve,reject)=>{delay.release=()=>delay.error?reject(new Error(delay.error)):resolve();});
+              }
+              return settings;
+            }finally{activeReads--;}
           };
           const configure=connections.configure.bind(connections);
-          connections.configure=async(origin,input)=>{lastSave=input;return configure(origin,input);};
+          connections.configure=async(origin,input)=>{
+            lastSave=input;saveCalls++;if(saveFailure)throw new Error(saveFailure);return configure(origin,input);
+          };
           const saveWM=connections.saveWorkingMemory.bind(connections);
-          connections.saveWorkingMemory=async(origin,input)=>{lastSave=input;return saveWM(origin,input);};
+          connections.saveWorkingMemory=async(origin,input)=>{
+            lastSave=input;saveCalls++;if(saveFailure)throw new Error(saveFailure);return saveWM(origin,input);
+          };
+          const disconnect=connections.disconnect.bind(connections);
+          connections.disconnect=async(origin,id)=>{
+            actionCalls++;settingsBeforeAction=await api.documents.read('Connection',id);return disconnect(origin,id);
+          };
+          const provision=FlowPlatformClient.prototype.provisionWorkingMemoryConnection;
+          FlowPlatformClient.prototype.provisionWorkingMemoryConnection=async function(renew=false){
+            if(renew){actionCalls++;settingsBeforeAction=await this.documents.read('Connection',actionId);}
+            return provision.call(this,renew);
+          };
           const service=registerFlowPlatform({ipc:ipcMain,dialog:{},getWindow:()=>window,
             getEnvironment:()=>({mcpUrl:origin+'/mcp',displayName:'Disposable fixture'}),rendererUrl,vault,
             platform:process.platform,connections,provider:()=> 'docker'});
@@ -99,10 +131,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           const wait=async code=>{const end=Date.now()+10000;while(Date.now()<end){
             if(await evaluate(code))return;await new Promise(resolve=>setTimeout(resolve,20));}
             throw new Error(code+' '+await evaluate('document.body.innerText'));};
+          const waitRead=async delay=>{const end=Date.now()+10000;while(Date.now()<end){
+            if(delay.release)return;await new Promise(resolve=>setTimeout(resolve,20));}
+            throw new Error('Expected a fresh native Connection read');};
           try {
             await window.loadURL(rendererUrl);await wait("typeof showConnection==='function'");
             await assert.rejects(evaluate("workingMemory.readConnectionSettings('not-a-uuid')"),/uuid/i);
-            for(const oauth of [true,false]) {
+            for(const oauth of [${oauthActions}]) {
               const id=oauth?(await api.documents.create('Connection',{name:'Old OAuth',concurrency:2,minIntervalMs:123,
                 oauth:{clientId:'public-client',authorizationUrl:'https://accounts.google.com/o/oauth2/v2/auth',
                   tokenUrl:'https://oauth2.googleapis.com/token',scopes:'old.scope'}})).metadata.id
@@ -150,6 +185,194 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               assert.equal(lastSettings.revision,concurrent.metadata.resourceVersion);
               if(oauth)assert.equal(lastSettings.scopes,'new.scope');
               assert.doesNotMatch(JSON.stringify(lastSettings),/synthetic-access|synthetic-refresh|synthetic-secret/);
+            }
+            const click=label=>evaluate("Array.from(document.querySelectorAll('button')).find(button=>button.getAttribute('aria-label')==="+JSON.stringify(label)+"||button.textContent.trim()==="+JSON.stringify(label)+").click()");
+            const edit=async(name,queue=false,oauth=false)=>{
+              await evaluate(\`(()=>{
+                const input=document.querySelector('[aria-label="Connection name"]');
+                input.value=\${JSON.stringify(name)};input.dispatchEvent(new Event('input',{bubbles:true}));
+                if(\${queue})for(const [label,value] of [['Queue concurrency','3'],['Queue start interval','789']]){
+                  const field=document.querySelector('[aria-label="'+label+'"]');
+                  field.value=value;field.dispatchEvent(new Event('input',{bubbles:true}));
+                }
+                if(\${oauth}){
+                  const field=Array.from(document.querySelectorAll('label')).find(label=>label.textContent==='Scopes').querySelector('input');
+                  field.value='draft.scope';field.dispatchEvent(new Event('input',{bubbles:true}));
+                }
+              })()\`);
+              await wait("!document.querySelector('[aria-label=\\"Save Connection\\"]').disabled");
+            };
+            for(const oauth of [${oauthActions}])for(const scenario of ['save','refresh-failure','pending-failure','unmount']){
+              const id=oauth?(await api.documents.create('Connection',{name:'Poll OAuth',concurrency:2,minIntervalMs:123,
+                oauth:{clientId:'public-client',authorizationUrl:'https://accounts.google.com/o/oauth2/v2/auth',
+                  tokenUrl:'https://oauth2.googleapis.com/token',scopes:'old.scope'}})).metadata.id
+                :await api.provisionWorkingMemoryConnection();
+              let before=await api.documents.read('Connection',id);
+              if(!oauth)before=await api.documents.update('Connection',id,before.metadata.resourceVersion,
+                {name:'Poll WM',concurrency:2,minIntervalMs:123});
+              await evaluate("showConnection("+JSON.stringify(id)+")");
+              await wait("document.querySelector('[aria-label=\\"Connection name\\"]')?.value==="+JSON.stringify(before.spec.name)+"&&!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+              const old=blockRead(id,scenario==='pending-failure'?'Synthetic pending poll failure':null);
+              await evaluate('pollConnection()');await waitRead(old);
+              await edit('Saved during pending poll',true,oauth);
+              const fresh=['save','refresh-failure'].includes(scenario)
+                ?blockRead(id,scenario==='refresh-failure'?'Synthetic canonical refresh failure':null):null;
+              const savesBefore=saveCalls;
+              await click('Save Connection');
+              await new Promise(resolve=>setTimeout(resolve,100));
+              assert.equal(saveCalls,savesBefore,'Settings mutation must wait for the pending read');
+              assert.equal(await evaluate("document.querySelector('[aria-label=\\"Connection name\\"]').disabled"),true);
+              assert.equal(await evaluate("!!document.querySelector('.connection-editor > [role=status]')"),false);
+              await evaluate('pollConnection();pollConnection()');
+              if(scenario==='unmount'){
+                const next=await api.documents.create('Connection',{name:'Replacement editor',
+                  oauth:{clientId:'replacement-client',authorizationUrl:'https://accounts.google.com/o/oauth2/v2/auth',
+                    tokenUrl:'https://oauth2.googleapis.com/token',scopes:'replacement.scope'}});
+                await evaluate("showConnection("+JSON.stringify(next.metadata.id)+")");
+                await wait("document.querySelector('[aria-label=\\"Connection name\\"]')?.value==='Replacement editor'&&!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+                old.release();
+                await new Promise(resolve=>setTimeout(resolve,100));
+                assert.equal(saveCalls,savesBefore,'An unmounted editor must not save after its pending poll');
+                assert.deepEqual(await api.documents.read('Connection',id),before);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Connection name\\"]').value"),'Replacement editor');
+                assert.equal(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),'');
+                continue;
+              }
+              old.release();
+              if(fresh){
+                await waitRead(fresh);
+                const saved=await api.documents.read('Connection',id);
+                assert.equal(saved.spec.name,'Saved during pending poll');
+                assert.equal(saved.spec.concurrency,3);assert.equal(saved.spec.minIntervalMs,789);
+                assert.ok(saved.metadata.resourceVersion>before.metadata.resourceVersion);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Connection name\\"]').value"),'Saved during pending poll');
+                assert.equal(await evaluate("!!document.querySelector('.connection-editor > [role=status]')"),false,
+                  'Save success must wait for the fresh canonical read');
+                fresh.release();
+                await wait("!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+                if(scenario==='save'){
+                  assert.equal(lastSettings.revision,saved.metadata.resourceVersion);
+                  assert.equal(await evaluate("document.querySelector('[aria-label=\\"Save Connection\\"]').disabled"),true);
+                  assert.equal(await evaluate("document.querySelector('.connection-editor > [role=status]').textContent"),'Connection settings saved.');
+                  await edit('Further edit after pending poll');
+                  await click('Save Connection');
+                  await wait("!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+                  assert.equal(lastSave.revision,saved.metadata.resourceVersion,'Follow-up Save must use the fresh revision');
+                  assert.equal((await api.documents.read('Connection',id)).spec.name,'Further edit after pending poll');
+                  assert.equal(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),'');
+                }else{
+                  assert.match(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),/Synthetic canonical refresh failure/);
+                  assert.equal(await evaluate("!!document.querySelector('.connection-editor > [role=status]')"),false);
+                  assert.equal(await evaluate("document.querySelector('[aria-label=\\"Save Connection\\"]').disabled"),false);
+                  await click('Save Connection');
+                  await wait("!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+                  assert.match(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),/Conflict/);
+                  assert.deepEqual(await api.documents.read('Connection',id),saved,'Refresh failure must not bypass CAS');
+                }
+              }else{
+                await wait("!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+                assert.match(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),/Synthetic pending poll failure/);
+                assert.equal(saveCalls,savesBefore,'A failed pending poll must abort the settings save');
+                assert.deepEqual(await api.documents.read('Connection',id),before);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Save Connection\\"]').disabled"),false);
+                assert.equal(await evaluate("!!document.querySelector('.connection-editor > [role=status]')"),false);
+              }
+              assert.equal(await evaluate("document.querySelector('[aria-label=\\"Connection name\\"]').value"),
+                scenario==='save'?'Further edit after pending poll':'Saved during pending poll');
+              assert.equal(await evaluate("document.querySelector('[aria-label=\\"Queue concurrency\\"]').value"),'3');
+              assert.equal(await evaluate("document.querySelector('[aria-label=\\"Queue start interval\\"]').value"),'789');
+              if(oauth)assert.equal(await evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent==='Scopes').querySelector('input').value"),'draft.scope');
+              assert.equal(maxActiveReads,1,'Polls and post-mutation reads must not overlap');maxActiveReads=0;
+            }
+            for(const oauth of [${oauthActions}])for(const scenario of ['dirty','pending-poll','clean','validation','conflict','save-failure']){
+              const id=oauth?(await api.documents.create('Connection',{name:'Action OAuth',concurrency:2,minIntervalMs:123,
+                oauth:{clientId:'public-client',authorizationUrl:'https://accounts.google.com/o/oauth2/v2/auth',
+                  tokenUrl:'https://oauth2.googleapis.com/token',scopes:'old.scope'}})).metadata.id
+                :await api.provisionWorkingMemoryConnection();
+              let before=await api.documents.read('Connection',id);
+              before=oauth?await api.documents.authState(id,before.metadata.resourceVersion,true)
+                :await api.documents.update('Connection',id,before.metadata.resourceVersion,{name:'Action WM',concurrency:2,minIntervalMs:123});
+              actionId=id;settingsBeforeAction=null;
+              const accountVault=new NativeInstanceCredentialVault(native,process.platform,join(root,id));
+              const secret=JSON.stringify({accessToken:'synthetic-access',refreshToken:'synthetic-refresh',
+                clientSecret:'synthetic-secret',expiresAt:Date.now()+3600000});
+              if(oauth)await accountVault.save(origin,secret);
+              if(scenario==='conflict')pending={id,oauth:false,spec:{name:'Concurrent action edit'}};
+              await evaluate("showConnection("+JSON.stringify(id)+")");
+              await wait("document.querySelector('[aria-label=\\"Connection name\\"]')?.value==="+JSON.stringify(before.spec.name));
+              const expected=await api.documents.read('Connection',id),actionsBefore=actionCalls,savesBefore=saveCalls;
+              const draft=scenario==='validation'?'   ':'Draft action name';
+              const dirtyAction=scenario==='dirty'||scenario==='pending-poll';
+              if(scenario!=='clean')await edit(draft,true,oauth);
+              if(oauth)await evaluate(\`(()=>{
+                const field=Array.from(document.querySelectorAll('label')).find(label=>label.textContent==='Client secret').querySelector('input');
+                field.value='temporary-unsaved-secret';field.dispatchEvent(new Event('input',{bubbles:true}));
+              })()\`);
+              if(scenario==='save-failure')saveFailure='Synthetic settings persistence failure';
+              const old=scenario==='pending-poll'?blockRead(id):null;
+              if(old){await evaluate('pollConnection()');await waitRead(old);}
+              const fresh=old?blockRead(id):null,afterAction=old?blockRead(id):null;
+              await click(oauth?'Disconnect':'Approve 90-day renewal');
+              if(old){
+                await new Promise(resolve=>setTimeout(resolve,100));
+                assert.equal(saveCalls,savesBefore,'Auth settings save must wait for the pending poll');
+                assert.equal(actionCalls,actionsBefore);
+                old.release();await waitRead(fresh);
+                assert.equal(actionCalls,actionsBefore,'Auth action must await the pre-action settings refresh');
+                fresh.release();await waitRead(afterAction);
+                assert.equal(actionCalls,actionsBefore+1);
+                assert.doesNotMatch(await evaluate("document.querySelector('.connection-editor > [role=status]')?.textContent||''"),
+                  /Account disconnected|Client access explicitly renewed/,'Auth success must await the post-action refresh');
+                afterAction.release();
+              }
+              await wait("!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+              if(['validation','conflict','save-failure'].includes(scenario)){
+                const error=await evaluate("document.querySelector('[role=alert]')?.textContent||''");
+                assert.ok(error,'Failed settings save must show an error');
+                if(scenario==='conflict')assert.match(error,/Conflict/);
+                if(scenario==='save-failure')assert.match(error,/Synthetic settings persistence failure/);
+                assert.equal(actionCalls,actionsBefore,'Failed save must abort the auth action');
+                assert.deepEqual(await api.documents.read('Connection',id),expected);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Connection name\\"]').value"),draft);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Queue concurrency\\"]').value"),'3');
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Queue start interval\\"]').value"),'789');
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Save Connection\\"]').disabled"),false);
+                assert.equal(await evaluate("!!document.querySelector('[role=status]')"),false);
+                if(oauth)assert.equal(await accountVault.read(origin),secret);
+              }else{
+                assert.equal(actionCalls,actionsBefore+1);
+                assert.equal(saveCalls,savesBefore+(dirtyAction?1:0),'Dirty settings must be saved before the auth action');
+                const after=await api.documents.read('Connection',id);
+                const name=dirtyAction?draft:before.spec.name;
+                assert.equal(settingsBeforeAction.spec.name,name,'Draft must persist before the auth transition');
+                assert.equal(after.spec.name,name);
+                assert.equal(after.spec.concurrency,dirtyAction?3:2);
+                assert.equal(after.spec.minIntervalMs,dirtyAction?789:123);
+                assert.ok(after.metadata.resourceVersion>before.metadata.resourceVersion);
+                assert.equal(lastSettings.revision,after.metadata.resourceVersion);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Connection name\\"]').value"),name);
+                assert.equal(await evaluate("document.querySelector('[aria-label=\\"Save Connection\\"]').disabled"),true);
+                assert.equal(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),'');
+                assert.match(await evaluate("document.querySelector('.connection-editor > [role=status]').textContent"),
+                  oauth?/Account disconnected/:/Client access explicitly renewed/);
+                if(oauth){
+                  assert.equal(after.spec.oauth.scopes,dirtyAction?'draft.scope':'old.scope');
+                  assert.equal(after.status.connected,false);
+                  assert.equal(await accountVault.read(origin),null);
+                }else{
+                  assert.equal(after.status.connected,true);
+                  assert.deepEqual(after.spec.workingMemory,before.spec.workingMemory);
+                  assert.deepEqual((await api.request({action:'snapshot'})).runners,[]);
+                }
+                await edit('Further edit after action');
+                await click('Save Connection');
+                await wait("document.querySelector('[aria-label=\\"Save Connection\\"]').disabled&&!document.querySelector('[aria-label=\\"Connection name\\"]').disabled");
+                assert.equal(lastSave.revision,after.metadata.resourceVersion,'Further Save must use the refreshed revision');
+                assert.equal((await api.documents.read('Connection',id)).spec.name,'Further edit after action');
+                assert.equal(await evaluate("document.querySelector('[role=alert]')?.textContent||''"),'');
+              }
+              if(oauth)assert.equal(await evaluate("Array.from(document.querySelectorAll('label')).find(label=>label.textContent==='Client secret').querySelector('input').value"),'temporary-unsaved-secret');
+              saveFailure=null;
             }
             const other=new BrowserWindow({show:false,webPreferences:{preload:${JSON.stringify(preload)},contextIsolation:true,nodeIntegration:false}});
             try {await other.loadURL(rendererUrl);
@@ -263,7 +486,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     } finally { await server.close(); store.close(); await rm(directory, { recursive: true, force: true }); }
   }, 40000);
 
-it.skipIf(process.env.WM_TEST_RUNNER_CONTAINER !== '1')('uses real native IPC and a disposable container to create Email in Inbox through the named connection', async () => {
+it.skipIf(process.env.WM_TEST_RUNNER_CONTAINER !== '1')('uses real native IPC and an unnumbered container facade with repeat-safe creation, reads and update CAS', async () => {
   await loadKinds();
   const directory = await mkdtemp(join(tmpdir(), 'wm-runner-native-'));
   const store = openStore(':memory:');
@@ -282,6 +505,7 @@ it.skipIf(process.env.WM_TEST_RUNNER_CONTAINER !== '1')('uses real native IPC an
   if (typeof executable !== 'string') throw new Error('Development Electron is unavailable.');
   const entry = join(directory, 'main.ts'), launcher = join(directory, 'main.cjs'), preload = join(directory, 'preload.cjs');
   const page = join(directory, 'index.html');
+  const operate = vi.spyOn(RunnerConnections.prototype, 'operate');
   let tag: string | undefined;
   try {
     await writeFile(preload, `const {contextBridge,ipcRenderer}=require('electron');
@@ -329,8 +553,18 @@ it.skipIf(process.env.WM_TEST_RUNNER_CONTAINER !== '1')('uses real native IPC an
               "if(Object.keys(wm).sort().join(',')!=='create,id,inboxId,read,topicTypeId,update')throw new Error('Unexpected connection API');"+
               "if(wm.topicTypeId!==undefined)throw new Error('Stage-less tests must not receive a default TopicType');"+
               "const result=await createEmail(parameters),topic=await wm.read(result.items[0].topicId);"+
+              "const repeated=await createEmail(parameters);"+
+              "if(repeated.items[0].topicId!==topic.metadata.id)throw new Error('Repeated create duplicated content');"+
+              "if((await wm.read(topic.metadata.id)).metadata.resourceVersion!==topic.metadata.resourceVersion)throw new Error('Repeated read changed content');"+
               "const updated=await wm.update({id:topic.metadata.id,expectedResourceVersion:topic.metadata.resourceVersion,spec:{body:topic.spec.body}});"+
               "if(updated.metadata.id!==topic.metadata.id)throw new Error('Update changed document identity');"+
+              "let conflict=false;try{await wm.update({id:topic.metadata.id,expectedResourceVersion:topic.metadata.resourceVersion,spec:{body:'Stale overwrite'}});}"+
+              "catch(error){if(!error.message.includes('Conflict updating document'))throw error;conflict=true;}"+
+              "if(!conflict)throw new Error('Stale update was permitted');"+
+              "let malformed=false;try{await wm.read('not-a-uuid');}"+
+              "catch(error){if(!error.message.includes('Invalid runner connection request'))throw error;malformed=true;}"+
+              "if(!malformed)throw new Error('Malformed read was permitted');"+
+              "if((await wm.read(topic.metadata.id)).metadata.resourceVersion!==updated.metadata.resourceVersion)throw new Error('Read did not recover after error');"+
               "let denied=false;try{await wm.create({kind:'Connection',sourceId:parameters.item.sourceId,spec:{name:'Forbidden'}});}"+
               "catch(error){if(!error.message.includes('Content'))throw error;denied=true;}"+
               "if(!denied)throw new Error('Settings creation was permitted');return result;};"};
@@ -361,6 +595,12 @@ it.skipIf(process.env.WM_TEST_RUNNER_CONTAINER !== '1')('uses real native IPC an
     const proof = JSON.parse(result.stdout.split('WM_NATIVE_PROOF:')[1].trim());
     tag = `wm-runner-${proof.runnerId}:v${proof.version}`;
     const topic = store.getDocument({ kind: 'Topic', id: proof.topicId })!;
+    expect(store.listDocuments({ kind: 'Topic' })).toEqual([topic]);
+    expect(operate.mock.calls).toHaveLength(9);
+    for (const [, body] of operate.mock.calls) {
+      expect(body).toEqual({ jobId: expect.any(String), request: expect.any(Object) });
+      expect(body).not.toHaveProperty('sequence');
+    }
     expect(topic.spec).toMatchObject({ title: 'Native connection proof', body: 'From: fixture@example.invalid\n\nNative container body' });
     const type = store.getDocument({ kind: 'TopicType', id: String(topic.spec.topicType) })!;
     expect(type.spec.label).toBe('Email');
@@ -370,6 +610,7 @@ it.skipIf(process.env.WM_TEST_RUNNER_CONTAINER !== '1')('uses real native IPC an
     expect(runner.versions.at(-1)!.tested).toBe(true);
     expect(store.db.prepare("SELECT COUNT(*) AS count FROM flow_platform WHERE kind='Item'").get()!.count).toBe(0);
   } finally {
+    operate.mockRestore();
     if (!tag) {
       const runner = store.listDocuments({ kind: 'Runner' }).find(document => document.spec.definition
         && (document.spec.definition as { name: string }).name === 'Document creation');

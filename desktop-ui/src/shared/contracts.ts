@@ -410,8 +410,6 @@ export interface PublicFeedbackSettings {
   enabled: boolean;
   destination: string | null;
   state: 'disconnected' | 'pending' | 'connected' | 'revoked' | 'expired';
-  pairingCode?: string;
-  expiresAt?: string;
 }
 export interface FeedbackContext {
   desktop: { version: string; build: string };

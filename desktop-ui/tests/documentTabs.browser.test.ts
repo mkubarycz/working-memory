@@ -539,12 +539,24 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await evaluate('localStorage.removeItem("working-memory.desktop.document-tabs:v1:tab-test")');
           await window.loadURL(url);
           await wait('document.querySelectorAll(".document-tab").length === 4');
-          async function pinMenu(id, label) {
-            const bounds = await evaluate(\`(() => {
-              const tab = [...document.querySelectorAll('.document-tab-select')].find(tab => tab.textContent.trim() === \${JSON.stringify(id)});
-              const bounds = tab.getBoundingClientRect();
-              return {x:Math.round(bounds.left+bounds.width/2),y:Math.round(bounds.top+bounds.height/2)};
+          window.setSize(1024, 677);
+          await evaluate('new Promise(resolve => requestAnimationFrame(resolve))');
+          async function tabInputPoint(id, selector) {
+            const result = await evaluate(\`(() => {
+              const tab = [...document.querySelectorAll('.document-tab')].find(tab => tab.querySelector('.document-tab-label').textContent === \${JSON.stringify(id)});
+              const control = tab.querySelector(\${JSON.stringify(selector)});
+              control.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+              const bounds = control.getBoundingClientRect();
+              const x = Math.round(bounds.left+bounds.width/2), y = Math.round(bounds.top+bounds.height/2);
+              return {x,y,hit:control.contains(document.elementFromPoint(x,y)),
+                viewport:{width:innerWidth,height:innerHeight},bounds:bounds.toJSON(),
+                strip:document.querySelector('.document-tabs').getBoundingClientRect().toJSON()};
             })()\`);
+            assert.ok(result.hit,'Native tab input must hit '+id+': '+JSON.stringify(result));
+            return {x:result.x,y:result.y};
+          }
+          async function pinMenu(id, label) {
+            const bounds = await tabInputPoint(id, '.document-tab-select');
             window.webContents.sendInputEvent({type:'mouseDown',button:'right',...bounds,clickCount:1});
             window.webContents.sendInputEvent({type:'mouseUp',button:'right',...bounds,clickCount:1});
             await wait('document.querySelector(".document-tab-menu") !== null');
@@ -604,11 +616,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await select('first');
           const beforeUnpin = await order();
           async function clickTabControl(id, selector) {
-            const bounds = await evaluate(\`(() => {
-              const tab = [...document.querySelectorAll('.document-tab')].find(tab => tab.querySelector('.document-tab-label').textContent === \${JSON.stringify(id)});
-              const bounds = tab.querySelector(\${JSON.stringify(selector)}).getBoundingClientRect();
-              return {x:Math.round(bounds.left+bounds.width/2),y:Math.round(bounds.top+bounds.height/2)};
-            })()\`);
+            const bounds = await tabInputPoint(id, selector);
             window.webContents.sendInputEvent({type:'mouseDown',button:'left',...bounds,clickCount:1});
             window.webContents.sendInputEvent({type:'mouseUp',button:'left',...bounds,clickCount:1});
           }
@@ -638,6 +646,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait('document.querySelectorAll(".document-tab").length === 3');
           assert.deepEqual(await order(), ['pin-preview','first','second']);
           console.log('tabs-browser: pin replaces X, pointer and keyboard unpin without closing or selecting, next X closes only its tab');
+          window.setSize(1400, 900);
           await evaluate(\`localStorage.setItem("working-memory.desktop.document-tabs:v1:tab-test",JSON.stringify({
             version:1,tabs:[{kind:"Flow",identifier:"00000000-0000-4000-8000-000000000002",pinned:true},
               {kind:"connection",identifier:"00000000-0000-4000-8000-000000000005"},

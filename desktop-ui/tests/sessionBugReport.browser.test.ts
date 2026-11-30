@@ -34,7 +34,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       import '/src/renderer/style.css';
       const connected=new URL(location.href).searchParams.has('connected');
       const environment={id:'session-test',port:7717,displayName:'Session test',mcpUrl:'http://127.0.0.1:7717/mcp',source:'sandbox'};
-      const test=window.__sessionTest={captures:[],descriptions:[],preparations:[],sends:[],copies:[],failCopy:false,blockCopy:false,failSend:false,blockSend:false,captureError:false,settingsError:false,unapproved:false,saves:[]};
+      const test=window.__sessionTest={captures:[],descriptions:[],preparations:[],sends:[],copies:[],failCopy:false,blockCopy:false,failSend:false,blockSend:false,captureError:false,settingsError:false,revoked:false,saves:[]};
       Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{
         if(test.blockCopy)await new Promise(resolve=>{test.finishCopy=resolve;});
         if(test.failCopy)throw new Error('Clipboard unavailable');test.copies.push(text);
@@ -62,14 +62,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         openResource:async()=>model,
         saveTopic:async(id,patch)=>{test.saves.push({id,patch});await new Promise(resolve=>{test.finishSave=()=>resolve(model);});return model;},
         onDocumentSearchTrace:()=>()=>{},onDocumentSearchResults:()=>()=>{},
-        getPublicFeedbackSettings:async()=>{if(test.settingsError)throw new Error('Settings unavailable');return {enabled:!test.unapproved,state:test.unapproved?'pending':'connected',destination:'https://feedback.example/api'};},
+        getPublicFeedbackSettings:async()=>{if(test.settingsError)throw new Error('Settings unavailable');return {enabled:!test.revoked,state:test.revoked?'revoked':'connected',destination:'https://feedback.example/api'};},
         captureSessionBugReport:async input=>{
           test.captures.push(input);
           if(test.captureError)throw new Error('Diagnostic capture unavailable');
           return window.sessionReportBridge.capture(input);
         },
         describeSessionBugReport:async(id,text)=>{const draft=await window.sessionReportBridge.describe(id,text);test.descriptions.push(draft);return draft;},
-        prepareFeedback:async(id,requestId)=>{test.preparations.push({id,requestId});if(test.unapproved)throw new Error('Connect this computer in Settings > Feedback and ask the owner to approve it.');return {destination:'feedback.example',
+        prepareFeedback:async(id,requestId)=>{test.preparations.push({id,requestId});if(test.revoked)throw new Error('Feedback credentials are revoked. Create a new connection in Settings > Feedback.');return {destination:'feedback.example',
           context:{desktop:{version:'fixture',build:'fixture'},backend:{version:'Unknown'}}};},
         sendFeedback:async(id,requestId)=>{test.sends.push({id,requestId});if(test.blockSend)await new Promise(resolve=>{test.finishSend=resolve;});if(test.failSend)throw new Error('Upload unavailable');return {status:'queued',requestId,uploadedAt:new Date().toISOString(),destination:'feedback.example'};},
       };
@@ -212,14 +212,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(await evaluate('document.querySelector("#share-topic-title")'),null);
           await evaluate('document.querySelector("dialog").dispatchEvent(new Event("cancel",{cancelable:true}))');
           await wait('!document.querySelector("dialog")');
-          await evaluate('window.__sessionTest.unapproved=true');
+          await evaluate('window.__sessionTest.revoked=true');
           await click('Report Bug');
-          await wait('document.querySelector("dialog .warning")?.textContent.includes("Connect this computer")');
-          await describe('Request approval');
+          await wait('document.querySelector("dialog .warning")?.textContent.includes("Encrypted public inbox")');
+          await describe('Reconnect revoked credentials');
           await wait('!'+button('Send bug report')+'.disabled');
           const sendsBeforeSelection=await evaluate('window.__sessionTest.sends.length');
           await click('Send bug report');
-          await wait('document.querySelector("dialog [role=alert]")?.textContent.includes("Connect this computer")');
+          await wait('document.querySelector("dialog [role=alert]")?.textContent.includes("credentials are revoked")');
           assert.equal(await evaluate('window.__sessionTest.sends.length'),sendsBeforeSelection);
           assert.equal(await evaluate('document.querySelector("#share-topic-title")'),null);
           assert.equal(await evaluate('document.querySelector("dialog details, dialog pre")'),null);

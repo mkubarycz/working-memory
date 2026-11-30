@@ -11,6 +11,7 @@ import type { ContainerClaim } from '../../shared/controlPlaneClient';
 import { ObservabilityContainer, OPENOBSERVE_IMAGE, observabilityAppId } from '../src/main/observabilityContainer';
 import type { ObservabilityStatus } from '../../control-plane/src/observability';
 import type { ClaimClient } from '../src/main/dockerContainerService';
+import { observabilityDashboard, observabilityDashboardListPath } from '../../shared/observabilityDashboard';
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>();
@@ -220,7 +221,7 @@ describe('explicit Container App recovery', () => {
       expect(f.calls.some(args => args[0] === 'container' && ['rm', 'run', 'start', 'stop'].includes(args[1]))).toBe(false);
     });
 
-  it('completes observability enablement after recovery through real service matching and authenticated bootstrap', async () => {
+  it.each(['unchanged', 'updated'] as const)('completes observability enablement after recovery with an %s dashboard through real service matching and authenticated bootstrap', async action => {
     const url = 'http://127.0.0.1:7719/mcp';
     const credentials = { username: 'test@example.invalid', password: 'a-retained-password-with-at-least-32-characters' };
     const vault = { available: () => true, read: vi.fn(async () => JSON.stringify(credentials)), save: vi.fn() };
@@ -235,7 +236,8 @@ describe('explicit Container App recovery', () => {
       }),
       setFeatures: vi.fn(async () => ({ hostTasks: false, search: false, observability: true })),
     };
-    const observability = new ObservabilityContainer(vault, identity);
+    const backups = directory();
+    const observability = new ObservabilityContainer(vault, identity, backups);
     const f = appFixture(claim => observability.privateEnvironment(url, claim));
     const id = observabilityAppId(url);
     const runtime = f.claim.runtime!;
@@ -257,18 +259,41 @@ describe('explicit Container App recovery', () => {
       containerClaimCreate: vi.fn(async () => { throw new Error('Must not create a replacement claim'); }),
       containerClaimUpdate: vi.fn(async input => Object.assign(f.claim, input)),
     };
-    const fetch = vi.fn(async (_input: string | URL | Request, options?: RequestInit) => {
+    const origin = `http://localhost:${runtime.hostPort}`;
+    const dashboard = observabilityDashboard(origin);
+    const stored = { version: 8, hash: 'recovered-dashboard-hash', v8: {
+      ...dashboard, dashboardId: 'recovered-dashboard',
+      tabs: action === 'updated' ? dashboard.tabs.filter(tab => tab.tabId !== 'flow-runtime-leases') : dashboard.tabs,
+    } };
+    const detailPath = '/api/default/dashboards/recovered-dashboard?folder=recovered-folder';
+    const fetch = vi.fn(async (input: string | URL | Request, options?: RequestInit) => {
       expect(options?.headers).toMatchObject({
         Authorization: `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`,
       });
-      return Response.json({ dashboards: [{ title: 'Working Memory diagnostics' }] });
+      const path = String(input).slice(origin.length);
+      if (options?.method === 'GET' && path === observabilityDashboardListPath) {
+        return Response.json({ dashboards: [{
+          title: dashboard.title, dashboard_id: 'recovered-dashboard', folder_id: 'recovered-folder',
+        }] });
+      }
+      if (options?.method === 'GET' && path === detailPath) return Response.json(stored);
+      if (action === 'updated' && options?.method === 'PUT' && path === `${detailPath}&hash=${stored.hash}`) {
+        const files = readdirSync(backups);
+        expect(files).toHaveLength(1);
+        expect(JSON.parse(readFileSync(join(backups, files[0]), 'utf8'))).toMatchObject({ response: stored });
+        const saved = JSON.parse(String(options.body));
+        expect(saved.tabs.filter((tab: { tabId: string }) => tab.tabId === 'flow-runtime-leases')).toHaveLength(1);
+        return Response.json({ ...stored, hash: 'saved-dashboard-hash', v8: saved });
+      }
+      throw new Error(`Unexpected recovered dashboard request: ${options?.method} ${input}`);
     });
     vi.stubGlobal('fetch', fetch);
     expect(await f.service.recover(f.claim, async () => true)).toBe(true);
     expect(await observability.change(url, { observability: true }, client, {
       backendNetwork: async () => 'wm_default', ensure: f.service.ensure.bind(f.service), stop: f.service.stop.bind(f.service),
     }, () => {})).toMatchObject({ observability: true });
-    expect(fetch).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledTimes(action === 'updated' ? 3 : 2);
+    expect(readdirSync(backups)).toHaveLength(action === 'updated' ? 1 : 0);
     expect(identity.observability).toHaveBeenLastCalledWith(url, expect.objectContaining({ claimId: f.claim.id, ...credentials }));
     expect(vault.save).not.toHaveBeenCalled();
     expect(f.calls.some(args => args[0] === 'container' && ['run', 'rm', 'start', 'stop'].includes(args[1]))).toBe(false);

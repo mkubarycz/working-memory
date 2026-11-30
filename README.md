@@ -1606,6 +1606,12 @@ rail and selected document, deferring inactive tabs and coalescing bursts of cha
 local edits are preserved rather than overwritten. Reconnecting beyond the
 bounded replay window triggers a full refresh.
 
+Document-writing batches use the synchronous `Store.transaction()` boundary.
+Connection imports and Flow transactions publish changes in resource-version
+order only after the outermost commit. A rolled-back savepoint discards its
+notifications without losing successful writes in the enclosing transaction.
+Do not wrap Store document writes in raw SQLite transactions.
+
 Live updates require the 1.1.1 control-plane image as well as the desktop update.
 Upgrade an existing data-tier instance through **Settings > System > Backend** to use
 the new endpoint. Selecting an older backend shows an explicit upgrade warning;
@@ -1808,7 +1814,7 @@ does not retry the upgrade, stop containers, change ports, or modify storage.
 Backend reports are previewed in the desktop session rather than written to
 the affected backend, so they can be sent while that backend is offline.
 Canceling discards the session report; explicit **Send bug report** submits through
-Feedback. Approved-device HTTPS uploads provide a queued
+Feedback. Automatically enrolled, credential-scoped HTTPS uploads provide a queued
 confirmation only. No source topic is created or edited.
 
 Podman connection discovery and engine probes allow up to 30 seconds per command
@@ -1845,23 +1851,26 @@ stopped. Reporting does not automatically fail, interrupt or unblock it.
 
 Feedback uses an automatically configured HTTPS service; direct LAN discovery,
 self-signed receiving endpoints and manual sender SAS setup have been removed.
-In **Settings > Feedback**, select **Connect this computer**, give the one-time
-code to the owner to enter in the receiving computer's **Feedback app >
-Device approvals**, and wait for approval. The owner signs in there with the
-receiving Working Memory owner password. The sender page shows pending, connected,
-expired and revoked states. **Disconnect and revoke** invalidates the device
-before forgetting its protected credentials. Unapproved uploads explicitly direct
-the user to approval; there is no fallback to another destination.
+The first Feedback preparation connects a new sender automatically: no pairing
+code or receiving-owner sign-in. Retained pending connections migrate using their
+verified proof; existing connected credentials keep working. Unknown/expired or
+revoked saved credentials are not silently restored or replaced. Use **Settings >
+Feedback > Create new connection** explicitly for fresh credentials, with no code
+or owner ceremony. **Disconnect and revoke** invalidates the retained credentials
+before forgetting them; offline errors remain explicit. There is no fallback to
+another destination.
 
 The service URL ships with the desktop. It supplies the existing receiver's RSA
 public key, never Azure credentials. Reports are encrypted with AES-256-GCM and
 RSA-OAEP-SHA256 before upload. Device credentials are high entropy, encrypted in
 the desktop vault and hashed server-side. The service checks revocation and
-atomic shared quotas on each upload. The receiver's owner-authenticated approval
-screen uses a private, device-state-blob-only credential and atomic CAS; it never
-ships management credentials to senders or browsers. An Azure-login administrator
-CLI remains available for approval/revocation. There is no unauthenticated public
-approval endpoint. See
+atomic shared quotas on each upload. Public enrollment shares the existing global
+request, registration, retained-device and upload budgets; encryption does not
+prevent spam or provide a DDoS shield. Revocation is credential-scoped, not a
+permanent computer ban: revoked records retain the existing 30-day cleanup policy.
+An Azure-login administrator CLI remains available for listing and revocation.
+The receiver no longer needs a device-approval page or approval Blob SAS. Its own
+Working Memory access grants are unchanged. See
 [Feedback service deployment and administration](feedback-service/README.md).
 
 Review the report and included desktop/backend versions before sending. Copies
@@ -1871,6 +1880,19 @@ body; no fabricated tracking receipt or note is appended. Upload confirmation
 means **queued**, not imported or resolved. Keep the dialog open after an uncertain
 upload: retries retain identical encrypted bytes and request ID, even beyond five
 minutes. Prepared snapshots without an upload attempt expire after five minutes.
+Explicitly reconnecting does not rebind an uncertain report to new credentials:
+that dialog retains its original ciphertext, request ID and device identity.
+Unconfirmed first registration retries the same protected credentials within the
+running desktop; after restart, an unknown enrollment requires explicit fresh
+connection rather than guessing its history.
+
+Deploy the updated Feedback service before the desktop. Older connected desktops
+remain compatible, and retained pending desktops migrate on their next proof-
+authenticated status check. Older desktops still require their existing Connect
+button for a new installation; only the updated desktop removes that prerequisite.
+An updated desktop against the old pairing service reports an explicit service-
+update error without showing codes or uploading. The receiver update can follow
+independently; preserve its existing keys, pull configuration, queue and claims.
 
 The independent Feedback receiver polls the private inbox every 15 seconds,
 decrypts and validates reports, imports them as User Story in Inbox, remaps image
@@ -2382,11 +2404,15 @@ Email or the generic Topic default. Existing creation code that explicitly
 passes the saved `connection.topicTypeId` remains supported. Partial Topic
 updates retain the existing type, and ordinary MCP/UI Topic defaults are
 unchanged.
-Requests require the bound job ID and a monotonic sequence; replay, wrong job,
-unbound runners, expired leases and revoked/expired/changed client grants fail
-visibly. The capability is not an instance/MCP credential. Domain schemas,
-Topic references, Content permissions and CAS remain enforced by the control
-plane, the only SQLite owner.
+Requests use `{jobId,request}` with the bound job ID, without request numbering.
+The optional deprecated `sequence` field (a nonnegative integer) is accepted and
+ignored for immutable published runner images; new runtime wrappers omit it.
+Authorized reads may repeat, and invalid operations do not invalidate later
+valid calls. Wrong jobs, unbound runners, expired leases and
+revoked/expired/changed client grants still fail visibly. The capability is not
+an instance/MCP credential. Domain schemas, Topic references, Content permissions
+and update CAS via `expectedResourceVersion` remain enforced by the control
+plane, the only SQLite owner; repeating an update with a stale revision conflicts.
 
 Creation uses the captured source identity and existing
 `wm.flowReceipt = flowId:stageId:sourceId` labels, so retry after an uncertain
@@ -2597,6 +2623,12 @@ Connection editors read public account fields, queue settings and the save CAS
 revision from one canonical envelope through trusted native IPC. Separate runtime
 refreshes update queue entries and runner hints, never the editable settings or
 their revision; concurrent edits make stale saves conflict without clearing credentials.
+Disconnect and **Approve 90-day renewal** save any unsaved settings first and
+refresh canonical settings and revision after the authentication change. A failed
+settings save aborts the action, leaving the draft and error visible.
+Connection actions wait for any in-flight poll before writing, then await a fresh
+canonical settings/revision read before reporting success. Failed reads remain
+visible; a failed post-save refresh retains the draft without bypassing CAS.
 Generic document opens and live refreshes select the native Flow, Runner and
 Connection views; switching tabs does not replace them with JSON. Previously
 saved generic platform-tab identities restore to their native views with

@@ -21,6 +21,8 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 
 export class PublicFeedbackConfigStore {
   private operation: Promise<unknown> = Promise.resolve();
+  // Only this process's newly created identity can retry an unconfirmed enrollment.
+  private registeringId: string | undefined;
   constructor(private readonly file: string, private readonly vault: Pick<DesktopCredentialVault, 'store' | 'decrypt'>,
     private readonly fetcher: typeof fetch = fetch) {}
 
@@ -54,17 +56,15 @@ export class PublicFeedbackConfigStore {
     return readFeedbackResponse(response);
   }
 
-  private async deviceStatus(device: Device): Promise<PublicFeedbackSettings> {
-    const response = await this.call('devices/status', { id: device.id, proof: device.proof });
+  private settings(response: unknown): PublicFeedbackSettings {
     if (!isRecord(response)) throw new Error('Invalid Feedback device status.');
     const state = response.state;
     if (state !== 'pending' && state !== 'connected' && state !== 'revoked' && state !== 'expired') throw new Error('Invalid Feedback device status.');
-    if (state === 'pending') {
-      if (typeof response.pairingCode !== 'string' || !/^[A-F0-9]{12}$/.test(response.pairingCode)
-        || typeof response.expiresAt !== 'string' || !Number.isFinite(Date.parse(response.expiresAt))) throw new Error('Invalid Feedback pairing response.');
-      return { enabled: false, state, destination: FEEDBACK_SERVICE, pairingCode: response.pairingCode, expiresAt: response.expiresAt };
-    }
     return { enabled: state === 'connected', state, destination: FEEDBACK_SERVICE };
+  }
+
+  private async deviceStatus(device: Device): Promise<PublicFeedbackSettings> {
+    return this.settings(await this.call('devices/status', { id: device.id, proof: device.proof }));
   }
 
   async status(): Promise<PublicFeedbackSettings> {
@@ -78,38 +78,63 @@ export class PublicFeedbackConfigStore {
     return next;
   }
 
+  private async newDevice(): Promise<Device> {
+    const device = { id: randomUUID(), token: randomBytes(32).toString('base64url'), proof: randomBytes(32).toString('base64url'),
+      name: hostname().slice(0, 80) };
+    const stored = this.vault.store({ endpoint: '', model: '' }, JSON.stringify(device));
+    if (!stored.encryptedApiKey) throw new Error('Feedback device credentials could not be protected; connection was not started.');
+    await mkdir(dirname(this.file), { recursive: true });
+    const temporary = `${this.file}.${randomUUID()}.tmp`;
+    try {
+      await writeFile(temporary, JSON.stringify({ version: 2, encryptedApiKey: stored.encryptedApiKey }), { mode: 0o600, flag: 'wx' });
+      await rename(temporary, this.file);
+    } finally {
+      await unlink(temporary).catch(error => {
+        if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      });
+    }
+    this.registeringId = device.id;
+    return device;
+  }
+
+  private async register(device: Device): Promise<PublicFeedbackSettings> {
+    const settings = this.settings(await this.call('devices/register', device));
+    if (!settings.enabled) {
+      throw new Error(settings.state === 'pending'
+        ? 'Feedback service needs an update for automatic connections. Retry after the service is updated; no upload was attempted.'
+        : 'Feedback credentials are expired or revoked. Create a new connection in Settings > Feedback; no upload was attempted.');
+    }
+    this.registeringId = undefined;
+    return settings;
+  }
+
   connect(): Promise<PublicFeedbackSettings> {
     return this.serialize(async () => {
-      let device = await this.device();
+      const device = await this.device();
       if (device) {
-        const status = await this.deviceStatus(device);
-        if (status.state === 'connected' || status.state === 'pending') return status;
+        if (this.registeringId === device.id) return this.register(device);
+        const settings = await this.deviceStatus(device);
+        if (settings.enabled) return settings;
+        if (settings.state === 'pending') return this.register(device);
       }
-      device = { id: randomUUID(), token: randomBytes(32).toString('base64url'), proof: randomBytes(32).toString('base64url'),
-        name: hostname().slice(0, 80) };
-      const stored = this.vault.store({ endpoint: '', model: '' }, JSON.stringify(device));
-      if (!stored.encryptedApiKey) throw new Error('Feedback device credentials could not be protected; connection was not started.');
-      await mkdir(dirname(this.file), { recursive: true });
-      const temporary = `${this.file}.${randomUUID()}.tmp`;
-      try {
-        await writeFile(temporary, JSON.stringify({ version: 2, encryptedApiKey: stored.encryptedApiKey }), { mode: 0o600, flag: 'wx' });
-        await rename(temporary, this.file);
-      } finally {
-        await unlink(temporary).catch(error => {
-          if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
-        });
-      }
-      await this.call('devices/register', device);
-      return this.deviceStatus(device);
+      return this.register(await this.newDevice());
     });
   }
 
-  async read(): Promise<PublicFeedbackConfiguration> {
-    const device = await this.device();
-    if (!device || !(await this.deviceStatus(device)).enabled) throw new Error('Connect this computer in Settings > Feedback and ask the owner to approve it.');
-    const configuration = validatePublicFeedbackConfiguration(await this.call('configuration'));
-    if (configuration.uploadUrl !== `${FEEDBACK_SERVICE}/reports`) throw new Error('Feedback configuration points outside the approved service.');
-    return { ...configuration, deviceId: device.id, deviceToken: device.token };
+  read(): Promise<PublicFeedbackConfiguration> {
+    return this.serialize(async () => {
+      const device = await this.device() ?? await this.newDevice();
+      if (this.registeringId === device.id) await this.register(device);
+      else {
+        const settings = await this.deviceStatus(device);
+        if (settings.state === 'pending') await this.register(device);
+        else if (!settings.enabled) throw new Error(
+          `Feedback credentials are ${settings.state}. Create a new connection in Settings > Feedback; saved credentials were not replaced and no upload was attempted.`);
+      }
+      const configuration = validatePublicFeedbackConfiguration(await this.call('configuration'));
+      if (configuration.uploadUrl !== `${FEEDBACK_SERVICE}/reports`) throw new Error('Feedback configuration points outside the configured service.');
+      return { ...configuration, deviceId: device.id, deviceToken: device.token };
+    });
   }
 
   clear(): Promise<PublicFeedbackSettings> {
@@ -118,6 +143,7 @@ export class PublicFeedbackConfigStore {
       if (device) await this.call('devices/disconnect', { id: device.id, proof: device.proof });
       try { await unlink(this.file); }
       catch (error) { if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error; }
+      this.registeringId = undefined;
       return { enabled: false, state: 'disconnected', destination: FEEDBACK_SERVICE };
     });
   }

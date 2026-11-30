@@ -11,7 +11,7 @@ import { validateTopicReferences } from './kinds/topic/references.js';
 import { runnerConnectionIssueSchema, runnerConnectionRequestSchema, type RunnerConnectionCapability } from './runnerConnectionContract.js';
 
 type Execution = ReturnType<typeof runnerConnectionIssueSchema.parse>;
-type Capability = { execution: Execution; clientId: string; clientKey: string; deadline: number; sequence: number };
+type Capability = { execution: Execution; clientId: string; clientKey: string; deadline: number };
 const explicitTopicTypeIdSchema = z.string().uuid();
 const runnerPermissions = emptyInstancePermissions();
 runnerPermissions.content.create = true; runnerPermissions.content.read = true; runnerPermissions.content.update = true;
@@ -90,7 +90,7 @@ export class RunnerConnections {
     if (this.capabilities.size >= MAX_FLOW_RUNTIME_LEASES) throw new FlowError(429, 'Too many active runner connection capabilities.');
     const credential = 'wmrc_' + randomBytes(32).toString('base64url');
     this.capabilities.set(credentialHash(credential), { execution, clientId: principal.clientId!, clientKey: principal.key,
-      deadline: lease.deadline, sequence: 0 });
+      deadline: lease.deadline });
     return { type: 'working-memory', id: execution.connectionId, url, jobId: execution.jobId, credential,
       ...(inbox.length === 1 && inbox[0].spec.status !== 'closed' ? { inboxId: inbox[0].metadata.id } : {}),
       ...(topicType ? { topicTypeId: topicType.metadata.id } : {}), expiresAt: lease.deadline };
@@ -100,8 +100,7 @@ export class RunnerConnections {
     const capability = this.capabilities.get(credentialHash(credential));
     if (!capability || capability.deadline <= this.clock()) throw new AccessError(401, 'Runner connection credential expired or is unknown.');
     const input = runnerConnectionRequestSchema.parse(raw), execution = capability.execution;
-    if (input.jobId !== execution.jobId || input.sequence !== capability.sequence) throw new AccessError(409, 'Wrong job or replayed runner connection request.');
-    capability.sequence++;
+    if (input.jobId !== execution.jobId) throw new AccessError(409, 'Wrong job for runner connection request.');
     const lease = this.flows.connectionExecution(execution.jobId, execution.leaseToken, execution.connectionId, execution.test, execution.sourceId);
     const principal = this.approvedClient(execution.connectionId);
     if (principal.clientId !== capability.clientId || principal.key !== capability.clientKey) throw new AccessError(403, 'Working Memory connection identity changed.');

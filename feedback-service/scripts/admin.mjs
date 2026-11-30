@@ -1,14 +1,14 @@
 import { AzureCliCredential } from '@azure/identity';
 import { BlobServiceClient } from '@azure/storage-blob';
 import { readFile } from 'node:fs/promises';
-import { approve, revoke, publicConfiguration } from '../src/service.js';
+import { revoke, publicConfiguration } from '../src/service.js';
 import { createStorage } from '../src/storage.js';
 
 const [action, argument] = process.argv.slice(2);
 const account = process.env.FEEDBACK_STORAGE_ACCOUNT;
 const baseUrl = process.env.FEEDBACK_PUBLIC_URL ?? 'https://wm-feedback-inbox-mk.azurewebsites.net/api';
 try {
-  if (!['list', 'approve', 'revoke', 'init-key'].includes(action)) throw new Error('Use list, approve <pairing-code>, revoke <device-id>, or init-key <public-key-file>. Authenticate with az login first.');
+  if (!['list', 'revoke', 'init-key'].includes(action)) throw new Error('Use list, revoke <device-id>, or init-key <public-key-file>. Authenticate with az login first.');
   const credential = new AzureCliCredential();
   const storage = createStorage(account, credential);
   if (action === 'init-key') {
@@ -24,7 +24,6 @@ try {
     console.log('Receiver public key initialized (or already identical).');
   } else {
     const result = await storage.mutate(state => {
-      if (action === 'approve') return approve(state, argument);
       if (action === 'revoke') return revoke(state, argument);
       return Object.values(state.devices ?? {}).map(({ id, name, state: status, expires }) => ({
         id, name, state: status === 'pending' && expires <= Date.now() ? 'expired' : status,

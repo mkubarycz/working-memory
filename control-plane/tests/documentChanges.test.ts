@@ -1,10 +1,13 @@
 import { fetch as authenticatedFetch } from '../../tests/authenticatedFixture';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { openStore, type Store } from '../src/store';
+import { openStore, type Store, type DocumentChange } from '../src/store';
 import { startServer, type RunningServer } from '../../tests/authenticatedFixture';
 import { loadKinds } from '../src/kinds/loader';
 import { ControlPlaneClient } from '../../tests/authenticatedFixture';
 import { parseDocumentChanges, type DocumentChanges } from '../../shared/documentChanges';
+import { FlowPlatform } from '../src/flows';
+import { passThroughSource } from '../src/flowTemplates';
+import { randomUUID } from 'node:crypto';
 
 let store: Store;
 let server: RunningServer | undefined;
@@ -20,6 +23,115 @@ afterEach(async () => {
 });
 
 describe('committed document changes', () => {
+  it('discards outer rollbacks and keeps successful writes around caught nested rollbacks', () => {
+    store = openStore(':memory:');
+    const first = store.createDocument({ kind: 'Topic', spec: { title: 'First' } });
+    const changed = vi.fn((_changes: DocumentChange[]) => store.db.isTransaction);
+    store.onDocumentsChanged(changed);
+    expect(() => store.transaction(() => {
+      store.updateDocument({ id: first.metadata.id, expectedResourceVersion: first.metadata.resourceVersion,
+        spec: { title: 'Outer rollback' } });
+      store.createDocument({ kind: 'Topic', spec: { title: 'Ghost' } });
+      throw new Error('Roll back outer');
+    })).toThrow('Roll back outer');
+    expect(changed).not.toHaveBeenCalled();
+    expect(store.getDocument({ id: first.metadata.id })).toEqual(first);
+    expect(store.getResourceVersion()).toBe(first.metadata.resourceVersion);
+    const committed = store.transaction(() => {
+      const updated = store.updateDocument({ id: first.metadata.id,
+        expectedResourceVersion: first.metadata.resourceVersion, spec: { title: 'Committed' } });
+      expect(() => store.transaction(() => {
+        store.createDocument({ kind: 'Topic', spec: { title: 'Nested ghost' } });
+        store.updateDocument({ id: first.metadata.id, expectedResourceVersion: updated.metadata.resourceVersion,
+          spec: { title: 'Nested rollback' } });
+        throw new Error('Roll back nested');
+      })).toThrow('Roll back nested');
+      expect(() => store.updateDocument({ id: first.metadata.id, expectedResourceVersion: 999, spec: {} }))
+        .toThrow('Conflict');
+      expect(store.getDocument({ id: first.metadata.id })).toEqual(updated);
+      const second = store.transaction(() => store.createDocument({ kind: 'Topic', spec: { title: 'Second' } }));
+      expect(changed).not.toHaveBeenCalled();
+      return [updated, second];
+    });
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed.mock.calls[0][0]).toEqual(committed.map(document => ({
+      id: document.metadata.id, kind: 'Topic', resourceVersion: document.metadata.resourceVersion, deleted: false,
+    })));
+    expect(changed.mock.calls[0][0].map(change => change.resourceVersion))
+      .toEqual([first.metadata.resourceVersion + 1, first.metadata.resourceVersion + 2]);
+    expect(changed.mock.results.map(result => result.value)).toEqual([false]);
+    expect(store.listDocuments({ kind: 'Topic' })).toHaveLength(2);
+    expect(store.getResourceVersion()).toBe(committed[1].metadata.resourceVersion);
+  });
+
+  it('delivers reentrant commits to all listeners in resource-version order', () => {
+    store = openStore(':memory:');
+    store.onDocumentsChanged(changes => {
+      if (changes[0].resourceVersion === 1) store.createDocument({ kind: 'Topic', spec: { title: 'Reentrant' } });
+    });
+    const changed = vi.fn();
+    store.onDocumentsChanged(changed);
+    store.createDocument({ kind: 'Topic', spec: { title: 'First commit' } });
+    expect(changed.mock.calls.flatMap(([changes]) => changes.map((change: DocumentChange) => change.resourceVersion)))
+      .toEqual([1, 2]);
+  });
+
+  it('rejects unmanaged document-writing transactions instead of emitting uncommitted changes', () => {
+    store = openStore(':memory:');
+    const changed = vi.fn();
+    store.onDocumentsChanged(changed);
+    store.db.exec('SAVEPOINT unmanaged');
+    try {
+      expect(() => store.createDocument({ kind: 'Topic' })).toThrow('must use Store.transaction()');
+      expect(store.getResourceVersion()).toBe(0);
+      expect(changed).not.toHaveBeenCalled();
+    } finally {
+      store.db.exec('ROLLBACK TO unmanaged; RELEASE unmanaged');
+    }
+    store.createDocument({ kind: 'Topic' });
+    expect(changed).toHaveBeenCalledTimes(1);
+  });
+
+  it('discards earlier Runner writes when a production Flow transaction fails and publishes a successful retry', () => {
+    store = openStore(':memory:');
+    const platform = new FlowPlatform(store);
+    const connection = store.createDocument({ kind: 'Connection', spec: { name: 'Disposable Working Memory' } });
+    const type = store.createDocument({ kind: 'TopicType', spec: { label: 'Email' } });
+    const runners = [passThroughSource, 'module.exports = async () => ({ items: [] });'].map((source, index) =>
+      store.createDocument({ kind: 'Runner', spec: { definition: {
+        name: `Creation ${index}`, description: '', source, timeoutMs: 30000, connections: [],
+      } } }));
+    for (const runner of runners) store.createDocument({ kind: 'Flow', spec: { definition: {
+      name: `Flow ${runner.metadata.id}`, enabled: false, stages: [{
+        id: randomUUID(), name: 'Document Creation', runnerId: runner.metadata.id, topicTypeId: type.metadata.id,
+        connectionId: null, next: null, settings: {}, concurrency: 1, minIntervalMs: 0,
+        ingestIntervalSeconds: 0, x: 0, y: 0,
+      }],
+    } } });
+    const version = store.getResourceVersion();
+    const changed = vi.fn((_changes: DocumentChange[]) => store.db.isTransaction);
+    store.onDocumentsChanged(changed);
+    expect(() => platform.prepareDocumentCreation(connection.metadata.id)).toThrow('custom code or bindings');
+    expect(changed).not.toHaveBeenCalled();
+    expect(store.getResourceVersion()).toBe(version);
+    expect(runners.map(runner => store.getDocument({ id: runner.metadata.id }))).toEqual(runners);
+    const definition = runners[1].spec.definition as Record<string, unknown>;
+    store.updateDocument({ id: runners[1].metadata.id, expectedResourceVersion: runners[1].metadata.resourceVersion,
+      spec: { ...runners[1].spec, definition: { ...definition, source: passThroughSource } } });
+    changed.mockClear();
+    platform.prepareDocumentCreation(connection.metadata.id);
+    expect(changed).toHaveBeenCalledTimes(1);
+    expect(changed.mock.calls[0][0]).toEqual(runners.map((runner, index) => ({
+      id: runner.metadata.id, kind: 'Runner', resourceVersion: version + 2 + index, deleted: false,
+    })));
+    expect(changed.mock.results.map(result => result.value)).toEqual([false]);
+    for (const runner of runners) {
+      const current = store.getDocument({ id: runner.metadata.id })!;
+      expect((current.status.versions as unknown[]).slice(0, (runner.status.versions as unknown[]).length))
+        .toEqual(runner.status.versions);
+    }
+  });
+
   it('suppresses unchanged client heartbeats and reports a legacy backend explicitly', async () => {
     store = openStore(':memory:');
     const reader = new ControlPlaneClient({ resolveUrl: () => 'http://127.0.0.1:7717/mcp' });

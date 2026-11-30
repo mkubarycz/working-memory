@@ -89,9 +89,7 @@ export class FlowPlatform {
       .run(kind, value.id, JSON.stringify(value));
   }
   private transaction<T>(action: () => T): T {
-    this.store.db.exec('BEGIN IMMEDIATE');
-    try { const result = action(); this.store.db.exec('COMMIT'); return result; }
-    catch (error) { this.store.db.exec('ROLLBACK'); throw error; }
+    return this.store.transaction(action);
   }
   private type(label: string, icon: string): string {
     const types = this.store.listDocuments({ kind: 'TopicType', limit: 1000 })

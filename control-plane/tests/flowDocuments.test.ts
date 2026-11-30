@@ -1,11 +1,11 @@
-import { afterEach, beforeAll, expect, it } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { loadKinds } from '../src/kinds/loader';
-import { openStore, type Store } from '../src/store';
+import { openStore, type Store, type DocumentChange } from '../src/store';
 import { startServer } from '../src/server';
 import { InstanceIdentity } from '../src/instanceIdentity';
 import { InstanceAccess } from '../src/instanceAccess';
@@ -43,6 +43,60 @@ function flowSpec(runnerId: string, connectionId: string | null = null) {
     runnerId, connectionId, next: null, topicTypeId: null, settings: {}, concurrency: 1, minIntervalMs: 0,
     ingestIntervalSeconds: 0, x: 80, y: 80 }] } };
 }
+
+it('publishes owner MCP Connection imports only after commit and watches revisions reused after rollback', async () => {
+  const f = await fixture();
+  const existing = await f.documents.create('Connection', { name: 'Existing mail' });
+  const conflict = f.store.createDocument({ kind: 'Workstream', spec: { title: 'Conflicting ID' } });
+  const version = f.store.getResourceVersion();
+  const changed = vi.fn((_changes: DocumentChange[]) => f.store.db.isTransaction);
+  f.store.onDocumentsChanged(changed);
+  const reader = new ControlPlaneClient({ resolveUrl: () => `${f.server.url}/mcp`, getToken: () => f.owner.token });
+  cleanup.push(() => reader.dispose());
+  const controller = new AbortController();
+  const notices: Array<{ resourceVersion: number; changes: Array<{ id: string; resourceVersion: number }> }> = [];
+  const watching = reader.watchDocumentChanges(notice => notices.push(notice), controller.signal)
+    .catch(error => { if (error.name !== 'AbortError') throw error; });
+  const id = randomUUID();
+  const connections = [
+    { id, name: 'New mail', ...oauth, connected: true },
+    { id: existing.metadata.id, name: 'Existing mail', ...oauth, connected: true },
+  ];
+  try {
+    await vi.waitFor(() => expect(notices).toHaveLength(1));
+    await f.call('ws-connection-import', {
+      connections: [...connections, { id: conflict.metadata.id, name: 'Conflict', ...oauth, connected: false }],
+    }, false);
+    expect(changed).not.toHaveBeenCalled();
+    expect(f.store.getResourceVersion()).toBe(version);
+    expect(f.store.getDocument({ id })).toBeNull();
+    expect(f.store.getDocument({ id: existing.metadata.id })).toEqual(existing);
+    expect(f.store.db.prepare("SELECT name FROM resource_migrations WHERE name LIKE 'connection-import:%'").all()).toEqual([]);
+    const feed = await fetch(`${f.server.url}/changes`, { headers: { Authorization: `Bearer ${f.owner.token}` } });
+    expect(await feed.json()).toEqual({ resourceVersion: version, reset: true, changes: [] });
+
+    await f.call('ws-connection-import', { connections });
+    expect(changed).toHaveBeenCalledTimes(1);
+    const committed = [
+      { id, kind: 'Connection', resourceVersion: version + 1, deleted: false },
+      { id: existing.metadata.id, kind: 'Connection', resourceVersion: version + 2, deleted: false },
+      { id: existing.metadata.id, kind: 'Connection', resourceVersion: version + 3, deleted: false },
+    ];
+    expect(changed.mock.calls[0][0]).toEqual(committed);
+    expect(changed.mock.results.map(result => result.value)).toEqual([false]);
+    await vi.waitFor(() => expect(notices).toHaveLength(2));
+    expect(notices[1]).toEqual({ resourceVersion: version + 3, reset: false, changes: committed });
+    expect(f.store.getDocument({ id: existing.metadata.id })).toMatchObject({
+      metadata: { resourceVersion: version + 3 }, spec: { oauth }, status: { connected: true },
+    });
+    expect(f.store.db.prepare("SELECT name FROM resource_migrations WHERE name LIKE 'connection-import:%'").all()).toHaveLength(2);
+    await f.call('ws-connection-import', { connections });
+    expect(changed).toHaveBeenCalledTimes(1);
+  } finally {
+    controller.abort();
+    await watching;
+  }
+});
 
 it('uses real kind MCP CRUD and generic CRUD with identical reference, CAS, publication and deletion rules', async () => {
   const f = await fixture();

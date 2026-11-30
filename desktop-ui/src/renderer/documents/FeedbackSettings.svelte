@@ -6,8 +6,6 @@
   let error = $state('');
   onMount(() => {
     void update('status');
-    const timer = setInterval(() => { if (!busy && settings?.state === 'pending') void update('status'); }, 10_000);
-    return () => clearInterval(timer);
   });
   async function update(action: 'status' | 'connect' | 'disconnect'): Promise<void> {
     busy = true;
@@ -26,27 +24,29 @@
   <p>Reports are encrypted for the Feedback receiver before leaving this computer.
     Uploading queues a report; it does not confirm import into Working Memory.</p>
   {#if settings?.state === 'pending'}
-    <p role="status">Approval pending. Give the owner this one-time code: <strong>{settings.pairingCode}</strong></p>
-    <p>Expires {settings.expiresAt ? new Date(settings.expiresAt).toLocaleString() : ''}.
-      The owner enters this code in the receiving computer's Feedback app &gt; Device approvals,
-      after signing in with the receiving Working Memory owner password.</p>
+    <p role="status">Legacy connection pending. Sending migrates a retained connection automatically.
+      The Feedback service must support automatic connections.</p>
   {:else if settings?.state === 'connected'}
-    <p role="status">Connected. This computer is approved to upload encrypted reports.</p>
+    <p role="status">Connected. This computer can upload encrypted reports within the service limits.</p>
   {:else if settings?.state === 'revoked'}
-    <p role="status">This computer's approval was revoked. Reconnect and request a new approval.</p>
+    <p role="status">These credentials were revoked and will not be replaced automatically.
+      You can explicitly create a new connection.</p>
   {:else if settings?.state === 'expired'}
-    <p role="status">The pairing code expired. Connect again to request approval.</p>
+    <p role="status">The saved connection is expired or no longer known to the service.
+      Create a new connection to obtain fresh credentials.</p>
   {:else}
-    <p>Connect this computer once, then give the code to the owner to enter in the receiving computer's
-      Feedback app &gt; Device approvals. No Azure credentials or configuration to paste.</p>
+    <p>Your first Feedback send connects this computer automatically.
+      No pairing code, owner approval or Azure credentials to paste.</p>
   {/if}
   {#if settings}<p>Service: {settings.destination}</p>{/if}
   <p>Device credentials are protected in the desktop credential vault. Disconnect revokes this device.
     There is no local-network delivery fallback.</p>
+  <p>Revocation applies to retained credentials, not a permanent computer ban.
+    Public connections share bounded service quotas; encryption does not prevent spam.</p>
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   <div>
-    <button onclick={() => void update('connect')} disabled={busy || settings?.state === 'connected' || settings?.state === 'pending'}>Connect this computer</button>
-    <button onclick={() => void update('status')} disabled={busy}>Check approval</button>
+    <button onclick={() => void update('connect')} disabled={busy || !settings || settings.state === 'connected'}>{settings?.state === 'pending' ? 'Retry connection' : 'Create new connection'}</button>
+    <button onclick={() => void update('status')} disabled={busy}>Check connection</button>
     <button onclick={() => void update('disconnect')} disabled={busy || settings?.state === 'disconnected'}>Disconnect and revoke</button>
   </div>
 </section>

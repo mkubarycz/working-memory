@@ -92,9 +92,8 @@ async function job(f: Awaited<ReturnType<typeof fixture>>, sourceId = 'fixture:e
   return { lease, capability, flowId: flow.metadata.id, stageId: second, downstreamId: third };
 }
 function api(f: Awaited<ReturnType<typeof fixture>>, capability: RunnerConnectionCapability) {
-  let sequence = 0;
   const call = async (request: Record<string, unknown>) => {
-    const response = await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: sequence++, request });
+    const response = await f.post(capability.url, capability.credential, { jobId: capability.jobId, request });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error);
     return result;
@@ -209,7 +208,7 @@ it.each([false, true])('enforces exactly 256 entries without issuance pruning, t
   expect(after.flowRuntimeLeases?.history.at(-1)?.count).toBe(256);
   expect(await api(f, running.capability).read(running.capability.inboxId!)).toMatchObject({ kind: 'Workstream' });
   expect((await f.post(execution.capability.url, execution.capability.credential, {
-    jobId: execution.input.jobId, sequence: 0, request: { operation: 'read', id: running.capability.inboxId },
+    jobId: execution.input.jobId, request: { operation: 'read', id: running.capability.inboxId },
   })).status).toBe(401);
   expect(await f.client.issueWorkingMemoryConnection(running.input)).toMatchObject({ jobId: running.input.jobId });
   for (let i = 2; i < 256; i++) await f.client.issueWorkingMemoryConnection(running.input);
@@ -287,7 +286,7 @@ it('does not prune expired entries while issuing a valid new lease before mainte
   vi.advanceTimersByTime(10000);
   expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(1);
   expect(await api(f, running.capability).read(running.capability.inboxId!)).toMatchObject({ kind: 'Workstream' });
-  expect((await f.post(expired.capability.url, expired.capability.credential, { jobId: expired.input.jobId, sequence: 0,
+  expect((await f.post(expired.capability.url, expired.capability.credential, { jobId: expired.input.jobId,
     request: { operation: 'read', id: running.capability.inboxId } })).status).toBe(401);
 });
 
@@ -442,7 +441,7 @@ it('executes existing explicit creation code with the saved stage type, reuses r
   expect(emailTopics(f.store)).toHaveLength(1);
   await f.client.request({ action: 'complete', id: second.item.id, token: second.token, result: retried });
   expect(emailTopics(f.store)).toHaveLength(1);
-  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: 1,
+  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId,
     request: { operation: 'read', id: created[0].metadata.id } })).status).toBe(401);
   const legacy = await job(f, 'legacy:email');
   const receipt = `${legacy.flowId}:${legacy.stageId}:legacy:email`;
@@ -451,26 +450,35 @@ it('executes existing explicit creation code with the saved stage type, reuses r
   expect(reused.items[0].topicId).toBe(previous.metadata.id);
 });
 
-it('rejects general MCP/admin access, settings/delete/tools, wrong-job/replay, unbound, expired and revoked credentials', async () => {
+it('allows repeated reads and recovery after invalid requests while rejecting wrong jobs, MCP/admin, settings/delete/tools and invalid credentials', async () => {
   const f = await fixture(), j = await job(f), capability = j.capability;
   for (const path of ['/mcp', '/flows/v1', '/identity/v1/access', '/runner-connections/v1/issue']) {
     expect((await f.post(path, capability.credential, { action: 'snapshot' })).status).toBe(401);
   }
   const request = { operation: 'read', id: capability.inboxId };
   expect((await f.post(capability.url, capability.credential, { jobId: randomUUID(), sequence: 0, request })).status).toBe(409);
-  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: 0, request })).status).toBe(200);
-  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: 0, request })).status).toBe(409);
+  expect((await f.post(capability.url, capability.credential, { jobId: randomUUID(), request })).status).toBe(409);
+  for (const numbering of [{}, { sequence: 0 }, { sequence: 73 }, { sequence: 0 }, { sequence: 2 }, {}]) {
+    const response = await f.post(capability.url, capability.credential, { jobId: capability.jobId, ...numbering, request });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(f.store.getDocument({ id: capability.inboxId }));
+  }
   const connectionApi = api(f, capability);
-  // Sequence zero is already consumed by the request above; use a fresh issued capability.
-  const fresh = await f.client.issueWorkingMemoryConnection({ jobId: j.lease.item.id, leaseToken: j.lease.token, connectionId: f.connectionId });
-  const restricted = api(f, fresh);
+  const restricted = connectionApi;
   await expect(restricted.create({ kind: 'Connection', sourceId: j.lease.item.payload.sourceId, spec: { name: 'Forbidden' } })).rejects.toThrow('Content');
   await expect(restricted.read(capability.topicTypeId!)).rejects.toThrow('Content');
   await expect(restricted.update({ id: f.connectionId, expectedResourceVersion: 1, spec: { name: 'Forbidden' } })).rejects.toThrow('Content');
-  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: 1,
+  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId,
     request: { operation: 'delete', id: capability.inboxId } })).status).toBe(400);
-  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: 1,
+  expect((await f.post(capability.url, capability.credential, { jobId: capability.jobId, sequence: 0,
     request: { operation: 'tools/call', name: 'ws-flow-operation', arguments: {} } })).status).toBe(400);
+  for (const body of [
+    { jobId: capability.jobId, request: { operation: 'read', id: 'malformed' } },
+    { jobId: capability.jobId, request, unexpected: true },
+    { jobId: capability.jobId, sequence: 'not-a-number', request },
+  ]) expect((await f.post(capability.url, capability.credential, body)).status).toBe(400);
+  expect(await restricted.read(capability.inboxId)).toEqual(f.store.getDocument({ id: capability.inboxId }));
+  expect((await f.post(capability.url, 'wmrc_' + 'unknown'.repeat(8), { jobId: capability.jobId, request })).status).toBe(401);
   const runner = (await f.client.request({ action: 'snapshot' })).runners.find(runner => runner.name === 'Triage')!;
   await publish(f.client, runner.id, runner.versions[0]);
   const testId = randomUUID(), testToken = 'a'.repeat(64);
@@ -497,6 +505,50 @@ it('rejects general MCP/admin access, settings/delete/tools, wrong-job/replay, u
   expect(f.access.snapshot(f.owner.token).clients).toHaveLength(1);
   f.tick(600000);
   await expect(connectionApi.read(capability.inboxId)).rejects.toThrow('expired');
+});
+
+it.each([false, true])('reuses repeated creates without writes and rejects stale updates, mismatched sources and deleted receipts (legacy numbering=%s)', async legacy => {
+  const f = await fixture(), j = await job(f);
+  const call = (request: Record<string, unknown>) => f.post(j.capability.url, j.capability.credential,
+    { jobId: j.capability.jobId, ...(legacy ? { sequence: 37 } : {}), request });
+  const request = { operation: 'create', kind: 'Topic', sourceId: j.lease.item.payload.sourceId,
+    spec: { title: 'Repeat-safe content', topicType: j.capability.topicTypeId, workstreams: [j.capability.inboxId] } };
+  const response = await call(request);
+  expect(response.status).toBe(200);
+  const created = await response.json();
+  const writes = () => f.store.db.prepare('SELECT total_changes() AS count').get()!.count;
+  const afterCreate = writes();
+  for (let i = 0; i < 2; i++) {
+    const repeated = await call(request);
+    expect(repeated.status).toBe(200);
+    expect(await repeated.json()).toEqual(created);
+    expect(writes()).toBe(afterCreate);
+  }
+  const update = { operation: 'update', id: created.metadata.id, expectedResourceVersion: created.metadata.resourceVersion,
+    spec: { body: 'Updated once' } };
+  const updated = await call(update);
+  expect(updated.status).toBe(200);
+  const document = await updated.json();
+  const afterUpdate = f.store.db.prepare('SELECT * FROM resources ORDER BY id').all();
+  const version = () => f.store.db.prepare("SELECT value FROM store_meta WHERE key='resource_version'").get();
+  const afterVersion = version();
+  const stale = await call(update);
+  expect(stale.status).toBe(409);
+  expect(await stale.json()).toEqual({ error: expect.stringContaining('Conflict updating document') });
+  expect(f.store.db.prepare('SELECT * FROM resources ORDER BY id').all()).toEqual(afterUpdate);
+  expect(version()).toEqual(afterVersion);
+  const read = await call({ operation: 'read', id: created.metadata.id });
+  expect(read.status).toBe(200);
+  expect(await read.json()).toEqual(document);
+  expect((await call({ ...request, sourceId: 'different:source' })).status).toBe(409);
+  expect(f.store.db.prepare('SELECT * FROM resources ORDER BY id').all()).toEqual(afterUpdate);
+  expect(f.store.listDocuments({ kind: 'Topic' })).toEqual([document]);
+  f.store.deleteDocument({ id: document.metadata.id, expectedResourceVersion: document.metadata.resourceVersion });
+  const afterDelete = writes(), deleted = await call(request);
+  expect(deleted.status).toBe(409);
+  expect(await deleted.json()).toEqual({ error: expect.stringContaining('deleted or different document') });
+  expect(writes()).toBe(afterDelete);
+  expect(f.store.listDocuments({ kind: 'Topic' })).toEqual([]);
 });
 
 it('uses a manually configured non-Email TopicType without restricting the CRU connection to Email', async () => {
@@ -539,8 +591,8 @@ it.each([false, true])('rejects omitted TopicType despite sole Topic/Email defau
   }
   expect(f.store.listDocuments({ kind: 'TopicType' }).filter(type => type.spec.label === 'Topic')).toHaveLength(1);
   const before = f.store.db.prepare('SELECT * FROM resources ORDER BY id').all();
-  for (const [sequence, spec] of [{ title: 'Missing type' }, { title: 'Undefined type', topicType: undefined }].entries()) {
-    const response = await f.post(j.capability.url, j.capability.credential, { jobId: j.capability.jobId, sequence,
+  for (const spec of [{ title: 'Missing type' }, { title: 'Undefined type', topicType: undefined }]) {
+    const response = await f.post(j.capability.url, j.capability.credential, { jobId: j.capability.jobId,
       request: { operation: 'create', kind: 'Topic', sourceId: j.lease.item.payload.sourceId, spec } });
     expect(response.status).toBe(400);
     expect(await response.json()).toEqual({ error: expect.stringContaining('spec.topicType') });
@@ -555,9 +607,8 @@ it('rejects invalid, missing, wrong-kind and deleted TopicTypes before writes or
   const invalid = [null, '', ' ', 'Email', 'not-a-uuid', 42, [], {}, randomUUID(), j.capability.inboxId, deleted.metadata.id];
   const input = { kind: 'Topic', sourceId: j.lease.item.payload.sourceId,
     spec: { title: 'Validated explicit creation', topicType: j.capability.topicTypeId } };
-  let sequence = 0;
   const call = (spec: Record<string, unknown>) => f.post(j.capability.url, j.capability.credential,
-    { jobId: j.capability.jobId, sequence: sequence++, request: { operation: 'create', ...input, spec } });
+    { jobId: j.capability.jobId, request: { operation: 'create', ...input, spec } });
   for (const replay of [false, true]) {
     const before = f.store.db.prepare('SELECT * FROM resources ORDER BY id').all();
     for (const topicType of [...invalid, undefined]) {
