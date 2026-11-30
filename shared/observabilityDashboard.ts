@@ -185,7 +185,7 @@ export function observabilityDashboard(origin: string) {
           metric('sum(rate(wm_diagnostic_logs_exported_total{source="embeddings"}[1m]))', 'Embedding logs / sec', 'logs/sec'),
         ], 'Index/search outcomes, phase transitions and sampling failures only. Raw shared host logs, queries, passages, vectors, endpoints and credentials are not exported.', 'embeddings'),
       ]),
-      tab('flow-runtime-leases', 'Flow Runtime Leases', [
+      tab('flow-runtime-leases', 'Flows and Automation', [
         line('flow-runtime-leases-count', 'Flow Runtime Leases count and maximum', [
           metric('wm_flow_runtime_leases{service="working-memory"}', 'Tracked leases / {instance}', 'leases'),
           metric('wm_flow_runtime_lease_limit{service="working-memory"}', 'Maximum limit / {instance}', 'leases'),
@@ -220,7 +220,11 @@ export function augmentFlowRuntimeLeasesDashboard(raw: unknown, origin: string) 
   const managed = observabilityDashboard(origin).tabs.find(tab => tab.tabId === 'flow-runtime-leases')!;
   const existing = dashboard.tabs.filter(tab => tab.tabId === managed.tabId);
   if (existing.length > 1) throw new Error('Duplicate Flow Runtime Leases dashboard tabs require manual review.');
-  if (existing[0]?.panels.some(panel => panel.id === managed.panels[0].id)) return { hash, dashboard: null };
+  if (existing[0]?.panels.some(panel => panel.id === managed.panels[0].id)) {
+    if (existing[0].name !== 'Flow Runtime Leases') return { hash, dashboard: null };
+    return { hash, dashboard: { ...dashboard, version: 8, tabs: dashboard.tabs.map(tab =>
+      tab.tabId === managed.tabId ? { ...tab, name: managed.name } : tab) } };
+  }
   if (dashboard.tabs.some(tab => tab.panels.some(panel => panel.id === managed.panels[0].id))
     || !existing.length && dashboard.tabs.some(tab => tab.name === managed.name)) {
     throw new Error('A custom Flow Runtime Leases tab or panel conflicts with the managed addition. No dashboard was changed.');
@@ -238,7 +242,8 @@ export function augmentFlowRuntimeLeasesDashboard(raw: unknown, origin: string) 
     const bottom = Math.max(0, ...layouts.map(layout => layout.y + layout.h));
     const index = Math.max(0, ...layouts.map(layout => layout.i)) + 1;
     const panel = managed.panels[0];
-    return { ...tab, panels: [...tab.panels, { ...panel, layout: { ...panel.layout, y: bottom, i: index } }] };
+    return { ...tab, name: tab.name === 'Flow Runtime Leases' ? managed.name : tab.name,
+      panels: [...tab.panels, { ...panel, layout: { ...panel.layout, y: bottom, i: index } }] };
   }) : [...dashboard.tabs, managed];
   return { hash, dashboard: { ...dashboard, version: 8, tabs } };
 }

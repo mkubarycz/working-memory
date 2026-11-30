@@ -101,7 +101,7 @@ it('updates an existing dashboard through the pinned GET/PUT hash API, saving a 
           description: original.description, dashboardId: original.dashboardId, created: original.created, role: original.role });
         expect(body).not.toHaveProperty('v8');
         expect(body).not.toHaveProperty('hash');
-        expect(body.tabs.at(-1).name).toBe('Flow Runtime Leases');
+        expect(body.tabs.at(-1).name).toBe('Flows and Automation');
         stored = { ...stored, hash: 'saved-hash', v8: body };
         writes++;
         res.end(JSON.stringify(stored));

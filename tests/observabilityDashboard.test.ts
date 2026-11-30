@@ -6,7 +6,7 @@ it('provides HTTP, queue and runtime tabs with separate real-unit graphs and exp
   const dashboard = observabilityDashboard(origin);
   expect(dashboard.version).toBe(8);
   const panels = dashboard.tabs.flatMap(tab => tab.panels);
-  expect(dashboard.tabs.map(tab => tab.name)).toEqual(['Processing queue', 'HTTP', 'Runtime', 'Embeddings', 'Flow Runtime Leases']);
+  expect(dashboard.tabs.map(tab => tab.name)).toEqual(['Processing queue', 'HTTP', 'Runtime', 'Embeddings', 'Flows and Automation']);
   expect(dashboard.tabs[0].tabId).toBe('queue');
   expect(panels).toHaveLength(32);
   const memory = panels.find(panel => panel.id === 'runtime-memory');
@@ -27,7 +27,7 @@ it('provides HTTP, queue and runtime tabs with separate real-unit graphs and exp
 
 it('plots genuine lease gauges in real units per backend instance rather than summing limits or inventing a constant series', () => {
   const tab = observabilityDashboard(origin).tabs.find(tab => tab.tabId === 'flow-runtime-leases')!;
-  expect(tab.name).toBe('Flow Runtime Leases');
+  expect(tab.name).toBe('Flows and Automation');
   expect(tab.panels).toHaveLength(1);
   expect(tab.panels[0].queries.map(query => ({ query: query.query, legend: query.config.promql_legend,
     unit: query.fields.y[0].label }))).toEqual([
@@ -70,6 +70,22 @@ it('appends the managed panel below custom lease-tab panels without changing the
   expect(update.dashboard?.tabs).toHaveLength(1);
   expect(update.dashboard?.tabs[0].panels[0]).toEqual(original.tabs[0].panels[0]);
   expect(update.dashboard?.tabs[0].panels[1]).toMatchObject({ layout: { y: 50, i: 8 } });
+  expect(update.dashboard?.tabs[0].name).toBe('Flows and Automation');
+});
+
+it('renames the old managed tab without changing its panel and preserves owner-customized names', () => {
+  const dashboard = observabilityDashboard(origin);
+  const tab = dashboard.tabs.find(tab => tab.tabId === 'flow-runtime-leases')!;
+  tab.name = 'Flow Runtime Leases';
+  tab.panels[0].title = 'Owner edited panel';
+  const before = structuredClone(dashboard);
+  const update = augmentFlowRuntimeLeasesDashboard({ version: 8, hash: 'current', v8: dashboard }, origin);
+  expect(update.dashboard).toEqual({ ...before, tabs: before.tabs.map(tab =>
+    tab.tabId === 'flow-runtime-leases' ? { ...tab, name: 'Flows and Automation' } : tab) });
+  expect(dashboard).toEqual(before);
+  expect(augmentFlowRuntimeLeasesDashboard({ version: 8, hash: 'updated', v8: update.dashboard }, origin).dashboard).toBeNull();
+  tab.name = 'Owner automation view';
+  expect(augmentFlowRuntimeLeasesDashboard({ version: 8, hash: 'custom', v8: dashboard }, origin).dashboard).toBeNull();
 });
 
 it('refuses unsupported, unhashed, unmarked or conflicting custom dashboards without rebuilding them', () => {
@@ -82,7 +98,7 @@ it('refuses unsupported, unhashed, unmarked or conflicting custom dashboards wit
   expect(() => augmentFlowRuntimeLeasesDashboard({ version: 8, hash: 'h', v8: { ...legacy, description: 'Owner custom dashboard' } }, origin))
     .toThrow('not marked as a managed baseline');
   expect(() => augmentFlowRuntimeLeasesDashboard({ version: 8, hash: 'h', v8: { ...legacy,
-    tabs: [...legacy.tabs, { tabId: 'owner', name: 'Flow Runtime Leases', panels: [] }] } }, origin))
+    tabs: [...legacy.tabs, { tabId: 'owner', name: 'Flows and Automation', panels: [] }] } }, origin))
     .toThrow('conflicts with the managed addition');
 });
 

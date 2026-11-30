@@ -1447,7 +1447,7 @@ waits for the collector on a request path. Document content, bodies, query strin
 and authorization tokens are not exported. Queue settings, admission safeguards,
 incident recovery, business documents and audit records keep their existing behavior.
 
-The OpenObserve **Working Memory diagnostics > Flow Runtime Leases** tab plots
+The OpenObserve **Working Memory diagnostics > Flows and Automation** tab plots
 `wm_flow_runtime_leases` (actual tracked temporary WM-access entries for Flow jobs
 and Runner tests) and `wm_flow_runtime_lease_limit` (the authoritative backend
 maximum, 256). Both gauges are sampled through the existing runtime pipeline every
@@ -1473,7 +1473,7 @@ are explicit errors, not reasons to replace a dashboard. Reopening is idempotent
 and does not toggle export or reset stored metrics.
 
 The managed dashboard has **Processing queue** (first and default), **HTTP**,
-**Runtime**, **Embeddings**, and **Flow Runtime Leases** tabs. Each chart/table header in Working Memory
+**Runtime**, **Embeddings**, and **Flows and Automation** tabs. Each chart/table header in Working Memory
 has a compact **i** button: hover for a tooltip or select it for a brief definition
 and collection method. Keyboard activation and Escape dismissal are supported.
 Help uses the saved panel description, displayed as text, and does not change
