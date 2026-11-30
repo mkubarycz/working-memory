@@ -19,6 +19,7 @@ export interface DiagnosticsChartSeries {
 }
 
 export interface DiagnosticsChartData {
+  countAxisMax?: number;
   bucketMs?: number;
   start: number;
   end: number;

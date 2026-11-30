@@ -15,11 +15,29 @@ type Capability = { execution: Execution; clientId: string; clientKey: string; d
 const explicitTopicTypeIdSchema = z.string().uuid();
 const runnerPermissions = emptyInstancePermissions();
 runnerPermissions.content.create = true; runnerPermissions.content.read = true; runnerPermissions.content.update = true;
+export const MAX_FLOW_RUNTIME_LEASES = 256;
+export const RUNNER_LEASE_CLEANUP_INTERVAL_MS = 10000;
 
 export class RunnerConnections {
   private readonly capabilities = new Map<string, Capability>();
+  maintenanceError: string | null = null;
   constructor(private readonly store: Store, private readonly flows: FlowPlatform,
     private readonly access: InstanceAccess, private readonly clock = Date.now) {}
+
+  snapshot(): { count: number; limit: number; maintenanceError: string | null } {
+    return { count: this.capabilities.size, limit: MAX_FLOW_RUNTIME_LEASES, maintenanceError: this.maintenanceError };
+  }
+
+  cleanup(): void {
+    const now = this.clock();
+    for (const [key, capability] of this.capabilities) {
+      const execution = capability.execution;
+      if (capability.deadline <= now || !this.flows.connectionExecutionValid(
+        execution.jobId, execution.leaseToken, execution.connectionId, execution.test,
+      )) this.capabilities.delete(key);
+    }
+    this.maintenanceError = null;
+  }
 
   provision(ownerToken: string, renew = false): { connectionId: string } {
     this.access.snapshot(ownerToken);
@@ -63,14 +81,13 @@ export class RunnerConnections {
   }
 
   issue(raw: unknown, url: '/runner-connections/v1'): RunnerConnectionCapability {
-    for (const [key, capability] of this.capabilities) if (capability.deadline <= this.clock()) this.capabilities.delete(key);
     const execution = runnerConnectionIssueSchema.parse(raw);
     const lease = this.flows.connectionExecution(execution.jobId, execution.leaseToken, execution.connectionId, execution.test, execution.sourceId);
     const principal = this.approvedClient(execution.connectionId);
     const inbox = this.store.listDocuments({ kind: 'Workstream', limit: 10000 }).filter(document => document.spec.title === 'Inbox');
     const topicType = lease.topicTypeId ? this.store.getDocument({ kind: 'TopicType', id: lease.topicTypeId })
       : undefined;
-    if (this.capabilities.size >= 256) throw new FlowError(429, 'Too many active runner connection capabilities.');
+    if (this.capabilities.size >= MAX_FLOW_RUNTIME_LEASES) throw new FlowError(429, 'Too many active runner connection capabilities.');
     const credential = 'wmrc_' + randomBytes(32).toString('base64url');
     this.capabilities.set(credentialHash(credential), { execution, clientId: principal.clientId!, clientKey: principal.key,
       deadline: lease.deadline, sequence: 0 });

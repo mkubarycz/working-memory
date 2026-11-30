@@ -24,7 +24,9 @@ export function diagnosticsChartOption(chart: DiagnosticsChartData, selected: st
       containShape: false, boundaryGap: [0, 0],
       axisLabel: { hideOverlap: true, formatter: (at: number) => new Date(at).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) },
     },
-    yAxis: stacked ? [
+    yAxis: chart.countAxisMax !== undefined
+      ? { type: 'value', min: 0, max: chart.countAxisMax, minInterval: 1, axisLabel: { formatter: '{value}' } }
+      : stacked ? [
       { type: 'value', min: 0, minInterval: 1, axisLabel: { formatter: '{value}' } },
       { ...normalizedAxis, axisLabel: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
     ] : normalizedAxis,
@@ -58,7 +60,7 @@ export function diagnosticsChartOption(chart: DiagnosticsChartData, selected: st
       }),
       itemStyle: { color: metric.color },
       data: metric.points.flatMap((point, index) => {
-        const value = stacked && !metric.overlay ? point.value : point.normalized;
+        const value = chart.countAxisMax !== undefined || stacked && !metric.overlay ? point.value : point.normalized;
         const data = [point.at, value];
         return (!stacked || metric.overlay) && point.breakBefore && index > 0 ? [[point.at, null], data] : [data];
       }),

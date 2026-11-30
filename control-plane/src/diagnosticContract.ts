@@ -81,6 +81,16 @@ export interface DesktopToolQueue {
   error: string | null;
 }
 export const queuedRequestSchema = z.object({ requestId: z.string().uuid(), body: z.unknown() });
+export const flowRuntimeLeaseSampleSchema = z.object({
+  at: z.number().finite(), bootId: z.string().uuid(),
+  count: z.number().int().nonnegative(), limit: z.number().int().positive(),
+}).strict().refine(value => value.count <= value.limit, 'Lease count exceeds the limit.');
+export const flowRuntimeLeasesSchema = z.object({
+  count: z.number().int().nonnegative(), limit: z.number().int().positive(),
+  history: z.array(flowRuntimeLeaseSampleSchema).max(180),
+  maintenanceError: z.string().nullable(),
+}).strict().refine(value => value.count <= value.limit, 'Lease count exceeds the limit.');
+export type FlowRuntimeLeases = z.infer<typeof flowRuntimeLeasesSchema>;
 export const diagnosticsSchema = z.object({
   bootId: z.string().uuid(), version: z.string(), startedAt: z.number(), observedAt: z.number(),
   runtime: z.object({
@@ -97,6 +107,7 @@ export const diagnosticsSchema = z.object({
   })),
   events: z.array(diagnosticEventSchema),
   samples: z.array(runtimeSampleSchema).optional(),
+  flowRuntimeLeases: flowRuntimeLeasesSchema.optional(),
   workQueue: toolQueueSnapshotSchema.pick({ limits: true, memoryBlocked: true, running: true, waiting: true, processing: true, items: true, events: true }).optional(),
 });
 export type InstanceDiagnostics = z.infer<typeof diagnosticsSchema>;

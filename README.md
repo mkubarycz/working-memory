@@ -3036,8 +3036,8 @@ The owner-only `GET /identity/v1/diagnostics` API retains HTTP transactions per 
 caller categories (owner, approved client ID, unauthenticated), normalized
 routes, status codes, request durations, V8 heap/RSS, event-loop delay and
 active request/session counts for compatibility and incident evidence. Telemetry
-navigation now opens Observability; **Settings > Diagnostics** retains only Queue
-settings, Automatic incident reports and Embeddings controls/troubleshooting.
+navigation now opens Observability; **Settings > Diagnostics** retains Queue
+settings, Automatic incident reports, Embeddings controls/troubleshooting and Flow Runtime Leases.
 Older backends show an explicit upgrade message.
 Health and MCP advertise the package release version. Health also returns a
 process boot ID so a restart is distinguishable from an unavailable endpoint.
@@ -3055,10 +3055,10 @@ request count. Evidence is capped at 20,000 characters with explicit truncation.
 These changes improve future reports; they cannot reconstruct logs already lost
 when an affected container was recreated.
 
-Diagnostics has **Queue**, **Automatic incident reports**, and **Embeddings**
+Diagnostics has **Queue**, **Automatic incident reports**, **Embeddings**, and **Flow Runtime Leases**
 subtabs. Queue contains settings only; the old local HTTP/Runtime tabs and Queue
 graphs, rankings and lifecycle table have been removed even when Observability
-is off. Enable Observability for charts and searchable logs. Queue and Embeddings
+is off. Enable Observability for other charts and searchable logs. Queue and Embeddings
 provide automatically authenticated links to their respective logs when enabled.
 Embeddings controls and local host troubleshooting remain here. Automatic incident
 reports includes reports queued while the backend is unavailable.
@@ -3066,7 +3066,7 @@ Diagnostics navigation uses pink, keyboard-accessible secondary tabs under the
 main Settings tabs. Except for Embeddings' explicit Refresh control, there are no manual refresh buttons: only the selected,
 visible diagnostics view polls. Polling stops while the window is hidden and
 resumes immediately when visible again; inactive subtabs do not background poll.
-Incident reports has a Refresh interval selector; Queue settings poll every
+Incident reports and Flow Runtime Leases have a Refresh interval selector; Queue settings poll every
 15 seconds without overlapping requests. **Queue Settings** is a collapsed
 section at the top. Drafts survive collapsing
 and polling, and save errors remain visible even when the section is collapsed.
@@ -3080,6 +3080,24 @@ Changing the timeout affects new arrivals only. New-session admission retains
 its separate 60% heap cutoff; raising dispatch limits does not change that policy.
 Settings are owner-only, validate the backend boot identity and previous settings,
 and reject stale saves rather than overwriting newer configuration.
+
+**Flow Runtime Leases** shows tracked temporary Working Memory-access capabilities
+for Flow jobs and Runner tests, not Stage/Connection concurrency or all WM/MCP
+connections. Count and maximum share a real-count chart axis; the backend supplies
+the hard maximum of 256. A dedicated instance-wide 10-second maintenance timer
+removes expired, terminal, missing and stale execution leases independently of
+the diagnostics sampler. Issuance does not scan or prune: the hard cap still applies
+between ticks. Cleanup changes only the in-memory capability map; it does not
+cancel jobs or change queues, documents, client grants or request authorization.
+Count history is sampled separately on the existing 10-second diagnostics loop,
+before its Observability gate, even with Observability off and no desktop
+open, bounded to 180 samples (30 minutes), and reset on backend restart.
+The owner-only diagnostics API exposes only counts, limits, timestamps, boot IDs
+and a safe maintenance-error status for these leases, never credentials, tokens,
+grants, payloads or Runner source. Selected-environment navigation resets the view;
+older backends show an explicit upgrade message, and errors never become fake
+zero-count or maximum-limit data.
+
 ### Retained legacy telemetry and compatibility
 
 The backend retains its bounded diagnostic contracts for incident evidence and

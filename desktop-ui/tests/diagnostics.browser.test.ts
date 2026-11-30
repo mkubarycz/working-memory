@@ -23,6 +23,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       const minute = Math.floor(Date.now() / 60000) * 60000;
       const queueAt = minute + 30000;
       const instance = {
+        bootId: '00000000-0000-4000-8000-000000000002',
         version: '1.4.1', startedAt: Date.now(), observedAt: Date.now(),
         runtime: { heapUsedBytes: 60 * 1048576, heapLimitBytes: 100 * 1048576, rssBytes: 80 * 1048576,
           eventLoopMaxMs: 1100, activeSessions: 2, activeRequests: 1, admissionBlocked: true },
@@ -43,6 +44,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         callers: [{ caller: 'client:approved-id', route: '/mcp', status: 503, transactions: 3 }],
         events: [{ sequence: 1, at: Date.now(), code: 'mcp_admission_rejected', route: '/mcp',
           status: 503, durationMs: 10, count: 3, requestId: 'correlated-request-id' }],
+        flowRuntimeLeases: { count: 7, limit: 256, maintenanceError: null, history: [
+          { at: Date.now() - 20000, bootId: '00000000-0000-4000-8000-000000000002', count: 2, limit: 256 },
+          { at: Date.now() - 10000, bootId: '00000000-0000-4000-8000-000000000002', count: 9, limit: 256 },
+        ] },
       };
       const requestId = '00000000-0000-4000-8000-000000000001';
       const completedId = '00000000-0000-4000-8000-000000000003';
@@ -195,7 +200,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         },
         async getInstanceDiagnostics() {
           state.calls++;
-          return { instance: state.offline ? null : { ...instance, samples: state.noRuntimeSamples ? undefined : instance.samples }, error: state.offline ? 'Backend unavailable' : null,
+          if (state.diagnosticsFailure) throw new Error('Diagnostics request failed');
+          return { instance: state.offline ? null : { ...instance, samples: state.noRuntimeSamples ? undefined : instance.samples,
+            flowRuntimeLeases: state.legacyLeases ? undefined : { ...instance.flowRuntimeLeases,
+              maintenanceError: state.leaseMaintenanceFailure ? 'Runtime lease cleanup failed. See the backend log.' : null } }, error: state.offline ? 'Backend unavailable' : null,
             incidents: [{ id: 'incident-id', at: Date.now(), kind: 'outage', evidence: 'Three health probes failed.',
               topicId: state.offline ? null : 'topic-id', deliveryError: state.offline ? 'Waiting for recovery' : null }] };
         },
@@ -209,13 +217,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         } });
         state.disposeRelated = async () => { await unmount(component); relatedTarget.remove(); };
       };
-      mount(Settings, { target, props: {
+      const settings = mount(Settings, { target, props: {
         profiles: [], routing: {}, humanName: 'Test', credentialStorage: 'secure', settingsStatus: '', saving: false,
         testingProfileId: null, onHumanName() {}, onAddProfile() {}, onRemoveProfile() {},
         async onTestProfile() {}, onChange() {}, onFlush() {}, selectedMcpUrl: 'http://127.0.0.1:7719/mcp',
         async onMakeCurrent() {}, async onInstancesChanged() {}, onFeaturesChanged() {}, tab: 'diagnostics',
         async onOpenObservability() { state.dashboardOpens = (state.dashboardOpens || 0) + 1; },
       } });
+      state.disposeSettings = async () => { await unmount(settings); target.remove(); };
     `;
     const server = await createServer({
       configFile: false, root: fileURLToPath(new URL('..', import.meta.url)), cacheDir: join(directory, 'vite-cache'),
@@ -346,7 +355,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait("window.__diagnosticsTest.queueCalls > " + hiddenQueueCalls);
           assert.equal((await evaluate('document.body.innerText')).includes('PRIVATE_LIVE_QUERY'), false);
           assert.deepEqual(await evaluate("Array.from(document.querySelectorAll('[aria-label=\\"Diagnostics sections\\"] button')).map(b => b.textContent.trim())"),
-            ['Queue', 'Automatic incident reports', 'Embeddings']);
+            ['Queue', 'Automatic incident reports', 'Embeddings', 'Flow Runtime Leases']);
           const inactiveQueueCalls = await evaluate("window.__diagnosticsTest.queueCalls");
           assert.equal(await evaluate("document.querySelector('[role=tab][aria-selected=true]').textContent"), 'Diagnostics');
           assert.equal(await evaluate("document.querySelectorAll('table').length"), 0);
@@ -366,6 +375,38 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(await evaluate("document.querySelectorAll('table').length"), 0);
           assert.ok((await evaluate('document.body.innerText')).includes('Waiting for recovery'));
           assert.equal(await evaluate("window.__diagnosticsTest.queueCalls"), inactiveQueueCalls);
+          await evaluate("window.__diagnosticsTest.offline=false;document.querySelector('#diagnostics-tab-incidents').dispatchEvent(new KeyboardEvent('keydown', {key:'End',bubbles:true}))");
+          await wait("document.querySelector('[aria-label=\\"Flow Runtime Leases\\"] [role=status]')?.textContent.includes('Tracked leases: 7 / Maximum limit: 256')");
+          assert.equal(await evaluate("document.activeElement.id"), 'diagnostics-tab-leases');
+          assert.ok(await evaluate("!!document.querySelector('#diagnostics-panel-leases[aria-labelledby=diagnostics-tab-leases]')"));
+          await wait("!!document.querySelector('[aria-label=\\"Flow Runtime Leases count and maximum limit\\"] svg')");
+          assert.equal(await evaluate("document.querySelector('[aria-label=\\"Flow Runtime Leases\\"] h3').textContent"), 'Flow Runtime Leases');
+          const leaseText = await evaluate("document.querySelector('[aria-label=\\"Flow Runtime Leases\\"]').innerText");
+          assert.ok(leaseText.includes('Temporary Working Memory access entries'));
+          assert.ok(leaseText.includes('Tracked leases') && leaseText.includes('Maximum limit') && leaseText.includes('256 leases'));
+          assert.equal(leaseText.includes('0-100%'), false);
+          assert.equal(await evaluate("document.querySelector('.diagnostics').innerText.includes('Enable Observability')"), false);
+          await evaluate("window.__setDiagnosticsVisible(false)");
+          const hiddenLeaseCalls = await evaluate("window.__diagnosticsTest.calls");
+          await new Promise(resolve => setTimeout(resolve, 100));
+          assert.equal(await evaluate("window.__diagnosticsTest.calls"), hiddenLeaseCalls);
+          await evaluate("window.__diagnosticsTest.legacyLeases=true;window.__setDiagnosticsVisible(true)");
+          await wait("document.body.innerText.includes('Flow Runtime Leases diagnostics are unavailable on this backend')");
+          assert.equal(await evaluate("document.querySelectorAll('.diagnostics-chart').length"), 0);
+          assert.equal(await evaluate("document.body.innerText.includes('Maximum limit: 256')"), false);
+          await evaluate("window.__diagnosticsTest.legacyLeases=false;window.__diagnosticsTest.diagnosticsFailure=true;window.__setDiagnosticsVisible(false);window.__setDiagnosticsVisible(true)");
+          await wait("document.querySelector('[aria-label=\\"Flow Runtime Leases\\"] [role=alert]')?.textContent === 'Diagnostics request failed'");
+          assert.equal(await evaluate("document.querySelectorAll('.diagnostics-chart').length"), 0);
+          await evaluate("window.__diagnosticsTest.diagnosticsFailure=false;window.__diagnosticsTest.leaseMaintenanceFailure=true;window.__setDiagnosticsVisible(false);window.__setDiagnosticsVisible(true)");
+          await wait("document.querySelector('[aria-label=\\"Flow Runtime Leases\\"] [role=alert]')?.textContent.includes('Runtime lease cleanup failed')");
+          await wait("!!document.querySelector('[aria-label=\\"Flow Runtime Leases count and maximum limit\\"] svg')");
+          await evaluate("document.querySelector('#diagnostics-tab-leases').dispatchEvent(new KeyboardEvent('keydown', {key:'ArrowRight',bubbles:true}))");
+          await wait("!!document.querySelector('input[aria-label=\\"Max Concurrency\\"]')");
+          assert.equal(await evaluate("document.activeElement.id"), 'diagnostics-tab-queue');
+          const inactiveLeaseCalls = await evaluate("window.__diagnosticsTest.calls");
+          await evaluate("window.__setDiagnosticsVisible(false);window.__setDiagnosticsVisible(true)");
+          await new Promise(resolve => setTimeout(resolve, 100));
+          assert.equal(await evaluate("window.__diagnosticsTest.calls"), inactiveLeaseCalls);
           await evaluate("Array.from(document.querySelectorAll('[role=tab]')).find(b => b.textContent.trim() === 'Queue').click()");
           await wait("!!document.querySelector('input[aria-label=\\"Max Concurrency\\"]')");
           await evaluate("window.__diagnosticsTest.embeddingDashboardPending=true;document.querySelector('#diagnostics-tab-embeddings').click()");
@@ -576,6 +617,16 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(await evaluate("document.querySelectorAll('.diagnostics-time-series, table').length"), 0);
           await evaluate("Array.from(document.querySelectorAll('button')).find(b => b.textContent.trim() === 'Open Settings > Features').click()");
           await wait("document.querySelector('[aria-label=\\"Feature flags\\"]')");
+          await evaluate("Array.from(document.querySelectorAll('[role=tab]')).find(b => b.textContent.trim() === 'Diagnostics').click()");
+          await wait("!!document.querySelector('#diagnostics-tab-leases')");
+          await evaluate("document.querySelector('#diagnostics-tab-leases').click()");
+          await wait("!!document.querySelector('[aria-label=\\"Flow Runtime Leases count and maximum limit\\"] svg')");
+          await evaluate("window.__diagnosticsTest.disposeSettings()");
+          const disposedLeaseCalls = await evaluate("window.__diagnosticsTest.calls");
+          await evaluate("window.__setDiagnosticsVisible(false);window.__setDiagnosticsVisible(true)");
+          await new Promise(resolve => setTimeout(resolve, 100));
+          assert.equal(await evaluate("window.__diagnosticsTest.calls"), disposedLeaseCalls);
+          assert.equal(await evaluate("document.querySelectorAll('.diagnostics-chart').length"), 0);
           window.destroy();
           console.log('diagnostics-browser-ok');
           app.quit();

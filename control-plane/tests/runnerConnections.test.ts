@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, expect, it } from 'vitest';
+import { afterEach, beforeAll, expect, it, vi } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -15,10 +15,17 @@ import type { FlowLease, RunnerVersion } from '../../shared/flows';
 import type { RunnerConnectionCapability } from '../src/runnerConnectionContract';
 import { documentCreationSource } from '../src/flowTemplates';
 import { createGmailFlowFixture } from './flowConfigFixture';
+import { diagnosticsSchema } from '../src/diagnosticContract';
+import { RunnerConnections } from '../src/runnerConnections';
+import { HttpDiagnostics } from '../src/diagnostics';
+import { InstanceFeatureStore } from '../src/instanceFeatures';
 
 const cleanup: Array<() => Promise<void>> = [];
 beforeAll(() => loadKinds());
-afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+afterEach(async () => {
+  for (const close of cleanup.splice(0).reverse()) await close();
+  vi.useRealTimers(); vi.restoreAllMocks();
+});
 const image = 'sha256:' + 'a'.repeat(64);
 async function fixture() {
   const store = openStore(':memory:');
@@ -105,6 +112,140 @@ async function run(f: Awaited<ReturnType<typeof fixture>>, lease: FlowLease, cap
 function emailTopics(store: Store) {
   return store.listDocuments({ kind: 'Topic', limit: 1000 }).filter(topic => topic.spec.title === 'A meaningful email subject');
 }
+
+async function runtimeLease(f: Awaited<ReturnType<typeof fixture>>, test: boolean) {
+  if (!test) {
+    const j = await job(f);
+    return { capability: j.capability,
+      input: { jobId: j.lease.item.id, leaseToken: j.lease.token, connectionId: f.connectionId, test: false },
+      complete: () => f.client.request({ action: 'complete', id: j.lease.item.id, token: j.lease.token, result: { items: [] } }),
+      fail: () => f.client.request({ action: 'complete', id: j.lease.item.id, token: j.lease.token, error: 'Synthetic fixture failure' }) };
+  }
+  const runner = projectRunner(await f.client.documents.create('Runner', { definition: {
+    name: 'Disposable lease test', source: 'module.exports = async () => ({items:[]});',
+    connections: [{ parameter: 'workingMemory', connectionId: f.connectionId }],
+  } }));
+  await publish(f.client, runner.id, runner.versions[0]);
+  const id = randomUUID(), token = 'c'.repeat(64);
+  await f.client.claimTest({ action: 'test-claim', id, token, runnerId: runner.id, version: 1 });
+  const input = { jobId: id, leaseToken: token, connectionId: f.connectionId, test: true };
+  const release = () => f.client.request({ action: 'test-release', id, token });
+  return { input, capability: await f.client.issueWorkingMemoryConnection(input), complete: release, fail: release };
+}
+async function leaseDiagnostics(f: Awaited<ReturnType<typeof fixture>>) {
+  const response = await fetch(`${f.server.url}/identity/v1/diagnostics`, { headers: { Authorization: `Bearer ${f.owner.token}` } });
+  expect(response.status).toBe(200);
+  return diagnosticsSchema.parse(await response.json());
+}
+
+it.each([false, true])('enforces exactly 256 entries without issuance pruning, then reclaims terminal %s leases on maintenance', async test => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const f = await fixture();
+  await f.client.documents.update('Connection', f.connectionId, f.connection.metadata.resourceVersion, {
+    ...f.connection.spec, concurrency: 2,
+  });
+  const execution = await runtimeLease(f, test);
+  for (let i = 1; i < 255; i++) await f.client.issueWorkingMemoryConnection(execution.input);
+  const running = await runtimeLease(f, !test);
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases).toMatchObject({ count: 256, limit: 256 });
+  await execution.complete();
+  await expect(f.client.issueWorkingMemoryConnection(running.input)).rejects.toThrow('Too many active');
+  const before = await leaseDiagnostics(f);
+  expect(before.flowRuntimeLeases?.count).toBe(256);
+  const read = vi.spyOn(f.store, 'getDocument');
+  f.store.db.exec('PRAGMA query_only=ON');
+  vi.advanceTimersByTime(9999);
+  expect(read).not.toHaveBeenCalled();
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(256);
+  vi.advanceTimersByTime(1);
+  expect(read).not.toHaveBeenCalled();
+  f.store.db.exec('PRAGMA query_only=OFF');
+  const after = await leaseDiagnostics(f);
+  expect(after).toMatchObject({ samples: [], flowRuntimeLeases: { count: 1, limit: 256, maintenanceError: null } });
+  expect(after.flowRuntimeLeases?.history.at(-1)?.count).toBe(256);
+  expect(await api(f, running.capability).read(running.capability.inboxId!)).toMatchObject({ kind: 'Workstream' });
+  expect((await f.post(execution.capability.url, execution.capability.credential, {
+    jobId: execution.input.jobId, sequence: 0, request: { operation: 'read', id: running.capability.inboxId },
+  })).status).toBe(401);
+  expect(await f.client.issueWorkingMemoryConnection(running.input)).toMatchObject({ jobId: running.input.jobId });
+  for (let i = 2; i < 256; i++) await f.client.issueWorkingMemoryConnection(running.input);
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(256);
+  await expect(f.client.issueWorkingMemoryConnection(running.input)).rejects.toThrow('Too many active');
+  const serialized = JSON.stringify(after.flowRuntimeLeases);
+  for (const secret of [execution.capability.credential, execution.input.leaseToken, running.capability.credential,
+    running.input.leaseToken, running.input.jobId, f.clientId, 'A meaningful message body']) expect(serialized).not.toContain(secret);
+});
+
+it.each([
+  [false, 'expired'], [true, 'expired'], [false, 'stale'], [true, 'stale'],
+  [false, 'missing'], [true, 'missing'], [false, 'failed'], [true, 'failed'],
+  [false, 'unbound'], [true, 'unbound'],
+] as const)('drops invalid Flow/test=%s %s leases on the timer without issuing again', async (test, reason) => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const f = await fixture(), execution = await runtimeLease(f, test);
+  const kind = test ? 'Test' : 'Item';
+  if (reason === 'expired') f.tick(600000);
+  else if (reason === 'missing') f.store.db.prepare('DELETE FROM flow_platform WHERE kind=? AND id=?').run(kind, execution.input.jobId);
+  else if (reason === 'failed') await execution.fail();
+  else if (reason === 'stale') {
+    f.store.db.prepare('UPDATE flow_platform SET body=json_set(body,?,?) WHERE kind=? AND id=?')
+      .run(test ? '$.tokenHash' : '$.leaseToken', 'different-token-hash', kind, execution.input.jobId);
+  } else {
+    const row = f.store.db.prepare(`SELECT json_extract(body,?) AS runnerId, json_extract(body,'$.version') AS version
+      FROM flow_platform WHERE kind=? AND id=?`)
+      .get(test ? '$.runnerId' : '$.executionStage.runnerId', kind, execution.input.jobId)!;
+    f.store.db.prepare("UPDATE resources SET status=json_set(status,?,json('[]')) WHERE id=?")
+      .run(`$.versions[${Number(row.version) - 1}].definition.connections`, row.runnerId!);
+  }
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(1);
+  f.store.db.exec('PRAGMA query_only=ON');
+  vi.advanceTimersByTime(10000);
+  f.store.db.exec('PRAGMA query_only=OFF');
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases).toMatchObject({ count: 0, limit: 256, maintenanceError: null });
+});
+
+it('logs maintenance failures without stopping diagnostics or future cleanup, and clears the dedicated timer on server close', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const store = openStore(':memory:');
+  new InstanceFeatureStore(store.db).write({ observability: true });
+  const cleanupLease = vi.spyOn(RunnerConnections.prototype, 'cleanup')
+    .mockImplementationOnce(() => { throw new Error('synthetic maintenance failure'); });
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const server = await startServer({ store, port: 0 });
+  cleanup.push(() => store.close());
+  const identity = new InstanceIdentity(store.db), owner = await identity.initialize('synthetic maintenance error fixture password');
+  const snapshot = async () => diagnosticsSchema.parse(await (await fetch(`${server.url}/identity/v1/diagnostics`, {
+    headers: { Authorization: `Bearer ${owner.token}` },
+  })).json());
+  vi.advanceTimersByTime(10000);
+  expect(cleanupLease).toHaveBeenCalledTimes(1);
+  expect(log).toHaveBeenCalledWith('[runner-connections] Runtime lease cleanup failed:', expect.any(Error));
+  expect((await snapshot()).flowRuntimeLeases).toMatchObject({
+    count: 0, maintenanceError: 'Runtime lease cleanup failed. See the backend log.',
+  });
+  const runtime = vi.spyOn(HttpDiagnostics.prototype, 'sample').mockImplementationOnce(() => { throw new Error('synthetic sampler failure'); });
+  vi.advanceTimersByTime(10000);
+  expect(cleanupLease).toHaveBeenCalledTimes(2);
+  expect(runtime).toHaveBeenCalled();
+  expect(log).toHaveBeenCalledWith('[diagnostics] Runtime sampling failed:', expect.any(Error));
+  expect((await snapshot()).flowRuntimeLeases?.maintenanceError).toBeNull();
+  await server.close();
+  vi.advanceTimersByTime(20000);
+  expect(cleanupLease).toHaveBeenCalledTimes(2);
+});
+
+it('does not prune expired entries while issuing a valid new lease before maintenance', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const f = await fixture(), expired = await runtimeLease(f, true);
+  f.tick(600000);
+  const running = await runtimeLease(f, false);
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(2);
+  vi.advanceTimersByTime(10000);
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(1);
+  expect(await api(f, running.capability).read(running.capability.inboxId!)).toMatchObject({ kind: 'Workstream' });
+  expect((await f.post(expired.capability.url, expired.capability.credential, { jobId: expired.input.jobId, sequence: 0,
+    request: { operation: 'read', id: running.capability.inboxId } })).status).toBe(401);
+});
 
 it.each([true, false])('projects the real creation handoff after storage, preserving source/history and optional date=%s', async withDate => {
   const f = await fixture();

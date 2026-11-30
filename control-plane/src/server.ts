@@ -39,7 +39,7 @@ import { openStore, type Store, ConflictError, NotFoundError } from './store.js'
 import { createDocumentChangeFeed } from './documentChangeFeed.js';
 import { HostTaskBroker, HOST_TASK_CLEANUP_INTERVAL_MS, type HostTaskOptions } from './hostTasks.js';
 import { FlowPlatform, FlowError } from './flows.js';
-import { RunnerConnections } from './runnerConnections.js';
+import { RunnerConnections, RUNNER_LEASE_CLEANUP_INTERVAL_MS } from './runnerConnections.js';
 import { InstanceFeatureStore } from './instanceFeatures.js';
 import { Observability, ObservabilityConnectionError } from './observability.js';
 import { AccessError, InstanceAccess, type InstancePrincipal } from './instanceAccess.js';
@@ -647,7 +647,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
   const observability = new Observability(store.db, () => hostTasks.features.observabilityEnabled);
   const embeddings = new EmbeddingIndexer(store.db, () => new InstanceFeatureStore(store.db).read().search, observability);
   const toolQueue = new ToolQueue(store.db, percent => sessions.isMemoryBlockedAt(percent / 100), opts.sessionDiagnostics?.clock, observability);
-  const diagnostics = new HttpDiagnostics(store.db, version, Date.now, toolQueue, observability);
+  const diagnostics = new HttpDiagnostics(store.db, version, Date.now, toolQueue, observability, runnerConnections);
   const queueSnapshot = () => ({
     bootId: diagnostics.bootId, ...toolQueue.state(), events: toolQueue.events(2000),
     history: diagnostics.history(180).map(({ at, bootId, queueDepth, peakQueueDepth, maxQueueWaitMs, runningTools, processing, requestsByTool, timingsByTool, queueDrops }) =>
@@ -1302,6 +1302,14 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     catch { console.error('[host-tasks] Retention cleanup failed.'); }
   }, HOST_TASK_CLEANUP_INTERVAL_MS);
   hostTaskCleanupTimer.unref();
+  const runnerLeaseCleanupTimer = setInterval(() => {
+    try { runnerConnections.cleanup(); }
+    catch (error) {
+      runnerConnections.maintenanceError = 'Runtime lease cleanup failed. See the backend log.';
+      console.error('[runner-connections] Runtime lease cleanup failed:', error);
+    }
+  }, RUNNER_LEASE_CLEANUP_INTERVAL_MS);
+  runnerLeaseCleanupTimer.unref();
   const sessionCleanupTimer = setInterval(() => {
     try { sessions.sweep(); }
     catch (error) { console.error('[mcp-sessions] Retention cleanup failed:', error); }
@@ -1321,6 +1329,7 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
     async close(): Promise<void> {
       toolQueue.close();
       clearInterval(hostTaskCleanupTimer);
+      clearInterval(runnerLeaseCleanupTimer);
       clearInterval(sessionCleanupTimer);
       clearInterval(reminderTimer);
       await embeddings.stop();

@@ -3,7 +3,7 @@ import type { Store } from './store.js';
 import { defaultStatus, getKind, validateSpec } from './kinds/registry.js';
 import { documentPermissionCategory } from './instancePermissions.js';
 import { z } from 'zod';
-import { WORKING_MEMORY_RUNNER_PARAMETER, flowOperationSchema, runnerOutputSchema, outputProjectionSchema, ingestIndexSettingsSchema, ingestScanSchema,
+import { WORKING_MEMORY_RUNNER_PARAMETER, flowOperationSchema, runnerDefinitionSchema, runnerOutputSchema, outputProjectionSchema, ingestIndexSettingsSchema, ingestScanSchema,
   type IngestScan, type Flow, type FlowItem, type FlowLease, type FlowStage,
   type FlowOperation, type FlowSnapshot, type Runner, type RunnerDefinition, type RunnerVersion, type RunnerConnection,
   type ConnectionQueue, type RunnerTestLease, type FlowDocumentReference } from './flowPolicy.js';
@@ -211,7 +211,10 @@ export class FlowPlatform {
     });
   }
   private bindings(version: RunnerVersion, stage?: FlowStage): RunnerConnection[] {
-    return version.definition.connections ?? (stage?.connectionId ? [{ connectionId: stage.connectionId, parameter: 'connection' }] : []);
+    return this.connectionBindings(version.definition.connections, stage?.connectionId);
+  }
+  private connectionBindings(connections: RunnerConnection[] | undefined, legacyConnectionId?: string | null): RunnerConnection[] {
+    return connections ?? (legacyConnectionId ? [{ connectionId: legacyConnectionId, parameter: 'connection' }] : []);
   }
   prepareDocumentCreation(connectionId: string): void {
     this.transaction(() => {
@@ -232,6 +235,28 @@ export class FlowPlatform {
         }
       }
     });
+  }
+  connectionExecutionValid(jobId: string, token: string, connectionId: string, test: boolean): boolean {
+    // Project only lease metadata and bindings, not item payloads or Runner source.
+    const row = this.store.db.prepare(`SELECT json_extract(body,'$.state') AS state,
+      json_extract(body,?) AS token, json_extract(body,'$.deadline') AS deadline,
+      json_extract(body,?) AS runnerId, json_extract(body,'$.version') AS version,
+      json_extract(body,'$.executionStage.connectionId') AS connectionId
+      FROM flow_platform WHERE kind=? AND id=?`).get(
+      test ? '$.tokenHash' : '$.leaseToken', test ? '$.runnerId' : '$.executionStage.runnerId', test ? 'Test' : 'Item', jobId,
+    );
+    if (!row || row.state !== 'running' || row.token !== this.hash(token)
+      || typeof row.deadline !== 'number' || row.deadline <= this.clock() || typeof row.runnerId !== 'string'
+      || typeof row.version !== 'number') return false;
+    const version = this.store.db.prepare(`SELECT json_extract(version.value,'$.definition.connections') AS connections
+      FROM resources, json_each(resources.status,'$.versions') AS version
+      WHERE resources.kind='Runner' AND resources.id=? AND resources.deleted_at IS NULL
+        AND json_extract(version.value,'$.version')=?`).get(row.runnerId, row.version);
+    if (!version) return false;
+    const connections = version.connections === null ? undefined
+      : runnerDefinitionSchema.shape.connections.parse(JSON.parse(String(version.connections)));
+    return this.connectionBindings(connections, !test && typeof row.connectionId === 'string' ? row.connectionId : undefined)
+      .some(binding => binding.connectionId === connectionId);
   }
   connectionExecution(jobId: string, token: string, connectionId: string, test: boolean, testSourceId?: string):
     { deadline: number; receipt: string; sourceId: string; topicTypeId: string | null; legacyTopicCreation: boolean } {
