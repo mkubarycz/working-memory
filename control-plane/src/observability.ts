@@ -327,6 +327,13 @@ export class Observability {
       wm_tool_queue_peak_depth: sample.peakQueueDepth ?? sample.queueDepth,
       wm_tool_queue_max_wait_seconds: (sample.maxQueueWaitMs ?? 0) / 1000,
     };
+    if (sample.flowRuntimeLeases) {
+      values.wm_flow_runtime_leases = sample.flowRuntimeLeases.count;
+      values.wm_flow_runtime_lease_limit = sample.flowRuntimeLeases.limit;
+    } else {
+      this.gauges.delete('wm_flow_runtime_leases');
+      this.gauges.delete('wm_flow_runtime_lease_limit');
+    }
     for (const [key, value] of Object.entries(values)) this.gauges.set(key, value);
     for (const [tool, count] of Object.entries(sample.requestsByTool ?? {})) {
       if (!this.toolRequests.has(tool) && this.toolRequests.size >= MAX_SERIES) { this.droppedSeries++; continue; }

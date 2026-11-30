@@ -1101,7 +1101,7 @@ function registerIpc(): void {
   instanceIdentity = identity;
   observabilityContainer = new ObservabilityContainer(new NativeInstanceCredentialVault(safeStorage, process.platform,
     join(process.platform === 'win32' ? app.getPath('userData') : join(app.getPath('appData'), 'Working Memory'),
-      'observability-secrets')), identity);
+      'observability-secrets')), identity, join(app.getPath('userData'), 'observability-dashboard-backups'));
   const changeFeatures = async (mcpUrl: string, flags: import('../../../control-plane/src/instanceFeatures').InstanceFeatureUpdate,
     ensureCurrent: () => void) => {
     if (flags.observability === undefined) return identity.setFeatures(mcpUrl, flags);
@@ -1128,6 +1128,8 @@ function registerIpc(): void {
     const status = await dockerContainers.inspect(claim);
     if (!status.ready) throw new Error('OpenObserve is not healthy. Re-enable its feature to start or repair it.');
     const credentials = await observabilityContainer!.credentials(mcpUrl);
+    ensureCurrent();
+    await observabilityContainer!.setupBaseline(status.url, credentials, ensureCurrent);
     ensureCurrent();
     return { status, credentials };
   };

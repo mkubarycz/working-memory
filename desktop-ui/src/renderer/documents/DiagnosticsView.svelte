@@ -2,7 +2,6 @@
   import { onMount, untrack } from 'svelte';
   import type { DesktopDiagnostics } from '../../../../control-plane/src/diagnosticContract';
   import QueueDiagnostics from './QueueDiagnostics.svelte';
-  import FlowRuntimeLeasesDiagnostics from './FlowRuntimeLeasesDiagnostics.svelte';
   import { startVisiblePolling } from '../visiblePolling';
   import EmbeddingsDashboard from './EmbeddingsDashboard.svelte';
   import type { ObservabilityStatus } from '../../../../control-plane/src/observability';
@@ -14,9 +13,8 @@
   const tabs = [
     { id: 'queue', label: 'Queue' }, { id: 'incidents', label: 'Automatic incident reports' },
     { id: 'embeddings', label: 'Embeddings' },
-    { id: 'leases', label: 'Flow Runtime Leases' },
   ] as const;
-  let tab = $state<'queue' | 'incidents' | 'embeddings' | 'leases'>('queue');
+  let tab = $state<'queue' | 'incidents' | 'embeddings'>('queue');
   let mounted = $state(false);
   let refreshIntervalMs = $state(15000);
   let snapshot = $state<DesktopDiagnostics | null>(null);
@@ -112,7 +110,7 @@
     <p>Last export: {observability.lastSuccessAt ? date(observability.lastSuccessAt) : 'Waiting for first export'}.
       Dropped logs: {observability.droppedLogs}. Dropped metric observations: {observability.droppedSeries}.</p>
     {#if observability.lastError}<p role="alert">{observability.lastError}</p>{/if}
-  {:else if tab !== 'leases'}
+  {:else}
     <p>Enable Observability in Settings &gt; Features for metric history and searchable logs.</p>
     {#if onOpenFeatures}<button onclick={onOpenFeatures}>Open Settings &gt; Features</button>{/if}
   {/if}
@@ -120,9 +118,6 @@
     <EmbeddingsDashboard />
   {:else if tab === 'queue'}
     <QueueDiagnostics {refreshIntervalMs} />
-  {:else if tab === 'leases'}
-    {@render refreshControl()}
-    <FlowRuntimeLeasesDiagnostics {refreshIntervalMs} />
   {:else}
   {@render refreshControl()}
   {#if error || snapshot?.error}<p role="alert">{error || snapshot?.error}</p>{/if}

@@ -46,6 +46,9 @@ export const runtimeSampleSchema = z.object({
   requestsByTool: z.record(z.string(), z.number().int().nonnegative()).optional(),
   timingsByTool: z.record(z.string(), toolTimingTotalsSchema).optional(),
   queueDrops: queueDropsSchema.optional(),
+  flowRuntimeLeases: z.object({
+    count: z.number().int().nonnegative(), limit: z.number().int().positive(),
+  }).strict().refine(value => value.count <= value.limit, 'Lease count exceeds the limit.').optional(),
   operations: z.array(z.object({
     requestId: z.string().uuid(), operation: z.string(), caller: z.string(),
     queuedAt: z.number(), startedAt: z.number().optional(),

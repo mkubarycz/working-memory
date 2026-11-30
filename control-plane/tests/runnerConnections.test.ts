@@ -138,6 +138,50 @@ async function leaseDiagnostics(f: Awaited<ReturnType<typeof fixture>>) {
   return diagnosticsSchema.parse(await response.json());
 }
 
+it('exports the actual capability map count through enabled runtime telemetry, including genuine zero and post-cleanup readings', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  const nativeFetch = globalThis.fetch, metrics: Array<Array<Record<string, unknown>>> = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, options) => {
+    if (String(url).startsWith('http://wm-lease-collector.invalid:5080/')) {
+      if (String(url).includes('/ingest/metrics/')) metrics.push(JSON.parse(String(options?.body)));
+      return Response.json({ code: 200, status: [{ failed: 0 }] });
+    }
+    return nativeFetch(url, options);
+  });
+  const f = await fixture();
+  const configured = await f.post('/identity/v1/observability', f.owner.token, {
+    endpoint: 'http://wm-lease-collector.invalid:5080', uiUrl: 'http://localhost:5080',
+    username: 'fixture@localhost.invalid', password: 'synthetic private export password', claimId: randomUUID(),
+  });
+  expect(configured.status).toBe(200);
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(metrics).toHaveLength(0);
+  expect((await f.post('/features/v4', f.owner.token, { observability: true })).status).toBe(200);
+  const reading = () => metrics.at(-1)?.filter(row => String(row.__name__).startsWith('wm_flow_runtime_lease'));
+  await vi.advanceTimersByTimeAsync(20000);
+  const bootId = (await leaseDiagnostics(f)).bootId;
+  expect(reading()).toEqual([
+    expect.objectContaining({ __name__: 'wm_flow_runtime_leases', value: 0, instance: bootId, __type__: 'gauge' }),
+    expect.objectContaining({ __name__: 'wm_flow_runtime_lease_limit', value: 256, instance: bootId, __type__: 'gauge' }),
+  ]);
+  const running = await runtimeLease(f, true);
+  await vi.advanceTimersByTimeAsync(20000);
+  expect(reading()?.[0].value).toBe(1);
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(1);
+  await running.complete();
+  await vi.advanceTimersByTimeAsync(30000);
+  expect(reading()?.[0].value).toBe(0);
+  expect((await leaseDiagnostics(f)).flowRuntimeLeases?.count).toBe(0);
+  expect(reading()?.[1].value).toBe(256);
+  for (const secret of [running.capability.credential, running.input.leaseToken, running.input.jobId, f.clientId]) {
+    expect(JSON.stringify(metrics)).not.toContain(secret);
+  }
+  expect((await f.post('/features/v4', f.owner.token, { observability: false })).status).toBe(200);
+  const exports = metrics.length;
+  await vi.advanceTimersByTimeAsync(10000);
+  expect(metrics).toHaveLength(exports);
+});
+
 it.each([false, true])('enforces exactly 256 entries without issuance pruning, then reclaims terminal %s leases on maintenance', async test => {
   vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
   const f = await fixture();

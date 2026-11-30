@@ -134,6 +134,7 @@ export class HttpDiagnostics {
     if (!this.observability?.enabled) return;
     const memory = process.memoryUsage(), cpu = process.cpuUsage(), now = performance.now();
     const queue = this.queue?.state();
+    const leases = this.runnerConnections?.snapshot();
     const sample = {
       at: this.clock(), bootId: this.bootId, heapUsedBytes: memory.heapUsed,
       heapLimitBytes: getHeapStatistics().heap_size_limit, rssBytes: memory.rss,
@@ -147,6 +148,7 @@ export class HttpDiagnostics {
       requestsByTool: queue?.requestsByTool,
       timingsByTool: queue?.timingsByTool,
       queueDrops: queue?.queueDrops,
+      flowRuntimeLeases: leases ? { count: leases.count, limit: leases.limit } : undefined,
       operations: queue?.items.slice(0, 8) ?? [],
     };
     this.observability.runtime(sample);

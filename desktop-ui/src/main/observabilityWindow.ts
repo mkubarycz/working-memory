@@ -3,7 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { ObservabilityCredentials } from './observabilityContainer';
 import type { ContainerAppSurfaceBounds } from '../shared/contracts';
-import { observabilityLogsUrl, type ObservabilityLogSource } from '../../../shared/observabilityDashboard';
+import { observabilityLogsUrl, observabilityDashboardListPath, OBSERVABILITY_DASHBOARD_TITLE,
+  type ObservabilityLogSource } from '../../../shared/observabilityDashboard';
 
 async function authenticate(rawUrl: string, credentials: ObservabilityCredentials, signal?: AbortSignal) {
   const url = new URL(rawUrl);
@@ -33,7 +34,7 @@ async function authenticate(rawUrl: string, credentials: ObservabilityCredential
   });
   await probe.body?.cancel();
   if (!probe.ok) throw new Error(`OpenObserve did not establish an authenticated browser session (HTTP ${probe.status}).`);
-  const dashboards = await isolated.fetch(`${origin}/api/default/dashboards`, {
+  const dashboards = await isolated.fetch(`${origin}${observabilityDashboardListPath}`, {
     redirect: 'error', credentials: 'include',
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(10000)]) : AbortSignal.timeout(10000),
   });
@@ -43,7 +44,7 @@ async function authenticate(rawUrl: string, credentials: ObservabilityCredential
   }
   const dashboard = z.object({ dashboards: z.array(z.object({
     title: z.string(), dashboard_id: z.string(), folder_id: z.string(),
-  })) }).parse(await dashboards.json()).dashboards.find(item => item.title === 'Working Memory diagnostics');
+  })) }).parse(await dashboards.json()).dashboards.find(item => item.title === OBSERVABILITY_DASHBOARD_TITLE);
   if (!dashboard) throw new Error('The Working Memory diagnostics dashboard is missing. Re-enable Observability to restore it.');
   const dashboardUrl = new URL(`${origin}/web/dashboards/view`);
   dashboardUrl.search = new URLSearchParams({ org_identifier: 'default', dashboard: dashboard.dashboard_id,

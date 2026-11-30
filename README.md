@@ -1391,7 +1391,7 @@ no workstream scope and are unchanged.
 
 Enable **Settings > Features > Observability Container App** to pull the pinned
 upstream OpenObserve 1.1.2 image (not bundled in the installer), register a Container
-App, and provision a baseline HTTP/tool/queue/runtime dashboard. This currently
+App, and provision a baseline HTTP/tool/queue/runtime/lease dashboard. This currently
 requires a local container backend on the selected Docker/Podman provider with a
 user-defined network. Each instance has its own loopback UI port and named data
 volume. OpenObserve retains seven days of telemetry; upstream usage telemetry is
@@ -1447,8 +1447,33 @@ waits for the collector on a request path. Document content, bodies, query strin
 and authorization tokens are not exported. Queue settings, admission safeguards,
 incident recovery, business documents and audit records keep their existing behavior.
 
+The OpenObserve **Working Memory diagnostics > Flow Runtime Leases** tab plots
+`wm_flow_runtime_leases` (actual tracked temporary WM-access entries for Flow jobs
+and Runner tests) and `wm_flow_runtime_lease_limit` (the authoritative backend
+maximum, 256). Both gauges are sampled through the existing runtime pipeline every
+ten seconds while Observability is enabled, and exported only once its normal
+authenticated connection is configured.
+The real-count chart retains each backend boot's `instance` label, never sums
+limits across instances, and does not backfill data before export began.
+These are not Stage/Connection concurrency or all WM/MCP connections.
+There is no duplicate lease chart in Settings > Diagnostics.
+
+Opening the managed Observability Container App, or enabling it, reconciles only
+this missing tab/panel into an existing v8 managed baseline. Existing tabs, panels,
+layouts, variables, descriptions and owner metadata are retained; customized
+panels already carrying the managed ID are not overwritten. The native
+`ObservabilityContainer.setupBaseline` helper reads the selected dashboard and
+uses `PUT /api/default/dashboards/<id>?folder=<folder>&hash=<current-hash>`
+with its unwrapped v8 definition. Before any update it saves the original response,
+origin, dashboard ID and folder in a unique mode-0600 JSON backup under the desktop
+profile's `observability-dashboard-backups` directory. Backups are retained,
+including when an update conflicts or fails. Missing backup storage, unsupported
+versions/metadata, ambiguous or unmarked custom dashboards, and concurrent edits
+are explicit errors, not reasons to replace a dashboard. Reopening is idempotent
+and does not toggle export or reset stored metrics.
+
 The managed dashboard has **Processing queue** (first and default), **HTTP**,
-**Runtime**, and **Embeddings** tabs. Each chart/table header in Working Memory
+**Runtime**, **Embeddings**, and **Flow Runtime Leases** tabs. Each chart/table header in Working Memory
 has a compact **i** button: hover for a tooltip or select it for a brief definition
 and collection method. Keyboard activation and Escape dismissal are supported.
 Help uses the saved panel description, displayed as text, and does not change
@@ -3037,7 +3062,7 @@ caller categories (owner, approved client ID, unauthenticated), normalized
 routes, status codes, request durations, V8 heap/RSS, event-loop delay and
 active request/session counts for compatibility and incident evidence. Telemetry
 navigation now opens Observability; **Settings > Diagnostics** retains Queue
-settings, Automatic incident reports, Embeddings controls/troubleshooting and Flow Runtime Leases.
+settings, Automatic incident reports and Embeddings controls/troubleshooting.
 Older backends show an explicit upgrade message.
 Health and MCP advertise the package release version. Health also returns a
 process boot ID so a restart is distinguishable from an unavailable endpoint.
@@ -3055,10 +3080,10 @@ request count. Evidence is capped at 20,000 characters with explicit truncation.
 These changes improve future reports; they cannot reconstruct logs already lost
 when an affected container was recreated.
 
-Diagnostics has **Queue**, **Automatic incident reports**, **Embeddings**, and **Flow Runtime Leases**
+Diagnostics has **Queue**, **Automatic incident reports**, and **Embeddings**
 subtabs. Queue contains settings only; the old local HTTP/Runtime tabs and Queue
 graphs, rankings and lifecycle table have been removed even when Observability
-is off. Enable Observability for other charts and searchable logs. Queue and Embeddings
+is off. Enable Observability for charts and searchable logs. Queue and Embeddings
 provide automatically authenticated links to their respective logs when enabled.
 Embeddings controls and local host troubleshooting remain here. Automatic incident
 reports includes reports queued while the backend is unavailable.
@@ -3066,7 +3091,7 @@ Diagnostics navigation uses pink, keyboard-accessible secondary tabs under the
 main Settings tabs. Except for Embeddings' explicit Refresh control, there are no manual refresh buttons: only the selected,
 visible diagnostics view polls. Polling stops while the window is hidden and
 resumes immediately when visible again; inactive subtabs do not background poll.
-Incident reports and Flow Runtime Leases have a Refresh interval selector; Queue settings poll every
+Incident reports has a Refresh interval selector; Queue settings poll every
 15 seconds without overlapping requests. **Queue Settings** is a collapsed
 section at the top. Drafts survive collapsing
 and polling, and save errors remain visible even when the section is collapsed.
@@ -3081,22 +3106,19 @@ its separate 60% heap cutoff; raising dispatch limits does not change that polic
 Settings are owner-only, validate the backend boot identity and previous settings,
 and reject stale saves rather than overwriting newer configuration.
 
-**Flow Runtime Leases** shows tracked temporary Working Memory-access capabilities
-for Flow jobs and Runner tests, not Stage/Connection concurrency or all WM/MCP
-connections. Count and maximum share a real-count chart axis; the backend supplies
-the hard maximum of 256. A dedicated instance-wide 10-second maintenance timer
+A dedicated instance-wide 10-second runtime-lease maintenance timer
 removes expired, terminal, missing and stale execution leases independently of
 the diagnostics sampler. Issuance does not scan or prune: the hard cap still applies
 between ticks. Cleanup changes only the in-memory capability map; it does not
 cancel jobs or change queues, documents, client grants or request authorization.
-Count history is sampled separately on the existing 10-second diagnostics loop,
+Private diagnostic count history is sampled separately on the existing 10-second diagnostics loop,
 before its Observability gate, even with Observability off and no desktop
 open, bounded to 180 samples (30 minutes), and reset on backend restart.
 The owner-only diagnostics API exposes only counts, limits, timestamps, boot IDs
 and a safe maintenance-error status for these leases, never credentials, tokens,
-grants, payloads or Runner source. Selected-environment navigation resets the view;
-older backends show an explicit upgrade message, and errors never become fake
-zero-count or maximum-limit data.
+grants, payloads or Runner source. This health/testing data is optional for older
+backend compatibility; the requested chart lives in the managed OpenObserve
+dashboard described above, not Settings > Diagnostics.
 
 ### Retained legacy telemetry and compatibility
 
