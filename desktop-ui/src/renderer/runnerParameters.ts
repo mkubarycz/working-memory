@@ -27,14 +27,14 @@ function checked(source: string): string {
   if (invalid) throw new Error('Correct the runner function signature before editing connection parameters.');
   return source;
 }
-function collectParameterBindings(source: string, node: ReturnType<typeof parser.parse>['topNode'], bindings: Set<string>) {
+function collectBindings(source: string, node: ReturnType<typeof parser.parse>['topNode'], bindings: Set<string>) {
   if (node.name === 'VariableDefinition') {
     bindings.add(source.slice(node.from, node.to));
     return;
   }
-  // Default expressions have their own scopes, not parameter bindings.
-  if (!['ParamList', 'ObjectPattern', 'ArrayPattern', 'PatternProperty'].includes(node.name)) return;
-  for (let child = node.firstChild; child; child = child.nextSibling) collectParameterBindings(source, child, bindings);
+  // Initializers and nested scopes do not declare bindings in this scope.
+  if (!['ParamList', 'ObjectPattern', 'ArrayPattern', 'PatternProperty', 'VariableDeclaration', 'ClassDeclaration'].includes(node.name)) return;
+  for (let child = node.firstChild; child; child = child.nextSibling) collectBindings(source, child, bindings);
 }
 export function addRunnerConnectionParameters(source: string, names: string[]): string {
   const pattern = parameterPattern(source);
@@ -42,7 +42,14 @@ export function addRunnerConnectionParameters(source: string, names: string[]): 
   const existing = new Set(runnerParameterNames(source)), missing = [...new Set(names)].filter(name => !existing.has(name));
   if (!missing.length) return source;
   const bindings = new Set<string>();
-  collectParameterBindings(source, pattern.parent ?? pattern, bindings);
+  collectBindings(source, pattern.parent ?? pattern, bindings);
+  const body = pattern.parent?.parent?.getChild('Block');
+  for (let statement = body?.firstChild; statement; statement = statement.nextSibling) {
+    if (statement.name === 'ClassDeclaration' ||
+      (statement.name === 'VariableDeclaration' && ['let', 'const'].includes(statement.firstChild?.name ?? ''))) {
+      collectBindings(source, statement, bindings);
+    }
+  }
   const reserved = new Set([...existing, ...bindings, ...missing]);
   const parameters = missing.map(name => {
     let binding = name;
