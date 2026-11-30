@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { FlowItem } from '../../../shared/flows';
+  import { normalizeScopeKind } from './scopeIdentity';
   let { items, selectedItemId = $bindable(''), itemOffset, busy, onPage, onRetry, onOpenTopic, onOpenDocument }: {
     items: FlowItem[]; selectedItemId: string; itemOffset: number; busy: boolean;
     onPage: (offset: number) => void; onRetry: (id: string) => void; onOpenTopic: (id: string) => void;
@@ -17,10 +18,12 @@
   </div>
   {#each items as item (item.id)}
     {#if item.documentReference}
+      {@const reference = item.documentReference}
+      {@const isTopic = normalizeScopeKind(reference.kind) === 'topic'}
       <div class="item" class:selected={item.id === selectedItemId}>
-        <a href={`working-memory://open/document/${encodeURIComponent(item.documentReference.id)}`}
-          onclick={event => { event.preventDefault(); onOpenDocument(item.documentReference!.id); }}>
-          {String(item.documentReference.title ?? item.payload.title ?? item.payload.sourceId ?? item.id).slice(0, 100)}
+        <a href={`working-memory://open/${isTopic ? 'topic' : 'document'}/${encodeURIComponent(reference.id)}`}
+          onclick={event => { event.preventDefault(); (isTopic ? onOpenTopic : onOpenDocument)(reference.id); }}>
+          {String(reference.title ?? item.payload.title ?? item.payload.sourceId ?? item.id).slice(0, 100)}
         </a>
         <button class="inspect" aria-label={`Inspect ${String(item.payload.title ?? item.id)}`}
           onclick={() => selectedItemId = item.id}>

@@ -11,9 +11,7 @@ import { buildWorkstreamPanels } from '../../shared/panelData';
 import type { Topic, Workstream } from '../../shared/controlPlaneClient';
 import { build } from 'esbuild';
 
-it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'reorders actual desktop tabs, persists order and preserves selection, previews and close actions',
-  async () => {
+async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = null) {
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
     const directory = await mkdtemp(fileURLToPath(new URL('./.tabs-browser-', import.meta.url)));
@@ -34,7 +32,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       import { mount } from 'svelte';
       import App from '/src/renderer/App.svelte';
       import '/src/renderer/style.css';
-      const state = window.__tabsTest = {};
+      const state = window.__tabsTest = {operations:[],holdSnapshot:${catalogMode !== null}};
       const runnerId='00000000-0000-4000-8000-000000000001', flowId='00000000-0000-4000-8000-000000000002',
         stageId='00000000-0000-4000-8000-000000000003', connectionId='00000000-0000-4000-8000-000000000004';
       const account={id:connectionId,name:'Highlight account',clientId:'',authorizationUrl:'https://example.invalid/authorize',
@@ -61,7 +59,28 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         selectedKey: 'workstream:second',
       }));
       window.workingMemory = {
-        flowOperation: async () => structuredClone(platform),
+        flowOperation: async operation => {
+          state.operations.push(structuredClone(operation));
+          if (operation.action === 'snapshot') {
+            if (state.holdSnapshot) await new Promise((resolve,reject) => {
+              (state.snapshots ??= []).push({resolve,reject});
+            });
+            if (state.failSnapshot) throw new Error('Synthetic initial catalog failure');
+          }
+          const createRunner = definition => {
+            const runner={id:crypto.randomUUID(),name:definition.name,revision:1,publishedVersion:null,
+              versions:[{version:1,hash:'b'.repeat(64),image:null,definition:structuredClone(definition)}]};
+            platform.runners.push(runner);return runner;
+          };
+          if (operation.action === 'flow-create') {
+            const runner=createRunner({name:'New runner',description:'',source:'module.exports=async({item})=>({items:[item]});',timeoutMs:30000});
+            platform.flows.push({id:crypto.randomUUID(),revision:1,definition:{name:'Untitled flow',enabled:false,stages:[
+              {id:crypto.randomUUID(),name:'Ingest',runnerId:runner.id,ingestIntervalSeconds:0,concurrency:1,
+                minIntervalMs:0,settings:{},connectionId:null,next:null,topicTypeId:null,x:80,y:80}]}});
+          }
+          if (operation.action === 'runner-create') createRunner(operation.definition);
+          return structuredClone(platform);
+        },
         deleteFlow: async (id, revision) => {
           state.deletions ??= [];
           state.deletions.push({id, revision});
@@ -141,7 +160,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         'svelte', '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
         '@lezer/highlight', '@lezer/markdown', '@codemirror/state', '@codemirror/view',
         '@codemirror/lang-javascript', '@codemirror/lang-json', '@xyflow/svelte', '@lezer/javascript',
-        'chrono-node', 'markdown-it', 'turndown', 'zod',
+        '@dagrejs/dagre', 'chrono-node', 'markdown-it', 'turndown', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'tabs-browser-fixture',
@@ -169,7 +188,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1400, height: 900, enableLargerThanScreen: true,
-            webPreferences: { backgroundThrottling: false } });
+            webPreferences: { backgroundThrottling: false, ...(${catalogMode !== null} ? {offscreen:true} : {}) } });
           window.webContents.on('console-message', event => console.error(event.message));
           const evaluate = code => window.webContents.executeJavaScript(code);
           const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -232,6 +251,79 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           const url = 'http://127.0.0.1:${address.port}/tabs-test.html';
           await window.loadURL(url);
           await wait('document.querySelectorAll(".document-tab").length === 4');
+          if (${catalogMode !== null}) {
+            await wait('innerWidth===1400 && innerHeight===900');
+            const mode=${JSON.stringify(catalogMode)},label=mode==='flows'?'Flow':'Runner';
+            const panel=mode==='flows'?'flows':'host-tasks';
+            const addSelector='#desktop-panel-'+panel+' [aria-label="Add '+label+'"]';
+            const alertSelector='#desktop-panel-'+panel+' [role="alert"]';
+            await evaluate('document.querySelector(".chat-rail .rail-reveal")?.click()');
+            await wait('document.getElementById("desktop-tab-'+panel+'")');
+            await evaluate('document.getElementById("desktop-tab-'+panel+'").click()');
+            await wait('window.__tabsTest.snapshots?.length>0 && document.querySelector('+JSON.stringify(addSelector)+')');
+            const before=await evaluate('structuredClone(window.__tabsTest.platform)');
+            const beforeTabs=await persisted();
+            async function clickAdd() {
+              await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+              const point=await evaluate(\`(() => {
+                const button=document.querySelector(\${JSON.stringify(addSelector)}),r=button.getBoundingClientRect();
+                return {x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)};
+              })()\`);
+              assert.equal(await evaluate('document.elementFromPoint('+point.x+','+point.y+')?.closest("button")===document.querySelector('+JSON.stringify(addSelector)+')'),
+                true,'Native Add input must hit the visible catalog button');
+              window.webContents.sendInputEvent({type:'mouseMove',...point});
+              window.webContents.sendInputEvent({type:'mouseDown',button:'left',...point,clickCount:1});
+              window.webContents.sendInputEvent({type:'mouseUp',button:'left',...point,clickCount:1});
+              await delay(50);
+            }
+            async function assertNoCreation() {
+              assert.equal(await evaluate('window.__tabsTest.operations.filter(op=>op.action==="flow-create"||op.action==="runner-create").length'),0);
+              assert.deepEqual(await evaluate('window.__tabsTest.platform'),before,'Blocked Add must not mutate existing Flow/Runner data');
+              assert.deepEqual(await persisted(),beforeTabs,'Blocked Add must not open an existing document');
+            }
+            assert.equal(await evaluate('document.querySelector('+JSON.stringify(addSelector)+').disabled'),true,
+              'Add must wait for the initial canonical snapshot');
+            await clickAdd();
+            await evaluate('document.querySelector('+JSON.stringify(addSelector)+').click()');
+            await assertNoCreation();
+            await evaluate(\`{
+              const state=window.__tabsTest;state.failSnapshot=true;state.holdSnapshot=false;
+              state.snapshots.splice(0).forEach(({reject})=>reject(new Error('Synthetic initial catalog failure')));
+            }\`);
+            await wait('document.querySelector('+JSON.stringify(alertSelector)+')?.textContent.includes("Synthetic initial catalog failure")');
+            assert.equal(await evaluate('document.querySelector('+JSON.stringify(addSelector)+').disabled'),true,
+              'A failed first load must not enable Add');
+            await clickAdd();
+            await assertNoCreation();
+            const attempts=await evaluate('window.__tabsTest.operations.filter(op=>op.action==="snapshot").length');
+            await wait('window.__tabsTest.operations.filter(op=>op.action==="snapshot").length>'+attempts);
+            assert.ok(await evaluate('document.querySelector('+JSON.stringify(alertSelector)+')?.textContent.includes("Synthetic initial catalog failure")'),
+              'Polling failures must keep the explicit initial-load error visible');
+            await evaluate('window.__tabsTest.failSnapshot=false');
+            await wait('document.querySelector('+JSON.stringify(addSelector)+')?.disabled===false');
+            assert.equal(await evaluate('document.querySelector('+JSON.stringify(alertSelector)+')'),null,
+              'Successful polling recovery must clear the error and enable Add');
+            assert.ok(await evaluate('document.querySelector("#desktop-panel-'+panel+' .container-app-list-item")?.textContent.includes("Highlight")'));
+            await clickAdd();
+            await wait('window.__tabsTest.platform.'+mode+'.length===2');
+            const created=await evaluate('window.__tabsTest.platform.'+mode+'.at(-1)');
+            assert.notEqual(created.id,before[mode][0].id);
+            const kind=mode==='flows'?'flow':'host-task';
+            await wait('JSON.parse(localStorage.getItem("working-memory.desktop.document-tabs:v1:tab-test")).selectedKey==='+JSON.stringify(kind+':'+created.id));
+            const nameSelector='[aria-label="'+label+' name"]';
+            await wait('document.querySelector('+JSON.stringify(nameSelector)+')?.value==='+JSON.stringify(mode==='flows'?created.definition.name:created.name));
+            assert.equal(await selected(),mode==='flows'?created.definition.name:created.name);
+            assert.ok((await persisted()).tabs.some(tab=>tab.kind===kind&&tab.identifier===created.id));
+            assert.equal((await persisted()).tabs.some(tab=>tab.identifier===before[mode][0].id),false,
+              'Creation must not select the pre-existing document from the response');
+            assert.equal(await evaluate('document.querySelector("#desktop-panel-'+panel+' .container-app-list-item[aria-pressed=true]")?.textContent.includes("Untitled")'),true);
+            if (mode==='flows') await wait('document.querySelector(".flow-view .canvas .svelte-flow__node")');
+            else await wait('document.querySelector('+JSON.stringify('.runner-editor '+nameSelector)+')?.disabled===false && document.querySelector(".runner-editor .cm-editor")');
+            assert.equal(await evaluate('window.__tabsTest.operations.filter(op=>op.action=== '+JSON.stringify(mode==='flows'?'flow-create':'runner-create')+').length'),1);
+            assert.deepEqual(await evaluate('window.__tabsTest.platform.connections'),before.connections);
+            console.log('tabs-browser: '+mode+' Add waits for initial snapshot, preserves failure, recovers and selects the new native editor');
+            window.destroy();app.exit(0);return;
+          }
           assert.equal(await selected(), 'second');
           assert.equal(await evaluate('document.querySelector(".document-tab-select").draggable'), true);
           assert.equal(await evaluate('document.querySelector(".document-tab-close").draggable'), false);
@@ -683,6 +775,35 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               'Refresh must retain the pinned Flow identity');
           }
           console.log('tabs-browser: generic Flow restore and repeated inactive refresh retain the native diagram');
+          await evaluate('window.__tabsTest.editable=true;window.__tabsTest.open("topic","placement-canonical")');
+          await wait('document.querySelector(".topic-document .title-input")?.value==="placement-preview"');
+          await pinMenu('placement-preview','Pin tab');
+          const topicTabs=await order();
+          await select('Highlight flow');
+          await evaluate(\`{
+            const platform=window.__tabsTest.platform,flow=platform.flows[0],stage=flow.definition.stages[0];
+            platform.items.push({id:'queue-topic',flowId:flow.id,stageId:stage.id,state:'succeeded',
+              documentReference:{kind:'Topic',id:'placement-canonical',title:'Queue Topic title'},
+              payload:{title:'Queue input'},runId:'queue-run',version:1,image:null,error:null,logs:'',bugId:null,createdAt:1});
+            platform.stageCounts.push({flowId:flow.id,stageId:stage.id,state:'succeeded',count:1});
+            document.querySelector('.svelte-flow__node').click();
+          }\`);
+          await wait("document.querySelector('[aria-label=\\"Stage queues\\"]')");
+          await evaluate(\`Array.from(document.querySelectorAll('[aria-label="Stage queues"] button')).find(button=>button.textContent.includes('Completed')).click()\`);
+          await wait('document.querySelector(".stage-queue .item a")');
+          assert.equal(await evaluate('document.querySelector(".stage-queue .item a").getAttribute("href")'),
+            'working-memory://open/topic/placement-canonical');
+          const topicReads=await evaluate('window.__tabsTest.reads.filter(id=>id==="placement-canonical").length');
+          await evaluate('document.querySelector(".stage-queue .item a").click()');
+          await wait('document.querySelector(".topic-document .title-input")?.value==="placement-preview"');
+          assert.equal(await evaluate('document.querySelector(".topic-document .title-input").disabled'),false,
+            'Queue titles must open the editable Topic view, not the generic spec');
+          assert.deepEqual(await order(),topicTabs,'Queue title navigation must reuse the normal Topic tab');
+          assert.equal(await evaluate('window.__tabsTest.reads.filter(id=>id==="placement-canonical").length'),topicReads,
+            'Opening an existing Topic must not resolve a second generic document');
+          assert.equal((await persisted()).selectedKey,'topic:placement-canonical');
+          assert.equal((await persisted()).tabs.filter(tab=>tab.identifier==='placement-canonical').length,1);
+          console.log('tabs-browser: Topic queue title reuses the editable canonical Topic tab');
           await select('Fixture Working Memory');
           await wait("document.querySelector('input.platform-page-title')?.value==='Fixture Working Memory'");
           assert.equal((await persisted()).selectedKey,'connection:'+wmId,
@@ -721,6 +842,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       const { stdout, stderr } = await promisify(execFile)(executable, [script], {
         timeout: 60_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
+      if (catalogMode) {
+        expect(stdout, stderr).toContain('tabs-browser: '+catalogMode+' Add waits for initial snapshot, preserves failure, recovers and selects the new native editor');
+        return;
+      }
       expect(stdout, stderr).toContain('tabs-browser: reorder, cancellation, persistence, previews and close actions passed');
       expect(stdout, stderr).toContain('tabs-browser: activation refresh, cached content and retry passed');
       expect(stdout, stderr).toContain('tabs-browser: unsaved edits and inactive save completion passed');
@@ -736,5 +861,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       await server.close();
       await rm(directory, { recursive: true, force: true });
     }
-  }, 90_000,
+}
+
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
+  'reorders actual desktop tabs, persists order and preserves selection, previews and close actions',
+  () => runDocumentTabsBrowser(), 90_000,
+);
+
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each(['flows', 'runners'] as const)(
+  'waits for the initial %s catalog before Add, preserves load errors and opens the created editor after polling recovery',
+  mode => runDocumentTabsBrowser(mode), 90_000,
 );

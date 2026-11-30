@@ -2219,6 +2219,10 @@ below it. Nothing is selected initially; click the canvas to clear selection.
 **Connections** is a
 separate rail tab beside Flows, with its own persistent document tabs. Both
 catalogs use the app's standard icon-only Add actions.
+Flow and Runner Add stay disabled until their initial catalog snapshot loads
+successfully. Initial load errors remain visible while the catalog retries;
+successful polling recovery enables Add, which opens the newly created editor.
+Connection Add and approval actions do not wait for the Flow/Runner snapshot.
 The right-rail icons are ordered Log, Container Apps, Flows, Runners, Connections.
 An icon matching the active document uses the same inset yellow selection styling
 as the left-rail topic, independently of which rail list is being browsed.
@@ -2286,6 +2290,8 @@ module.exports = async function ({ item, settings, context, gmail }) {
 Select connections in the Runner configuration and give each a parameter name,
 such as `gmail`. The editor adds named parameters to destructured function
 signatures; renaming an input uses an alias to preserve existing body references.
+Adding another connection with the old parameter name assigns it a distinct local
+alias, leaving the original connection's body references unchanged.
 The published runner version pins those bindings alongside its code. Connection
 setup and credentials are not embedded in stage settings.
 
@@ -2459,7 +2465,9 @@ inspection control preserves queue details. Old producer rows resolve existing
 in an item's payload. No new output/receipt state or backfill is stored. Queue
 resolution reads titles in a batch, never full document bodies.
 Missing, deleted, invalid or ambiguous references remain ordinary inspectable
-items. Links resolve in the selected environment through normal document routing.
+items. Links resolve in the selected environment: Topic titles open the Topic
+editor with its usual tab identity; other document kinds keep generic document
+routing.
 
 The native connection currently supports local loopback environments through
 `host.docker.internal` (Linux uses `host-gateway` and requires a reachable host

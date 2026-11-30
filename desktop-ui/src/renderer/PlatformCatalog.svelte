@@ -47,7 +47,7 @@
         finally { busy = false; }
       }} title="Approve a dedicated Content Create/Read/Update-only client and prepare an unpublished Document Creation draft. Does not activate the flow.">Approve WM connection</button>
     {/if}
-    <button class="icon-button" title={`Add ${label}`} aria-label={`Add ${label}`} disabled={busy} onclick={add}>
+    <button class="icon-button" title={`Add ${label}`} aria-label={`Add ${label}`} disabled={busy || (mode !== 'connections' && snapshot === null)} onclick={add}>
       <span class="codicon codicon-add" aria-hidden="true"></span>
     </button>
   </div>

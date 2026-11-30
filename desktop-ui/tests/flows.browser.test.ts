@@ -410,7 +410,7 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
           assert.equal(queueLabels.titlePreserved,true,'Removing the status must not alter authored item titles');
           assert.deepEqual(queueLabels.otherLabels,['quarantined','running'],'Other Processing states must remain visible');
           await evaluate(\`{
-            const snapshot=window.__flowTest.snapshot,base=snapshot.items[0],documentId=crypto.randomUUID();
+            const snapshot=window.__flowTest.snapshot,base=snapshot.items[0],documentId=crypto.randomUUID()+' /?#%';
             window.__flowTest.documentId=documentId;
             snapshot.items.push({...base,id:crypto.randomUUID(),state:'succeeded',outputCount:1,
               documentReference:{kind:'Topic',id:documentId,title:'<b>Stored & linked title</b>'},
@@ -420,28 +420,50 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
           await wait("document.querySelector('.stage-queue .item a')");
           assert.equal(await evaluate("document.querySelector('.stage-queue .item a').textContent.trim()"),'<b>Stored & linked title</b>');
           assert.equal(await evaluate("document.querySelector('.stage-queue .item a').getAttribute('href')"),
-            'working-memory://open/document/'+await evaluate("window.__flowTest.documentId"));
+            'working-memory://open/topic/'+await evaluate("encodeURIComponent(window.__flowTest.documentId)"));
           assert.equal(await evaluate("!!document.querySelector('.stage-queue .item a b,button a')"),false,'Title must be escaped and anchors must not be nested in buttons');
           assert.equal(await evaluate("document.querySelector('.stage-queue .item').textContent.includes('1 outputs')"),true);
           await evaluate("document.querySelector('.stage-queue .item a').focus()");
           win.webContents.sendInputEvent({type:'keyDown',keyCode:'Enter'});
           win.webContents.sendInputEvent({type:'keyUp',keyCode:'Enter'});
-          await wait("window.__flowTest.openedDocument===window.__flowTest.documentId");
+          await wait("window.__flowTest.openedTopic===window.__flowTest.documentId");
+          assert.equal(await evaluate("window.__flowTest.openedDocument??null"),null,'Topic links must not open a generic document');
           assert.equal(await evaluate("!!document.querySelector('.stage-queue pre')"),false,'Opening a title must not select the inspector');
-          await evaluate("window.__flowTest.openedDocument=null;document.querySelector('.stage-queue .item a').click()");
-          await wait("window.__flowTest.openedDocument===window.__flowTest.documentId");
-          await evaluate("window.__flowTest.openedDocument=null;document.querySelector('.stage-queue .item button.inspect').click()");
+          await evaluate("window.__flowTest.openedTopic=null;document.querySelector('.stage-queue .item a').click()");
+          await wait("window.__flowTest.openedTopic===window.__flowTest.documentId");
+          assert.equal(await evaluate("window.__flowTest.openedDocument??null"),null);
+          await evaluate("window.__flowTest.openedTopic=null;document.querySelector('.stage-queue .item button.inspect').click()");
           await wait("document.querySelector('.stage-queue pre')?.textContent.includes('fixture:created')");
-          assert.equal(await evaluate("window.__flowTest.openedDocument"),null,'Inspection must not navigate');
+          assert.equal(await evaluate("window.__flowTest.openedTopic"),null,'Topic inspection must not navigate');
+          assert.equal(await evaluate("window.__flowTest.openedDocument??null"),null);
           await evaluate(\`{
-            const item=window.__flowTest.snapshot.items.find(item=>item.documentReference);
-            item.documentReference={kind:'AgentMessage',id:window.__flowTest.documentId,title:'Generic content title'};
+            const reference=window.__flowTest.snapshot.items.find(item=>item.documentReference).documentReference;
+            reference.kind='topic';reference.title='Normalized Topic title';
           }\`);
           await click('Completed');
-          await wait("document.querySelector('.stage-queue .item a')?.textContent.includes('Generic content title')");
+          await wait("document.querySelector('.stage-queue .item a')?.textContent.trim()==='Normalized Topic title'");
+          assert.equal(await evaluate("document.querySelector('.stage-queue .item a').getAttribute('href')"),
+            'working-memory://open/topic/'+await evaluate("encodeURIComponent(window.__flowTest.documentId)"));
           await evaluate("document.querySelector('.stage-queue .item a').click()");
-          await wait("window.__flowTest.openedDocument===window.__flowTest.documentId");
-          console.log('flows-browser: passed duplicate queue inspection');
+          await wait("window.__flowTest.openedTopic===window.__flowTest.documentId");
+          for (const kind of ['AgentMessage','Flow','Runner','Connection']) {
+            await evaluate(\`{
+              const state=window.__flowTest,item=state.snapshot.items.find(item=>item.documentReference);
+              item.documentReference={kind:\${JSON.stringify(kind)},id:state.documentId,title:\${JSON.stringify(kind+' content title')}};
+              state.openedTopic=null;state.openedDocument=null;
+            }\`);
+            await click('Completed');
+            await wait("document.querySelector('.stage-queue .item a')?.textContent.trim()==="+JSON.stringify(kind+' content title'));
+            assert.equal(await evaluate("document.querySelector('.stage-queue .item a').getAttribute('href')"),
+              'working-memory://open/document/'+await evaluate("encodeURIComponent(window.__flowTest.documentId)"));
+            await evaluate("document.querySelector('.stage-queue .item a').click()");
+            await wait("window.__flowTest.openedDocument===window.__flowTest.documentId");
+            assert.equal(await evaluate("window.__flowTest.openedTopic"),null,'Non-Topic links must keep the generic route');
+            await evaluate("window.__flowTest.openedDocument=null;document.querySelector('.stage-queue .item button.inspect').click()");
+            assert.equal(await evaluate("window.__flowTest.openedDocument"),null,'Generic inspection must not navigate');
+            assert.ok(await evaluate("document.querySelector('.stage-queue pre').textContent.includes('fixture:created')"));
+          }
+          console.log('flows-browser: passed duplicate queue inspection, Topic title routing and generic links');
           assert.deepEqual(rendererErrors,[]);
           app.exit(0); return;
         }
@@ -897,6 +919,38 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
         await wait("document.querySelector('[role=alert]')?.textContent.includes('function signature')");
         assert.equal(await evaluate("window.__flowTest.snapshot.runners[0].versions.at(-1).version"),
           await evaluate("window.__flowTest.customVersion"),'Unsupported legacy signatures must fail visibly instead of saving broken bindings');
+        await evaluate(\`{
+          const state=window.__flowTest,runner=state.snapshot.runners[0];
+          state.beforeAliasVersions=structuredClone(runner.versions);
+          state.beforeAliasPublished=runner.publishedVersion;
+          state.aliasSource='module.exports = async ({ item, gmail }) => ({ items: [gmail.accessToken, item] });';
+          state.accounts.push({...state.accounts[0],id:crypto.randomUUID()});
+          state.openRunner(runner.id,runner.name,{definition:{...runner.versions.at(-1).definition,
+            source:state.aliasSource,connections:[{connectionId:state.accounts[0].id,parameter:'gmail'}]},baseRevision:runner.revision});
+        }\`);
+        await wait("document.querySelectorAll('[aria-label=\\"Gmail parameter\\"]').length===1 && Array.from(document.querySelectorAll('.binding label')).filter(label=>label.textContent==='Gmail').length===2 && !document.querySelector('[aria-label=\\"Runner name\\"]').disabled");
+        await evaluate(\`{
+          const parameter=document.querySelector('[aria-label="Gmail parameter"]');
+          parameter.value='personalMail';parameter.dispatchEvent(new FocusEvent('blur'));
+        }\`);
+        await wait("window.__flowTest.snapshot.runners[0].versions.at(-1).definition.connections[0].parameter==='personalMail' && !document.querySelector('[aria-label=\\"Runner name\\"]').disabled");
+        await evaluate("Array.from(document.querySelectorAll('.binding label')).filter(label=>label.textContent==='Gmail')[1].querySelector('input').click()");
+        await wait("window.__flowTest.snapshot.runners[0].versions.at(-1).definition.connections.length===2 && !document.querySelector('[aria-label=\\"Runner name\\"]').disabled");
+        const aliasDefinition=await evaluate("window.__flowTest.snapshot.runners[0].versions.at(-1).definition");
+        assert.deepEqual(aliasDefinition.connections.map(binding=>binding.parameter),['personalMail','gmail']);
+        assert.ok(aliasDefinition.source.includes('personalMail: gmail')&&aliasDefinition.source.includes('gmail: gmail2'),
+          'Rename then select another Gmail must allocate a distinct local binding');
+        const aliasRunner=new Function('module',aliasDefinition.source+'; return module.exports;')({exports:null});
+        assert.deepEqual(await aliasRunner({item:'fixture item',personalMail:{accessToken:'original'},gmail:{accessToken:'added'}}),
+          {items:['original','fixture item']},'The saved draft must compile and preserve the original body mapping');
+        assert.equal(aliasDefinition.source.slice(aliasDefinition.source.indexOf(') =>')),
+          await evaluate("window.__flowTest.aliasSource.slice(window.__flowTest.aliasSource.indexOf(') =>'))"));
+        assert.ok(await evaluate(\`(() => {
+          const state=window.__flowTest,runner=state.snapshot.runners[0];
+          return runner.publishedVersion===state.beforeAliasPublished&&
+            JSON.stringify(runner.versions.slice(0,state.beforeAliasVersions.length))===JSON.stringify(state.beforeAliasVersions);
+        })()\`),'Connection parameter edits must not mutate existing versions or publish a draft');
+        assert.equal(await evaluate("document.querySelector('.runner-editor [role=alert]')"),null);
         assert.deepEqual(rendererErrors,[],'Flow workflows must not log renderer errors');
         console.log('flows-browser: passed');win.destroy();app.exit(0);
       }).catch(e=>{console.error(e);app.exit(1)});
