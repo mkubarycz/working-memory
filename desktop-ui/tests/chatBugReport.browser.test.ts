@@ -36,12 +36,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         import MessageEntry from '/src/renderer/MessageEntry.svelte';
         import ReportChatBugDialog from '/src/renderer/ReportChatBugDialog.svelte';
         import ContainerAppSurface from '/src/renderer/ContainerAppSurface.svelte';
+        import FeedbackSettings from '/src/renderer/documents/FeedbackSettings.svelte';
         import {tick} from 'svelte';
         import {createLiveRun,mergeHistoryRuns,latestChatRun,reconcileLiveRun,summaryToChatRun} from '/src/renderer/chatHistory.ts';
         import {mergeScopedHistory} from '/src/renderer/scopedChat.ts';
         import '/src/renderer/style.css';
         let reporting = $state(null);
         let showSurface = $state(true);
+        let showSettings = $state(false);
         const initial = {key:'blocked-run',journalId:'journal-1',status:'running',startedAt:Date.now()-86400000,
           userText:'Inspect this resource',assistantText:'Inspecting...',scope:{kind:'Topic',id:'topic-1'},attachments:[],tools:[],entityRefs:[]};
         let runs = $state([initial]);
@@ -49,6 +51,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         const run = $derived(runs.at(-1));
         const reportSnapshot = $derived(reporting ? latestChatRun(reporting,mergeScopedHistory(runs,cached)) : null);
         const test = window.__reportTest = {captures:[],preparations:[],sends:[],deliveries:[],hold:false,fail:false,discoveryUnavailable:false,surfaceVisible:true,surfaceMounted:false};
+        test.feedbackState='disconnected';test.connections=0;test.openSettings=()=>{showSettings=true;};
         test.reset=()=>{reporting=null;};
         test.remountSurface=async()=>{
           showSurface=false;await tick();test.surfaceMounted=false;showSurface=true;await tick();
@@ -91,6 +94,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           },
           getPublicFeedbackSettings:async()=>{
             if(test.routeError) throw new Error('Feedback settings unavailable');
+            return {enabled:test.feedbackState==='connected',state:test.feedbackState,destination:'https://feedback.example/api'};
+          },
+          connectPublicFeedback:async()=>{
+            test.connections++;test.feedbackState='connected';
             return {enabled:true,state:'connected',destination:'https://feedback.example/api'};
           },
           prepareFeedback:async(id,requestId)=>{
@@ -108,6 +115,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         };
         const noop=()=>{};
       </script>
+      {#if showSettings}<FeedbackSettings />{:else}
       <div style="height:250px;width:700px">
         {#if showSurface}<ContainerAppSurface appId="observability" title="Test OpenObserve" />{/if}
       </div>
@@ -116,6 +124,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         onSetAgentMessageStatus={noop} attachmentUrl={()=>''} assistantFallback={()=>'Running'}
         onRetry={noop} runBlocked={()=>true}
         onReportBug={value=>{reporting=value;}} />
+      {/if}
       {#if reportSnapshot}
         <ReportChatBugDialog run={reportSnapshot} conversationBlocked={true} localRequestActive={false}
           onClose={()=>{reporting=null;}} />
@@ -180,6 +189,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           }
           const describe=()=>evaluate('(()=>{const t=document.querySelector("textarea");t.value="Stalled for hours";t.dispatchEvent(new Event("input",{bubbles:true}));})()');
           await win.loadURL('http://127.0.0.1:${address.port}/report-test.html');
+          assert.deepEqual(await evaluate('[innerWidth,innerHeight]'),win.getContentSize());
           await wait('document.querySelector(".report-bug-link")');
           await wait('window.__reportTest.surfaceMounted');
           assert.equal(native.getVisible(),true);
@@ -192,6 +202,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(await evaluate('document.querySelector("dialog .report-details").open'), false);
           assert.equal(await evaluate('document.querySelectorAll("dialog > p").length'), 0);
           await wait('document.querySelector("dialog .warning").innerText.includes("reports are uploaded to Azure")');
+          assert(await evaluate('document.querySelector("dialog .warning").innerText.includes("first send connects this computer automatically")'));
+          assert.equal(await evaluate('document.querySelector("dialog .warning").innerText.includes("ask the owner")'),false);
           assert(await evaluate('document.querySelector("dialog").innerText.includes("no local-network fallback")'));
           assert.equal(await evaluate(button('Send bug report')+'.disabled'),true);
           await evaluate('window.__reportTest.remountSurface()');
@@ -206,6 +218,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(native.getVisible(),false);
           await describe();
           await wait('!'+button('Send bug report')+'.disabled');
+          const sendPoint=await evaluate('(()=>{const b='+button('Send bug report')+';const r=b.getBoundingClientRect();const x=r.x+r.width/2,y=r.y+r.height/2;return {hit:document.elementFromPoint(x,y)===b,x,y};})()');
+          assert.equal(sendPoint.hit,true);
           await evaluate('window.__reportTest.fail=true');
           await click('Send bug report');
           await wait('window.__reportTest.preparations.length===1');
@@ -314,6 +328,20 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(retries[0].requestId,retries[1].requestId);
           await click('Done');
           await wait('!document.querySelector("dialog")');
+          await evaluate('window.__reportTest.openSettings()');
+          await wait('document.querySelector("section")?.innerText.includes("first Feedback send connects")');
+          assert.equal(await evaluate('window.__reportTest.connections'),0);
+          assert.equal(await evaluate('document.querySelectorAll("input").length'),0);
+          assert.equal(await evaluate(button('Check approval')),undefined);
+          await evaluate('window.__reportTest.feedbackState="expired"');
+          await click('Check connection');
+          await wait('document.querySelector("section [role=status]").innerText.includes("expired")');
+          const reconnectPoint=await evaluate('(()=>{const b='+button('Create new connection')+';const r=b.getBoundingClientRect();const x=r.x+r.width/2,y=r.y+r.height/2;return {hit:document.elementFromPoint(x,y)===b,x,y};})()');
+          assert.equal(reconnectPoint.hit,true);
+          win.webContents.sendInputEvent({type:'mouseDown',x:Math.round(reconnectPoint.x),y:Math.round(reconnectPoint.y),button:'left',clickCount:1});
+          win.webContents.sendInputEvent({type:'mouseUp',x:Math.round(reconnectPoint.x),y:Math.round(reconnectPoint.y),button:'left',clickCount:1});
+          await wait('window.__reportTest.connections===1');
+          await wait('document.querySelector("section [role=status]").innerText.includes("Connected")');
           console.log('CHAT_REPORT_UI_OK'); win.destroy(); app.exit(0);
         }).catch(error=>{console.error(error);app.exit(1);});
       `);

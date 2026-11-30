@@ -121,23 +121,20 @@
     {/if}
     <div class="warning" role="note">
       {#if compact}
-        {#if deliverySettings?.enabled}
+        {#if deliverySettings}
           Encrypted public inbox: {deliverySettings.destination}
-        {:else if deliverySettings}
-          Connect this computer in Settings &gt; Feedback and ask the owner to approve it.
         {:else}
           Checking delivery route…
         {/if}
       {:else}
-      {#if deliverySettings?.enabled}
+      {#if deliverySettings}
         Public delivery is enabled: reports are uploaded to Azure at {deliverySettings.destination},
         encrypted for the configured recipient, and queued until the receiver imports them.
-      {:else if deliverySettings}
-        Connect this computer in Settings &gt; Feedback and ask the owner to approve it before sending.
       {:else}
         Checking the configured report delivery route…
       {/if}
-      Reports use approved-device HTTPS upload only. There is no local-network fallback.
+      The first send connects this computer automatically. Expired or revoked saved credentials require
+      an explicit new connection in Settings &gt; Feedback. There is no local-network fallback.
       {/if}
     </div>
     {#if deliveryError}<p class="error" role="alert">{deliveryError}

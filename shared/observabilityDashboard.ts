@@ -1,4 +1,8 @@
+import { z } from 'zod';
+
 export type ObservabilityLogSource = 'http' | 'queue' | 'embeddings';
+export const OBSERVABILITY_DASHBOARD_TITLE = 'Working Memory diagnostics';
+export const observabilityDashboardListPath = `/api/default/dashboards?${new URLSearchParams({ title: OBSERVABILITY_DASHBOARD_TITLE })}`;
 
 export function observabilityLogsUrl(origin: string, source: ObservabilityLogSource,
   range?: { from: number; to: number }): string {
@@ -63,8 +67,8 @@ export function observabilityDashboard(origin: string) {
     }) };
   };
   return {
-    version: 8, title: 'Working Memory diagnostics',
-    description: 'Managed baseline v6. Processing queue opens first. Metric information is available in chart headers in Working Memory. Adjacent charts retain real units. Rates use one-minute windows; counts reset on backend restart. HTTP includes long polls and closed streams. Logs are bounded, best-effort diagnostic records, not an audit trail.',
+    version: 8, title: OBSERVABILITY_DASHBOARD_TITLE,
+    description: 'Managed baseline v7. Processing queue opens first. Metric information is available in chart headers in Working Memory. Adjacent charts retain real units. Rates use one-minute windows; counts reset on backend restart. HTTP includes long polls and closed streams. Logs are bounded, best-effort diagnostic records, not an audit trail.',
     tabs: [
       tab('queue', 'Processing queue', [
         line('queue-depth', 'Maximum queue depth', [
@@ -181,6 +185,65 @@ export function observabilityDashboard(origin: string) {
           metric('sum(rate(wm_diagnostic_logs_exported_total{source="embeddings"}[1m]))', 'Embedding logs / sec', 'logs/sec'),
         ], 'Index/search outcomes, phase transitions and sampling failures only. Raw shared host logs, queries, passages, vectors, endpoints and credentials are not exported.', 'embeddings'),
       ]),
+      tab('flow-runtime-leases', 'Flows and Automation', [
+        line('flow-runtime-leases-count', 'Flow Runtime Leases count and maximum', [
+          metric('wm_flow_runtime_leases{service="working-memory"}', 'Tracked leases / {instance}', 'leases'),
+          metric('wm_flow_runtime_lease_limit{service="working-memory"}', 'Maximum limit / {instance}', 'leases'),
+        ], 'Tracked temporary Working Memory access entries for Flow jobs and Runner tests, not Stage/Connection concurrency or all WM/MCP connections. Both gauges are sampled every ten seconds when Observability is enabled; the backend supplies the hard maximum of 256. Each backend boot has its own instance label; limits are never summed across instances. No data is backfilled before export began.'),
+      ]),
     ],
   };
+}
+
+const storedDashboardSchema = z.object({
+  version: z.literal(8).optional(),
+  title: z.literal(OBSERVABILITY_DASHBOARD_TITLE), description: z.string(),
+  tabs: z.array(z.object({
+    tabId: z.string(), name: z.string(),
+    panels: z.array(z.object({ id: z.string() }).passthrough()),
+  }).passthrough()),
+}).passthrough();
+const dashboardResponseSchema = z.union([
+  z.object({ version: z.literal(8), hash: z.string().min(1), v8: storedDashboardSchema }).passthrough(),
+  storedDashboardSchema.extend({ version: z.literal(8), hash: z.string().min(1) }),
+]);
+
+export function augmentFlowRuntimeLeasesDashboard(raw: unknown, origin: string) {
+  const parsed = dashboardResponseSchema.safeParse(raw);
+  if (!parsed.success) throw new Error('OpenObserve dashboard must provide v8 metadata and a current hash. No dashboard was changed.');
+  const response = parsed.data;
+  const { hash, ...flat } = response;
+  const dashboard = 'v8' in response ? storedDashboardSchema.parse(response.v8) : storedDashboardSchema.parse(flat);
+  if (!/^Managed baseline v\d+\b/.test(dashboard.description)) {
+    throw new Error('The Working Memory diagnostics dashboard is not marked as a managed baseline. No custom dashboard was changed.');
+  }
+  const managed = observabilityDashboard(origin).tabs.find(tab => tab.tabId === 'flow-runtime-leases')!;
+  const existing = dashboard.tabs.filter(tab => tab.tabId === managed.tabId);
+  if (existing.length > 1) throw new Error('Duplicate Flow Runtime Leases dashboard tabs require manual review.');
+  if (existing[0]?.panels.some(panel => panel.id === managed.panels[0].id)) {
+    if (existing[0].name !== 'Flow Runtime Leases') return { hash, dashboard: null };
+    return { hash, dashboard: { ...dashboard, version: 8, tabs: dashboard.tabs.map(tab =>
+      tab.tabId === managed.tabId ? { ...tab, name: managed.name } : tab) } };
+  }
+  if (dashboard.tabs.some(tab => tab.panels.some(panel => panel.id === managed.panels[0].id))
+    || !existing.length && dashboard.tabs.some(tab => tab.name === managed.name)) {
+    throw new Error('A custom Flow Runtime Leases tab or panel conflicts with the managed addition. No dashboard was changed.');
+  }
+  // Append only; never replace existing panels, layouts, variables or owner metadata.
+  const tabs = existing.length ? dashboard.tabs.map(tab => {
+    if (tab.tabId !== managed.tabId) return tab;
+    const layoutSchema = z.object({ y: z.number().finite().nonnegative(), h: z.number().finite().positive(),
+      i: z.number().int().nonnegative() });
+    const layouts = tab.panels.map(panel => {
+      const layout = layoutSchema.safeParse(panel.layout);
+      if (!layout.success) throw new Error('The existing lease tab has an unsupported layout. No dashboard was changed.');
+      return layout.data;
+    });
+    const bottom = Math.max(0, ...layouts.map(layout => layout.y + layout.h));
+    const index = Math.max(0, ...layouts.map(layout => layout.i)) + 1;
+    const panel = managed.panels[0];
+    return { ...tab, name: tab.name === 'Flow Runtime Leases' ? managed.name : tab.name,
+      panels: [...tab.panels, { ...panel, layout: { ...panel.layout, y: bottom, i: index } }] };
+  }) : [...dashboard.tabs, managed];
+  return { hash, dashboard: { ...dashboard, version: 8, tabs } };
 }

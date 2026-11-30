@@ -54,7 +54,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   mocks.events.clear();
   mocks.fetch.mockImplementation(async url => String(url).endsWith('/auth/login')
-    ? Response.json({ status: true }) : String(url).endsWith('/dashboards')
+    ? Response.json({ status: true }) : String(url).includes('/dashboards?title=')
       ? Response.json({ dashboards: [{ title: 'Working Memory diagnostics', dashboard_id: 'baseline', folder_id: 'default' }] })
       : String(url).includes('/dashboards/baseline?') ? Response.json({ version: 8, v8: { tabs: [{
         panels: [{ id: 'queue-depth', title: 'Maximum queue depth', description: 'Peak waiting requests measured by the admission queue.' }],

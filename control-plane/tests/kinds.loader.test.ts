@@ -24,9 +24,12 @@ describe('kind loader', () => {
         'Config',
         'CommandJournal',
         'ContainerClaim',
+        'Flow',
+        'Runner',
+        'Connection',
       ]),
     );
-    expect(registered).toHaveLength(9);
+    expect(registered).toHaveLength(12);
     expect(listKinds()).toContain('Topic');
     expect(getKind('Topic')).toBeTruthy();
   });

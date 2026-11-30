@@ -267,6 +267,14 @@ plane.
 
 ### Desktop updates
 
+The desktop remembers its normal window position and size, plus whether it was
+maximized, in the local profile's `window-state.json`. Ordinary quit/relaunch and
+installed-app refresh use the same state. Reachable placements spanning connected
+monitors are preserved; disconnected monitors or an inaccessible title bar trigger
+a safe fit on an available display. Fullscreen and macOS Spaces are not restored.
+Installing a new build does not change an already-running window; restoration
+applies on the next app launch.
+
 **Settings > System** contains **Front End**, **Backend**, and **Container Provider**.
 Backend instances are cached across navigation and refreshed every 15 seconds
 while the tab is visible; starting instances also receive faster health checks.
@@ -1249,7 +1257,15 @@ restore. Previously saved tabs all restore as permanent. This does not change
 content storage: document bodies are not stored in tab preferences, and
 unsaved new-topic drafts and attachment/composer state are not newly persisted.
 
-New document tabs open on the left. Selecting a tab reveals it in the navigation
+Right-click a document tab and choose **Pin tab** to keep it in the left-hand
+pinned group. Its close X becomes a pin button: click the pin to unpin without
+closing, then click the X to close. Pinning a preview keeps it open permanently.
+The pin button or **Unpin tab** menu action returns it to the start of the ordinary
+tabs; it stays permanent. Other close actions are unchanged.
+Pins and their order are saved per environment alongside tab identities
+within the existing 50-tab restore limit. Older saved tabs restore unpinned.
+
+New document tabs open on the left, after any pinned tabs. Selecting a tab reveals it in the navigation
 strip, including after resizing the stage or closing neighboring tabs. Empty
 new-topic forms use the same available document width as populated topics;
 typing does not change the form's width.
@@ -1262,7 +1278,8 @@ protected, including when a deferred save completes in an inactive tab.
 Drag a tab header left or right within the tab bar to reorder it. The insertion
 marker shows where it will land, and dropping it does not change the selected
 document or promote a preview. The new permanent-tab order is remembered per
-environment.
+environment. Pinned tabs reorder only within the pinned group; ordinary tabs
+cannot be dragged ahead of it. Pinning additional tabs appends them to that group.
 
 Resource tabs also drag to the left-hand tree using the same topic/workstream
 drop actions as rail handles, or export the same Markdown context attachment
@@ -1308,15 +1325,26 @@ through the selected environment's authenticated attachment proxy. Raster images
 (PNG, JPEG, GIF, WebP, or AVIF; up to 30 MB) are opened as private temporary files,
 which are removed when Working Memory quits.
 
-## Inbox, pinned workstreams and Backlog
+## Inbox, Backlog Workstreams and Backlog
 
 The left rail shows **Queue** and **In Progress** workstreams. Its backlog button
-opens a page with Settings-style **Inbox**, other pinned workstream, and **Backlog**
-tabs. Inbox is always pinned, keeps its existing ID and lifecycle status, and
-cannot be renamed or unpinned. Its tab shows the workstream view, without the
-Send to Queue/In Progress buttons. Pin or unpin other workstreams using **Pin
-workstream** in their workstream view. Pinned workstreams appear only in these
-navigation tabs, not in the ordinary rail or backlog sections.
+opens a page with Settings-style **Inbox**, other Backlog Workstream, and **Backlog**
+tabs. Inbox is always a Backlog Workstream, keeps its existing ID and lifecycle
+status, and cannot be renamed or have that preference disabled. Its tab shows the
+workstream view, without the Send to Queue/In Progress buttons. Enable or disable
+**Backlog Workstream** in other workstream views. These workstreams appear only in
+these navigation tabs, not in the ordinary rail or backlog sections. The setting
+retains its existing persisted `pinned` field; topic focus pins are separate.
+
+When an existing topic gains a new workstream assignment (including tab drops,
+copy gestures, and approved placement suggestions), it leaves all its prior
+Backlog Workstreams, including Inbox. Other ordinary memberships and parent links
+are preserved, and focus pins are cleared only for memberships that are removed.
+Assigning to another Backlog Workstream keeps the newly selected backlog and
+removes the prior ones. Tree transfers apply this rule to each topic gaining an
+assignment. This does not bulk reorganize existing topics: unrelated edits,
+preference changes, and unchanged assignments leave membership alone. A workstream's
+backlog lifecycle status by itself does not enable this preference.
 Switching pinned tabs during autosave retains in-flight drafts and restores the
 selected workstream when its save completes. Failed drafts remain editable with
 an explicit save error.
@@ -1339,7 +1367,7 @@ topic tree (hold Option/Alt, Ctrl, or Command to copy), drop on topics to repare
 between Backlog, Queue, and In Progress or reorder within a section. Dragged
 resources also carry the same Markdown/context-file references for editors and
 other apps. Unassigned topic trees can be added to a workstream without removing
-any existing memberships; this requires a backend supporting source-free
+ordinary existing memberships; this requires a backend supporting source-free
 `ws-topic-transfer`.
 Internal moves and external Markdown-file exports use the same drag gesture,
 including on Windows; no extra modifier or separate handle is required.
@@ -1363,7 +1391,7 @@ no workstream scope and are unchanged.
 
 Enable **Settings > Features > Observability Container App** to pull the pinned
 upstream OpenObserve 1.1.2 image (not bundled in the installer), register a Container
-App, and provision a baseline HTTP/tool/queue/runtime dashboard. This currently
+App, and provision a baseline HTTP/tool/queue/runtime/lease dashboard. This currently
 requires a local container backend on the selected Docker/Podman provider with a
 user-defined network. Each instance has its own loopback UI port and named data
 volume. OpenObserve retains seven days of telemetry; upstream usage telemetry is
@@ -1419,8 +1447,33 @@ waits for the collector on a request path. Document content, bodies, query strin
 and authorization tokens are not exported. Queue settings, admission safeguards,
 incident recovery, business documents and audit records keep their existing behavior.
 
+The OpenObserve **Working Memory diagnostics > Flows and Automation** tab plots
+`wm_flow_runtime_leases` (actual tracked temporary WM-access entries for Flow jobs
+and Runner tests) and `wm_flow_runtime_lease_limit` (the authoritative backend
+maximum, 256). Both gauges are sampled through the existing runtime pipeline every
+ten seconds while Observability is enabled, and exported only once its normal
+authenticated connection is configured.
+The real-count chart retains each backend boot's `instance` label, never sums
+limits across instances, and does not backfill data before export began.
+These are not Stage/Connection concurrency or all WM/MCP connections.
+There is no duplicate lease chart in Settings > Diagnostics.
+
+Opening the managed Observability Container App, or enabling it, reconciles only
+this missing tab/panel into an existing v8 managed baseline. Existing tabs, panels,
+layouts, variables, descriptions and owner metadata are retained; customized
+panels already carrying the managed ID are not overwritten. The native
+`ObservabilityContainer.setupBaseline` helper reads the selected dashboard and
+uses `PUT /api/default/dashboards/<id>?folder=<folder>&hash=<current-hash>`
+with its unwrapped v8 definition. Before any update it saves the original response,
+origin, dashboard ID and folder in a unique mode-0600 JSON backup under the desktop
+profile's `observability-dashboard-backups` directory. Backups are retained,
+including when an update conflicts or fails. Missing backup storage, unsupported
+versions/metadata, ambiguous or unmarked custom dashboards, and concurrent edits
+are explicit errors, not reasons to replace a dashboard. Reopening is idempotent
+and does not toggle export or reset stored metrics.
+
 The managed dashboard has **Processing queue** (first and default), **HTTP**,
-**Runtime**, and **Embeddings** tabs. Each chart/table header in Working Memory
+**Runtime**, **Embeddings**, and **Flows and Automation** tabs. Each chart/table header in Working Memory
 has a compact **i** button: hover for a tooltip or select it for a brief definition
 and collection method. Keyboard activation and Escape dismissal are supported.
 Help uses the saved panel description, displayed as text, and does not change
@@ -1552,6 +1605,12 @@ not reload documents or the catalog. External MCP writes refresh the Active
 rail and selected document, deferring inactive tabs and coalescing bursts of changes. Pending, saving, or failed
 local edits are preserved rather than overwritten. Reconnecting beyond the
 bounded replay window triggers a full refresh.
+
+Document-writing batches use the synchronous `Store.transaction()` boundary.
+Connection imports and Flow transactions publish changes in resource-version
+order only after the outermost commit. A rolled-back savepoint discards its
+notifications without losing successful writes in the enclosing transaction.
+Do not wrap Store document writes in raw SQLite transactions.
 
 Live updates require the 1.1.1 control-plane image as well as the desktop update.
 Upgrade an existing data-tier instance through **Settings > System > Backend** to use
@@ -1755,7 +1814,7 @@ does not retry the upgrade, stop containers, change ports, or modify storage.
 Backend reports are previewed in the desktop session rather than written to
 the affected backend, so they can be sent while that backend is offline.
 Canceling discards the session report; explicit **Send bug report** submits through
-Feedback. Approved-device HTTPS uploads provide a queued
+Feedback. Automatically enrolled, credential-scoped HTTPS uploads provide a queued
 confirmation only. No source topic is created or edited.
 
 Podman connection discovery and engine probes allow up to 30 seconds per command
@@ -1792,23 +1851,26 @@ stopped. Reporting does not automatically fail, interrupt or unblock it.
 
 Feedback uses an automatically configured HTTPS service; direct LAN discovery,
 self-signed receiving endpoints and manual sender SAS setup have been removed.
-In **Settings > Feedback**, select **Connect this computer**, give the one-time
-code to the owner to enter in the receiving computer's **Feedback app >
-Device approvals**, and wait for approval. The owner signs in there with the
-receiving Working Memory owner password. The sender page shows pending, connected,
-expired and revoked states. **Disconnect and revoke** invalidates the device
-before forgetting its protected credentials. Unapproved uploads explicitly direct
-the user to approval; there is no fallback to another destination.
+The first Feedback preparation connects a new sender automatically: no pairing
+code or receiving-owner sign-in. Retained pending connections migrate using their
+verified proof; existing connected credentials keep working. Unknown/expired or
+revoked saved credentials are not silently restored or replaced. Use **Settings >
+Feedback > Create new connection** explicitly for fresh credentials, with no code
+or owner ceremony. **Disconnect and revoke** invalidates the retained credentials
+before forgetting them; offline errors remain explicit. There is no fallback to
+another destination.
 
 The service URL ships with the desktop. It supplies the existing receiver's RSA
 public key, never Azure credentials. Reports are encrypted with AES-256-GCM and
 RSA-OAEP-SHA256 before upload. Device credentials are high entropy, encrypted in
 the desktop vault and hashed server-side. The service checks revocation and
-atomic shared quotas on each upload. The receiver's owner-authenticated approval
-screen uses a private, device-state-blob-only credential and atomic CAS; it never
-ships management credentials to senders or browsers. An Azure-login administrator
-CLI remains available for approval/revocation. There is no unauthenticated public
-approval endpoint. See
+atomic shared quotas on each upload. Public enrollment shares the existing global
+request, registration, retained-device and upload budgets; encryption does not
+prevent spam or provide a DDoS shield. Revocation is credential-scoped, not a
+permanent computer ban: revoked records retain the existing 30-day cleanup policy.
+An Azure-login administrator CLI remains available for listing and revocation.
+The receiver no longer needs a device-approval page or approval Blob SAS. Its own
+Working Memory access grants are unchanged. See
 [Feedback service deployment and administration](feedback-service/README.md).
 
 Review the report and included desktop/backend versions before sending. Copies
@@ -1818,6 +1880,19 @@ body; no fabricated tracking receipt or note is appended. Upload confirmation
 means **queued**, not imported or resolved. Keep the dialog open after an uncertain
 upload: retries retain identical encrypted bytes and request ID, even beyond five
 minutes. Prepared snapshots without an upload attempt expire after five minutes.
+Explicitly reconnecting does not rebind an uncertain report to new credentials:
+that dialog retains its original ciphertext, request ID and device identity.
+Unconfirmed first registration retries the same protected credentials within the
+running desktop; after restart, an unknown enrollment requires explicit fresh
+connection rather than guessing its history.
+
+Deploy the updated Feedback service before the desktop. Older connected desktops
+remain compatible, and retained pending desktops migrate on their next proof-
+authenticated status check. Older desktops still require their existing Connect
+button for a new installation; only the updated desktop removes that prerequisite.
+An updated desktop against the old pairing service reports an explicit service-
+update error without showing codes or uploading. The receiver update can follow
+independently; preserve its existing keys, pull configuration, queue and claims.
 
 The independent Feedback receiver polls the private inbox every 15 seconds,
 decrypts and validates reports, imports them as User Story in Inbox, remaps image
@@ -2125,7 +2200,468 @@ children. Migration 004 wiped two join tables by using a naïve
 create-copy-drop-rename pattern with `foreign_keys = ON` globally enabled;
 that template is the documented cure.
 
-## Approved Node.js host scripts (experimental)
+## Flows and container Runners
+
+The desktop's **Flows** rail lists pipelines. Selecting one opens its native
+Svelte Flow diagram in a persistent document tab. Select a stage to inspect its
+queued, running, completed and quarantined items; right-click **Open task** to
+edit its **Runner**. Stage settings include the runner, concurrency,
+successor and JSON parameters. Document creation belongs in authored Runner code,
+not an output TopicType control. Single-click selects a stage and
+shows only its queue (Processing / Duplicates) on the right. The wider rail omits
+the default queued label; running and quarantined statuses remain visible.
+Double-click opens
+stage details in the standard popup; Enter on a focused stage or right-click
+**Inspect stage** also opens it. Escape, the close action or clicking the backdrop
+closes the popup without discarding unsaved edits; **Save flow** is available inside.
+The diagram fills the remaining document width and height, with no inline inspector
+below it. Nothing is selected initially; click the canvas to clear selection.
+**Connections** is a
+separate rail tab beside Flows, with its own persistent document tabs. Both
+catalogs use the app's standard icon-only Add actions.
+Flow and Runner Add stay disabled until their initial catalog snapshot loads
+successfully. Initial load errors remain visible while the catalog retries;
+successful polling recovery enables Add, which opens the newly created editor.
+Connection Add and approval actions do not wait for the Flow/Runner snapshot.
+The right-rail icons are ordered Log, Container Apps, Flows, Runners, Connections.
+An icon matching the active document uses the same inset yellow selection styling
+as the left-rail topic, independently of which rail list is being browsed.
+The showing rail panel has its own open-bottom tab border around the icon.
+Flows, Runners and Connections use a wider 1200px page and topic-style title bar.
+Flow overview tiles show items currently running across all stages, plus a tile
+for every connection with total running / allowed concurrency and this flow's
+running / allowed concurrency. Global connection usage includes test executions;
+tests are not attributed to a flow. Queued and terminal items are not executing.
+The ingest timer belongs to the first (List messages) stage's settings, not the
+flow overview. The automatic-runs switch is in the title-bar actions. The
+displayed version is the saved configuration revision. A zero ingest-stage timer
+still prevents scheduling even with the switch on. Legacy flow timers migrate
+to the ingest stage without changing their value or enabling a paused flow.
+The diagram's connections have arrowheads pointing to each stage's `next` target.
+The pink circular-arrow **Auto-layout** button floats at the diagram's upper
+right and recalculates positions with the documented Dagre layout integration.
+Use **Save flow** to keep the arrangement; execution links and settings do not
+change. Initial fit uses a compact horizontal or vertical arrangement according to the
+available canvas width, without overwriting authored positions.
+Save configuration changes before using **Run once** or enabling the ingest timer.
+Stage cards are left-aligned, with a bold title and an LED: red if errors exist,
+otherwise green while running or gray when idle. Number-only pill badges show
+queued (yellow), running (green) and quarantined/error (red) counts.
+Each card has an automatic-processing switch at its upper right, synchronized
+with the switch beside the stage inspector's bug, delete and open-task actions.
+Changes save persistently. Stages without a saved switch retain automatic
+eligibility; no bulk migration enables flows or changes their ingest timers.
+Stages drain ready work up to stage and shared connection concurrency, refilling
+on completion without a stage start interval. Legacy stage `minIntervalMs`
+values remain stored for compatibility but no longer throttle stage starts;
+connection start intervals still apply. Empty queues wait for the dispatcher poll.
+Completed items leave the live queue; their records and logs remain in the
+execution ledger. Output handoff, receipts and completion are committed together.
+Right-click **Process 1 item** to claim only the selected stage's next queued item.
+The ingest action is **Ingest 1 Batch (10)**, showing the configured batch size:
+it finishes one captured scan and queues up to that many messages together, even
+with its timer off. Click outside the menu or press Escape to dismiss it.
+The toolbar's **Run once** uses the same explicit ingest-batch action.
+With **Automatic runs** off, downstream items stay queued until explicitly
+processed. With it on, enabled stages process queued work automatically; scheduled
+ingestion also requires an enabled ingest stage and a nonzero ingest timer.
+A stage switch never overrides the master switch. Turning either switch off does
+not cancel running items or an explicitly requested ingest batch's remaining scan
+pages. Stage-off still permits explicit manual processing and the remaining pages
+of its manually authorized ingest batch, never automatic downstream handoffs.
+Automatic stage switches do not authorize manual ingest continuations.
+Queue limits still apply. A blocked manual ingest does not leave a surprise
+queued poll, and manual processing never retries quarantined items implicitly.
+Resolve quarantined items before removing their stage so failed inputs cannot
+be stranded without a recovery path.
+The first iteration supports acyclic, single-successor stages with zero-to-many
+output items.
+
+**Runners** replaces the desktop Host Tasks view. A runner is versioned Node.js
+CommonJS code with a time limit. Its contract is:
+
+```js
+module.exports = async function ({ item, settings, context, gmail }) {
+  console.log('Processing item', context?.itemId);
+  return { items: [item] };
+};
+```
+
+Select connections in the Runner configuration and give each a parameter name,
+such as `gmail`. The editor adds named parameters to destructured function
+signatures; renaming an input uses an alias to preserve existing body references.
+Adding another connection with the old parameter name assigns it a distinct local
+alias, leaving the original connection's body references unchanged.
+The published runner version pins those bindings alongside its code. Connection
+setup and credentials are not embedded in stage settings.
+
+Runner actions sit above Metro summary tiles for currently executing, completed
+and quarantined flow items across all versions. Counts cover stored items, not
+just the visible history page, and reflect each item's latest execution; sample
+tests are excluded. The icon-only actions are **Build**, **Build & Test** and
+**Publish**. Below the code editor, the version selector sits immediately above
+Parameters (time limit and named connections), followed by an always-visible
+description text box. These fields are versioned with the code; editing an old
+version saves a new draft rather than changing the published version. Drafts,
+including restored unsaved edits, autosave without building or publishing.
+
+The separate top-right **Report bug** icon opens the standard popup instead of
+an inline section. Dismissal or a failed submission preserves the description.
+Successful reports go to Inbox with the selected version and available logs.
+
+Return an empty `items` array to discard an item. Throw to fail it. A direct ingest
+runner may also return `nextCursor` (a string or `null`); the platform commits
+that cursor only after its output is durably queued.
+
+**Build** creates the selected version's immutable image. **Build & Test** builds
+it if needed and runs the sample against that same image. **Publish** builds only
+if needed, otherwise promoting the exact already built/tested image to production
+without rebuilding. There is no separate staging step in the UI. Testing is
+optional; failed tests remain visible and publishing does not mark them passed.
+Publication preserves every referencing Flow's authored definition, mailbox query,
+settings and resource revision, including when selecting an indexed runner.
+The separate lookback still bounds the indexed scan window.
+Builds still check syntax in a Node 22 container. Existing executions retain
+their claimed version/image. Code uses the Node built-ins and native fetch;
+custom dependency manifests and
+alternative language runtimes are not yet supported.
+
+The task-scoped chat can read code, save conflict-checked drafts, and request
+approval to stage/test a version. It cannot publish. Container execution uses
+an unprivileged user, read-only root filesystem, bounded temporary filesystem,
+memory/CPU/process limits, and no host mounts or Docker socket. Each invocation
+gets a named, temporary container from its runner image, removed on completion.
+These controls are not a guarantee that arbitrary untrusted code is safe.
+
+The control plane alone owns durable queues, claims, deduplication receipts and
+history in SQLite. The desktop main process dispatches up to 16 container jobs,
+independently of the active document tab. Scheduling requires an open, signed-in
+desktop with the selected container provider running; there is no separate
+always-on worker service yet. Stage and connection queues share one durable
+admission mechanism: all required queues must have capacity before a job starts,
+without reserving partial capacity. Each connection owns its concurrency and
+start interval across flows and test executions. Limits apply per runner
+execution, not per HTTP request within that function. Stage/connection
+concurrency is 1–16. A runner has a 1–300 second time limit and a
+2 MiB input/output budget. External side effects still require idempotent runner
+logic; a lease timeout is an uncertain outcome, not proof nothing happened.
+
+Failed or expired executions are quarantined and create **Bug** topics in
+**Inbox** with version, image, correlation identifiers, error and sanitized
+logs. They are never automatically retried. Inspect side effects before choosing
+**Retry this stage**. Users can also file contextual stage or runner bugs.
+Reports omit item payloads and redact injected access tokens, but runner authors
+must not log message contents or other secrets. The stage inspector pages
+through execution items in groups of 50; node counts cover the full queue/history.
+Flow topology changes require draining queued/running items first.
+
+### Gmail proof of concept and generic Connections
+
+#### Explicit Working Memory runner connection
+
+In Connections, **Approve WM connection** is an explicit owner approval for a
+distinct **Working Memory runners** client: Content Create/Read/Update only,
+with Delete, every Settings permission and every Tools permission disabled.
+It creates one canonical Connection document and an unpublished Document
+Creation draft with editable code that calls `workingMemoryFlows.create(...)`,
+passes the saved stage's TopicType and Inbox explicitly and forwards `topicId`. Other runners receive
+no implicit WM binding; Gmail keeps its existing OAuth bindings and encrypted
+native vault. Opening/restarting the app does not provision or renew WM access.
+The WM connection uses the fixed runner parameter `workingMemoryFlows`, without
+an editable parameter-name box. OAuth parameter names remain editable, and saved
+historical runner bindings retain their original names.
+
+Commander provisioning can instead use owner-authenticated
+`POST /runner-connections/v1/provision` with `{}`. Repeating it reuses the
+connection/client/draft and never publishes an image, enables a stage, changes
+the flow graph or consumes queued items. Existing custom Document Creation code
+is rejected rather than overwritten. Review the new draft, build/test it using
+disposable input, and obtain specific approval before publishing/processing any
+live mailbox queue. Tests with this connection create real documents in the
+selected environment; do not use the live profile for fixture tests.
+
+Client approval uses the normal Access request/approval/claim lifecycle and
+90-day expiry. The general-service bearer is discarded inside the control plane,
+not persisted in documents or supplied to desktop/container code. The non-secret
+client ID lives in the Connection. Settings > Access remains authoritative for
+revocation and grants. Explicit **Approve 90-day renewal** (or provisioning with
+`{"renew":true}`) renews the same expired identity with owner approval; it refuses
+revoked or altered grants, and never broadens them. A revoked client requires
+explicit access/configuration repair, not automatic replacement.
+
+For each claimed flow/test job, the trusted native dispatcher requests a short
+lived capability via owner-only `POST /runner-connections/v1/issue`. Containers
+receive it on stdin, outside their image, arguments and logs. The runtime turns
+the named parameter into `create({kind,sourceId,spec})`, `read(id)` and
+`update({id,expectedResourceVersion,spec})`, plus `inboxId` and `topicTypeId`.
+These methods use only `POST /runner-connections/v1`, never general MCP.
+The context IDs are optional conveniences: an explicitly saved/captured stage's
+live TopicType and the unique open Inbox. No Email TopicType is selected
+automatically; without a stored type, `topicTypeId` is absent. Manually bound
+runners can read/update Content and create non-Topic Content without any
+TopicTypes; only Document Creation is bound automatically.
+These IDs do not override an author's chosen TopicType or placement in new jobs.
+Saved stage TopicType metadata remains readable for existing creation code.
+Every Topic create call must explicitly supply `spec.topicType` as a live
+TopicType document UUID, including retries with an existing creation receipt.
+Missing, null, empty, malformed, deleted or wrong-kind IDs fail with HTTP 400
+before any document or receipt is written. There is no fallback to a stage hint,
+Email or the generic Topic default. Existing creation code that explicitly
+passes the saved `connection.topicTypeId` remains supported. Partial Topic
+updates retain the existing type, and ordinary MCP/UI Topic defaults are
+unchanged.
+Requests use `{jobId,request}` with the bound job ID, without request numbering.
+The optional deprecated `sequence` field (a nonnegative integer) is accepted and
+ignored for immutable published runner images; new runtime wrappers omit it.
+Authorized reads may repeat, and invalid operations do not invalidate later
+valid calls. Wrong jobs, unbound runners, expired leases and
+revoked/expired/changed client grants still fail visibly. The capability is not
+an instance/MCP credential. Domain schemas, Topic references, Content permissions
+and update CAS via `expectedResourceVersion` remain enforced by the control
+plane, the only SQLite owner; repeating an update with a stale revision conflicts.
+
+Creation uses the captured source identity and existing
+`wm.flowReceipt = flowId:stageId:sourceId` labels, so retry after an uncertain
+completion reuses the same Topic, including older receipts. Deleted receipts
+fail instead of recreating content. No new receipt table is needed. New saved
+creation runners may mark `documentCreation:"connection"`; completion checks
+their forwarded Topic and does not create it again. Ordinary pass/drop runners
+need neither a WM connection nor a Topic receipt. New jobs never create Topics
+implicitly, even when old stage TopicType metadata is present in an API-authored Flow.
+The one-time `explicit-topic-output-v1` upgrade captures only already-pending
+queued/running/quarantined jobs that depended on implicit creation. Their internal
+job eligibility, stage settings/routing and available Runner version/image are
+retained across reopen and retry; an unstarted job without a published version
+retains its stage and selects a version when one is published. This eligibility
+is not inherited by downstream or newly enqueued jobs, nor by saved Runners.
+Pending captured executions also protect their Runner/Connection/TopicType
+references from deletion until those jobs finish, including non-legacy jobs.
+Historical definitions, hashes, images and
+bindings are not rewritten. Flow checkpoints and acceptance receipts are separate
+and unchanged.
+
+Stages may declare `settings.outputProjection` without editing, rebuilding or
+publishing Runner source. Its `fields` array contains `{field:"name"}` entries
+for required top-level output fields, or `{field:"name",optional:true}` to omit
+an absent field. An optional `reference:{kind:"Topic",idField:"topicId"}` declares
+a required projected document UUID of a registered Content kind. Missing fields,
+invalid/deleted/wrong-kind references and removal of an existing `sourceId` or
+`topicId` fail completion visibly. Unconfigured stages retain their full output.
+Projection applies only after creation/output validation; it never trims creation
+input or stored Markdown. Claimed jobs use their captured stage metadata, not later
+edits. Existing queued payloads and historical outputs are not rewritten.
+
+For lookup-only creation handoffs, project `topicId` (the primary Working Memory
+UUID), `sourceId` (the stable routing/receipt key), `title`, `messageId` (the
+provider's message ID), and optional `internalDate` (email receipt time in epoch
+milliseconds). Consumers must read full details from Working Memory by ID.
+This field choice is authored stage configuration, not platform/email logic.
+The stage queue's **Completed** tab includes completed rows without changing
+Processing/Duplicates counts or pagination. A uniquely resolved live document
+reference makes the actual title a native Working Memory link; a separate
+inspection control preserves queue details. Old producer rows resolve existing
+`wm.flowReceipt`/`wm.runnerReceipt` labels, while successor rows can resolve
+`topicId`; captured reference declarations can also resolve IDs already present
+in an item's payload. No new output/receipt state or backfill is stored. Queue
+resolution reads titles in a batch, never full document bodies.
+Missing, deleted, invalid or ambiguous references remain ordinary inspectable
+items. Links resolve in the selected environment: Topic titles open the Topic
+editor with its usual tab identity; other document kinds keep generic document
+routing.
+
+The native connection currently supports local loopback environments through
+`host.docker.internal` (Linux uses `host-gateway` and requires a reachable host
+listener). Non-local environments fail explicitly rather than forwarding an
+owner credential. This is capability isolation, **not outbound-network
+isolation**: Gmail and ordinary runner code retain their existing network access.
+The broker capabilities are memory-only and become invalid on server restart.
+
+Platform startup and discovery do not install an email application: they create
+no Email TopicType, Gmail flow, email runners or Gmail connection. **Add Flow**
+explicitly creates a disabled generic flow with one pass-through runner.
+Existing configuration, credentials, publication and operational history remain
+intact; legacy imports and upgrades still run.
+
+The existing **Gmail to Working Memory** example uses:
+list messages → deduplication → read email → junk filter → document creation →
+triage. Listing emits each email's Subject title and connection-scoped ID before
+any body read; a separate runner fetches its
+headers/body so failures and retries are isolated per message. The initial
+query is `in:inbox`, with a 14-day lookback, batch size 10, and ingest timer **0/off**.
+Zero never schedules work, even if an old enabled flag remains set; **Run once**
+is still explicit. A nonzero interval must be at least 60 seconds. Triage is
+an editable pass-through placeholder, not an automatic topic lifecycle action.
+The **Email** TopicType stores headers followed by the message body. Text body
+parts stored as Gmail attachments are fetched; binary attachments are not
+imported. Source identity includes the connection ID; use a separate connection
+for each Gmail account.
+
+The indexed List Messages runner reads subject/internal-date metadata in bounded
+pages and captures an absolute scan window. Pages continue durably in the ingest
+queue; no partial page is treated as the oldest batch. After the whole matching
+window has been indexed, the control plane selects the oldest eligible messages
+by Gmail `internalDate`, then stable source ID. Message titles are included in
+the payload handed downstream, including enrichment of already-waiting IDs.
+With source-ID deduplication enabled, existing receipt IDs are authoritative for
+"already ingested": acceptance means durably queued downstream, not successful
+Topic creation. Failed reads remain in that stage for explicit retry.
+
+The Gmail example deduplicates stable source IDs before Read Email. A stage's
+**Deduplicate source IDs** setting uses durable, flow/stage-scoped receipts, not
+body hashes. When either side of a handoff enables this setting, repeated IDs
+leave processing and remain in the stage's named
+**Duplicates** dead-letter queue, with title, ID, run context and original-item
+reference when available. Indexed scans retain one duplicate record per ID per
+batch, including repeats across pages. Intentional duplicates do not generate
+automatic Inbox bugs and cannot be retried as processing failures.
+
+When neither side enables **Deduplicate source IDs**, repeated IDs from new
+executions or later scans reach the runner normally, including changed payloads.
+Indexed scans still retain one entry per source ID within each scan, but receipts
+from earlier scans do not exclude that ID from selection. Changing the checkbox
+does not clear receipts, replay historical Duplicates, backfill or process queues.
+Receipt history is retained even when filtering is off. Working Memory connection
+Topic creation receipts and their idempotency are unchanged; use an explicit
+Working Memory Update to modify an existing Topic.
+
+The selected handoff, receipts and last-accepted checkpoint commit together.
+The ingest settings show the unique accepted source-ID count and last source ID; empty polls preserve
+the pointer. It is not used as a date-only high-water filter, so a later scan can
+find backdated or newly eligible messages, filtering accepted IDs only when
+source-ID deduplication is enabled. Execution lease validation and the atomic
+terminal-state commit prevent the same job from handing off twice, independently
+of this checkbox; committed jobs cannot be retried. Scan/page replay safeguards,
+captured windows, checkpoints and batch limits also remain in effect.
+Gmail page tokens are only per-scan navigation. A confirmed expired token causes
+a bounded restart of the same captured window; repeated instability quarantines
+the scan. No Gmail read/unread flags or labels are changed. This reconciliation
+does not assume Gmail provides a transactional snapshot while a mailbox changes.
+
+Upgrades prepare a new indexed starter draft without replacing the published
+runner. Build and publish that draft to activate the new behavior; testing is optional. A test
+returns metadata in `indexPage.entries`; use Process on the ingest stage to run
+the resumable scan and emit the oldest batch into Read Email. Large inbox windows
+can require multiple executions before the first oldest-first batch is ready.
+The older IDs-only listing template also receives a title-capable unpublished
+draft when no newer/custom draft exists. Published sources, existing graph order,
+custom settings and in-flight items are not rewritten by this change. An existing
+flow still needs the appropriate draft built/published and an explicitly authored
+Deduplication-before-Read graph change to activate these improvements.
+
+For an approved existing Gmail flow, owner-only `POST /flows/v1` supports
+`{ "action": "gmail-activation-inspect", "flowId": "<uuid>" }`. Its
+`gmailActivation.stages` classifies each stored runner version, reports its
+definition-hash integrity, image, published version and runner revision.
+`indexed-subject-list` proves an exact built-in Subject-metadata/oldest-index
+template; `custom` is not automatically rewritten or accepted.
+
+After pausing and draining the target flow, stage the reviewed listing image
+using the existing runner-image operation. Then submit `gmail-activate` with
+`flowId`, current flow `revision`, `listStageId`, `readStageId`, `dedupStageId`,
+`listing: { runnerRevision, version, hash, image }`, and
+`read` / `dedup: { version, hash }` for their existing published versions.
+Activation atomically publishes only that listing version, moves the existing
+pass-through Dedup stage before Read, enables its source-ID deduplication, and
+copies old Read acceptance receipts into the new Dedup boundary without removing
+either receipt set. Checkpoint identity/window/last-source fields are retained;
+its accepted count reflects the union. Historical IDs therefore do not consume
+new oldest-first batches, and account namespaces are not translated or merged.
+
+Existing Read jobs retain their IDs and proceed directly downstream. Already-read
+legacy Dedup jobs retain their old downstream handoff using existing execution
+snapshots, including retry; captured index continuations retain their scan,
+version and job identity but hand off to the new Dedup boundary.
+Later metadata pages still enrich waiting Read titles without fetching bodies;
+duplicate inspection can reference those original Read jobs.
+Other stages, settings, switches, images, history and queue admission resources
+are preserved.
+Activation leaves the flow paused, rejects executing items/tests, stale revisions,
+unstaged images, changed account bindings, custom code/routes and unsafe shared
+listing publication. An immediate repeat against the same activated state is a
+no-op. No startup migration, global queue pause or new migration-state table is
+introduced; pause/drain, backup, image building, deployment and restoring the
+original flow switch remain explicit operator actions.
+
+Gmail connections and runner bindings are configured explicitly. Connection
+listing, dispatcher startup and generic runner reads/builds do not provision
+Gmail or alter saved runner versions. Approving a Working Memory connection on
+an empty platform does not install the Gmail example.
+
+Open **Connections → Gmail → Import Google client JSON** and select the downloaded
+Google **Desktop app** OAuth configuration. The native picker validates the file;
+the client secret is stored encrypted and never returned to the renderer or
+control plane. Then click **Connect Gmail** for browser PKCE consent.
+The provider may require adding the account as an OAuth test user.
+The starter requests `gmail.modify` for future inbox-cleanup functionality, but
+the current ingestion code only reads mail. Adding a scope in Google Cloud does
+not grant it: the runtime OAuth request and user consent are also required.
+Other connection scopes remain explicitly editable.
+Build and publish the runners (optionally testing first), then use **Run once**. Scheduling stays off until you
+explicitly save a nonzero timer.
+No live account or credentials are bundled and no mail is marked, moved, sent or
+deleted.
+
+Connections support configurable HTTPS authorization/token endpoints and scopes
+for OAuth authorization-code providers supporting PKCE and a loopback redirect.
+Native OS encryption is required; there is no plaintext fallback. Credentials
+are scoped to the selected WM origin and stored outside the repository. Only a
+short-lived access token (for example `gmail.accessToken`) is injected through
+the configured named parameter over container stdin; refresh
+tokens and client secrets never enter images, container arguments, flow
+definitions or persistent execution inputs. Disconnect removes the local
+credential but retains the connection definition and queue identity; revoke
+provider-side consent separately when needed.
+
+Flow, Runner and Connection are registered Working Memory document kinds on
+the standard `metadata` / `spec` / `status` envelope, stored canonically in
+`resources`. Flow desired topology/settings live in `spec.definition`; Runner
+desired definition/publication live in `spec`, with immutable saved versions and
+build/test observations in `status.versions`. Connection non-secret OAuth and
+queue configuration live in `spec`, and observed authentication in `status`.
+Each kind has `ws-<kind>-create/read/update/delete` MCP tools; generic document
+CRUD uses the same Store validation, reference guards and `resourceVersion` CAS.
+Configuration CRUD and discovery honor each client's approved Settings
+permissions, including generic document APIs. Missing CRUD permissions use the
+normal owner-approval request; approvals and revocations take effect on existing
+MCP sessions. Operational orchestration (`ws-flow-operation`), legacy Connection
+imports and native authentication-state updates remain owner-only.
+
+The desktop uses the shared typed MCP/document client for configuration.
+Connection editors read public account fields, queue settings and the save CAS
+revision from one canonical envelope through trusted native IPC. Separate runtime
+refreshes update queue entries and runner hints, never the editable settings or
+their revision; concurrent edits make stale saves conflict without clearing credentials.
+Disconnect and **Approve 90-day renewal** save any unsaved settings first and
+refresh canonical settings and revision after the authentication change. A failed
+settings save aborts the action, leaving the draft and error visible.
+Connection actions wait for any in-flight poll before writing, then await a fresh
+canonical settings/revision read before reporting success. Failed reads remain
+visible; a failed post-save refresh retains the draft without bypassing CAS.
+Generic document opens and live refreshes select the native Flow, Runner and
+Connection views; switching tabs does not replace them with JSON. Previously
+saved generic platform-tab identities restore to their native views with
+selection and pins retained.
+Native browser OAuth, the credential vault and container execution remain local
+capabilities; credentials never enter Connection documents or read responses.
+The named `flow-documents` resource upgrade imports legacy configuration with
+stable IDs without changing publication, graph settings or operational receipts,
+queues and ingest checkpoints. Legacy configuration rows become inert import
+sources. Local Connection JSON is imported idempotently through
+`ws-connection-import`, then retained untouched; subsequent edits use the API.
+Malformed/conflicting imports fail visibly rather than reset configuration.
+Unused configuration can be soft-deleted; all saved Flow/Runner references
+(including historical runner versions) and pending work protect referenced
+documents from deletion. Deleting the last Flow does not recreate starter
+configuration on the next snapshot.
+The Flow page's top header has an icon-only **Delete Flow** action. A native
+confirmation defaults to Cancel; deletion uses the loaded revision and refuses
+unfinished work rather than cancelling it. Successful deletion closes the page
+and refreshes the catalog, retaining runners, connections and history.
+
+### Legacy approved Node.js host scripts
+
+The following describes the legacy broker retained for existing clients, not
+the new Runners UI. The new platform never dispatches its tasks on the host.
 
 The desktop now supports a generic **register -> approve -> request -> run**
 workflow on macOS and Linux, separate from the unfinished Windows/Thrive
@@ -2565,7 +3101,7 @@ The owner-only `GET /identity/v1/diagnostics` API retains HTTP transactions per 
 caller categories (owner, approved client ID, unauthenticated), normalized
 routes, status codes, request durations, V8 heap/RSS, event-loop delay and
 active request/session counts for compatibility and incident evidence. Telemetry
-navigation now opens Observability; **Settings > Diagnostics** retains only Queue
+navigation now opens Observability; **Settings > Diagnostics** retains Queue
 settings, Automatic incident reports and Embeddings controls/troubleshooting.
 Older backends show an explicit upgrade message.
 Health and MCP advertise the package release version. Health also returns a
@@ -2609,6 +3145,21 @@ Changing the timeout affects new arrivals only. New-session admission retains
 its separate 60% heap cutoff; raising dispatch limits does not change that policy.
 Settings are owner-only, validate the backend boot identity and previous settings,
 and reject stale saves rather than overwriting newer configuration.
+
+A dedicated instance-wide 10-second runtime-lease maintenance timer
+removes expired, terminal, missing and stale execution leases independently of
+the diagnostics sampler. Issuance does not scan or prune: the hard cap still applies
+between ticks. Cleanup changes only the in-memory capability map; it does not
+cancel jobs or change queues, documents, client grants or request authorization.
+Private diagnostic count history is sampled separately on the existing 10-second diagnostics loop,
+before its Observability gate, even with Observability off and no desktop
+open, bounded to 180 samples (30 minutes), and reset on backend restart.
+The owner-only diagnostics API exposes only counts, limits, timestamps, boot IDs
+and a safe maintenance-error status for these leases, never credentials, tokens,
+grants, payloads or Runner source. This health/testing data is optional for older
+backend compatibility; the requested chart lives in the managed OpenObserve
+dashboard described above, not Settings > Diagnostics.
+
 ### Retained legacy telemetry and compatibility
 
 The backend retains its bounded diagnostic contracts for incident evidence and

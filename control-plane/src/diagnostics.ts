@@ -3,7 +3,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { monitorEventLoopDelay, PerformanceObserver } from 'node:perf_hooks';
 import { getHeapStatistics } from 'node:v8';
-import type { InstanceDiagnostics } from './diagnosticContract.js';
+import type { InstanceDiagnostics, FlowRuntimeLeases } from './diagnosticContract.js';
+import type { RunnerConnections } from './runnerConnections.js';
 import { DOCUMENT_CHANGE_POLL_TIMEOUT_MS } from './documentChangeFeed.js';
 import type { ToolQueue } from './toolQueue.js';
 import type { Observability } from './observability.js';
@@ -35,9 +36,11 @@ export class HttpDiagnostics {
   private gcDurationMs = 0;
   private lastCpu = process.cpuUsage();
   private lastCpuAt = performance.now();
+  private readonly leaseHistory: FlowRuntimeLeases['history'] = [];
 
   constructor(private readonly db: DatabaseSync, private readonly version: string, private readonly clock = Date.now,
-    private readonly queue?: ToolQueue, private readonly observability?: Observability) {
+    private readonly queue?: ToolQueue, private readonly observability?: Observability,
+    private readonly runnerConnections?: Pick<RunnerConnections, 'snapshot'>) {
     this.bootId = observability?.bootId ?? randomUUID();
     this.startedAt = clock();
     db.exec(`
@@ -55,7 +58,10 @@ export class HttpDiagnostics {
       for (const entry of list.getEntries()) { this.gcCount += 1; this.gcDurationMs += entry.duration; }
     });
     this.syncEnabled();
+    this.sampleLeases();
     this.timer = setInterval(() => {
+      try { this.sampleLeases(); }
+      catch (error) { console.error('[diagnostics] Runtime lease sampling failed:', error); }
       try {
         this.syncEnabled();
         if (!this.observability?.enabled) { this.lag.reset(); return; }
@@ -128,6 +134,7 @@ export class HttpDiagnostics {
     if (!this.observability?.enabled) return;
     const memory = process.memoryUsage(), cpu = process.cpuUsage(), now = performance.now();
     const queue = this.queue?.state();
+    const leases = this.runnerConnections?.snapshot();
     const sample = {
       at: this.clock(), bootId: this.bootId, heapUsedBytes: memory.heapUsed,
       heapLimitBytes: getHeapStatistics().heap_size_limit, rssBytes: memory.rss,
@@ -141,6 +148,7 @@ export class HttpDiagnostics {
       requestsByTool: queue?.requestsByTool,
       timingsByTool: queue?.timingsByTool,
       queueDrops: queue?.queueDrops,
+      flowRuntimeLeases: leases ? { count: leases.count, limit: leases.limit } : undefined,
       operations: queue?.items.slice(0, 8) ?? [],
     };
     this.observability.runtime(sample);
@@ -152,6 +160,13 @@ export class HttpDiagnostics {
     return this.observability?.enabled ? this.observability.history(limit) : [];
   }
 
+  private sampleLeases(): void {
+    if (!this.runnerConnections) return;
+    const { count, limit } = this.runnerConnections.snapshot();
+    this.leaseHistory.push({ at: this.clock(), bootId: this.bootId, count, limit });
+    if (this.leaseHistory.length > 180) this.leaseHistory.shift();
+  }
+
   snapshot(activeSessions: number): InstanceDiagnostics {
     const memory = process.memoryUsage(), limit = getHeapStatistics().heap_size_limit;
     return {
@@ -161,6 +176,8 @@ export class HttpDiagnostics {
         admissionBlocked: memory.heapUsed >= limit * 0.6 },
       ...(this.observability?.enabled ? this.observability.httpSnapshot() : { minutes: [], callers: [], events: [] }),
       samples: this.history(),
+      flowRuntimeLeases: this.runnerConnections ? { ...this.runnerConnections.snapshot(),
+        history: this.leaseHistory.map(sample => ({ ...sample })) } : undefined,
       workQueue: this.queue ? { ...this.queue.state(), events: this.queue.events().slice(0, 5) } : undefined,
     };
   }

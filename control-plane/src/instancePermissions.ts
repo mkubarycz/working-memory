@@ -36,7 +36,7 @@ export function permits(permissions: InstancePermissions, category: PermissionCa
 }
 
 export function documentPermissionCategory(kind: string): 'content' | 'settings' | null {
-  if (['Config', 'TopicType', 'Agent', 'ContainerClaim'].includes(kind)) return 'settings';
+  if (['Config', 'TopicType', 'Agent', 'ContainerClaim', 'Flow', 'Runner', 'Connection'].includes(kind)) return 'settings';
   if (['Topic', 'Workstream', 'Alert', 'AgentMessage', 'CommandJournal'].includes(kind)) return 'content';
   return null;
 }

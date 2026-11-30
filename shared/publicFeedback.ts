@@ -80,7 +80,7 @@ export async function uploadPublicFeedback(
   payload: { envelope: string; url: string; deviceId?: string; deviceToken?: string },
   fetcher: typeof fetch = fetch,
 ): Promise<void> {
-  if (!payload.deviceId || !payload.deviceToken) throw new Error('Connect this computer in Settings > Feedback and ask the owner to approve it.');
+  if (!payload.deviceId || !payload.deviceToken) throw new Error('Feedback device credentials are missing; retry report preparation.');
   const url = new URL(payload.url);
   if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash) throw new Error('Invalid Feedback upload URL.');
   let response: Response;
@@ -101,6 +101,6 @@ export async function uploadPublicFeedback(
     }
     return;
   }
-  if (response.status === 401 || response.status === 403) throw new Error('Feedback device is unapproved or revoked. Open Settings > Feedback to connect this computer.');
+  if (response.status === 401 || response.status === 403) throw new Error('Feedback credentials are invalid, expired or revoked. Check Settings > Feedback. This report retains its original upload identity; it was not resubmitted with new credentials.');
   throw new Error(`Feedback upload failed (HTTP ${response.status}). ${response.status === 429 ? 'Upload limit reached; wait before retrying.' : 'Retry the same report; nothing is confirmed queued.'}`);
 }

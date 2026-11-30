@@ -234,23 +234,4 @@
     border-radius: 4px; overflow-wrap: anywhere; }
   .report-bug-link { border: none; padding: 0; color: inherit; background: transparent; cursor: pointer;
     text-decoration: underline; font: inherit; white-space: nowrap; }
-  .feature-switch {
-    appearance: none; box-sizing: border-box; display: inline-block; vertical-align: middle;
-    width: 40px; height: 24px; padding: 0; margin: 0;
-    border: 1px solid transparent; border-radius: 999px; background: #8f8992;
-    position: relative; cursor: pointer; transition: background-color 140ms ease;
-  }
-  .feature-switch::before {
-    content: ''; position: absolute; top: 2px; left: 2px; width: 18px; height: 18px;
-    border-radius: 50%; background: #fff; box-shadow: 0 1px 2px #0003;
-    transition: transform 140ms ease;
-  }
-  .feature-switch:checked { background: var(--desktop-accent-strong, #bd1f66); }
-  .feature-switch:checked::before { transform: translateX(16px); }
-  .feature-switch:focus { box-shadow: none; }
-  .feature-switch:focus-visible { outline: 2px solid var(--vscode-focusBorder, #bd1f66); outline-offset: 3px; }
-  .feature-switch:disabled { opacity: 0.5; cursor: default; }
-  @media (prefers-reduced-motion: reduce) {
-    .feature-switch, .feature-switch::before { transition: none; }
-  }
 </style>

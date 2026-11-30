@@ -87,7 +87,7 @@ function entityForTool(
   tool: CommandJournalToolEventSummary,
   refs: CommandJournalEntityRef[],
 ): ChatToolRow['entity'] {
-  const family = tool.toolName.startsWith('desktop-host-task-') ? 'hosttask' : tool.toolName.startsWith('ws-agent-message-')
+  const family = tool.toolName.startsWith('desktop-host-task-') || tool.toolName.startsWith('desktop-runner-') ? 'hosttask' : tool.toolName.startsWith('ws-agent-message-')
     ? 'agentmessage' : tool.toolName.match(/^ws-([a-z]+)-/)?.[1];
   if (!family) return undefined;
   const ref = refs.find((candidate) => candidate.kind.toLowerCase().replaceAll('-', '') === family);

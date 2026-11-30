@@ -27,6 +27,8 @@ import { migrateResourceIds } from './resourceIdMigration.js';
 import { ensureDocumentSearch, registerDocumentSearchFunctions } from './documentSearch.js';
 import { ensureTopicEmbeddingSchema } from './topicEmbeddings.js';
 import { migrateLegacyAnalytics } from './legacyAnalyticsMigration.js';
+import { stringArray } from './kinds/topic/topic.js';
+import { isFlowKind, prepareFlowDocument, guardFlowDeletion, migrateFlowDocuments, reconcileFlowDocumentWrite } from './flowDocuments.js';
 export interface DocumentChange {
   id: string;
   kind: string;
@@ -51,6 +53,8 @@ export interface DocumentEnvelope {
 
 export interface CreateDocumentInput {
   kind: string;
+  /** Internal stable-ID import/controller path; not exposed by generic MCP create. */
+  id?: string;
   labels?: Record<string, string>;
   spec?: Record<string, unknown>;
   /** Optional initial status (controller-owned). Defaults to `{}`. */
@@ -85,6 +89,8 @@ export interface GetDocumentInput {
 
 export interface UpdateDocumentInput {
   id: string;
+  /** Internal reviewed Gmail receipt/routing migration, never an authored CRUD option. */
+  reviewedFlowTopologyMigration?: boolean;
   /** The resource_version the caller believes is current (CAS guard). */
   expectedResourceVersion: number;
   /**
@@ -170,6 +176,8 @@ export class NotFoundError extends Error {
 export interface Store {
   getResourceVersion(): number;
   onDocumentsChanged(listener: (changes: DocumentChange[]) => void): () => void;
+  /** Run synchronous writes atomically; nested calls use savepoints. Notify only after the outer commit. */
+  transaction<T>(action: () => T): T;
   /**
    * Soft-delete a document by stamping `deleted_at` (bumps the global
    * `resource_version`). **Kind-agnostic** — no kind lookup / spec validation,
@@ -367,6 +375,7 @@ export function openStore(dbFilePath: string): Store {
     migrateAgentMessages(db);
     migrateResourceIds(db);
     migrateLegacyAnalytics(db);
+    migrateFlowDocuments(db);
     ensureHostTaskSchema(db);
     ensureDocumentSearch(db);
     ensureTopicEmbeddingSchema(db);
@@ -474,6 +483,56 @@ export function openStore(dbFilePath: string): Store {
   }
 
   const changeListeners = new Set<(changes: DocumentChange[]) => void>();
+  const transactionChanges: DocumentChange[][] = [];
+  const committedChanges: DocumentChange[][] = [];
+  let notifying = false;
+
+  function publishChanges(changes: DocumentChange[]): void {
+    if (!changes.length) return;
+    committedChanges.push(changes.sort((a, b) => a.resourceVersion - b.resourceVersion));
+    if (notifying) return;
+    notifying = true;
+    try {
+      // A listener can write again; finish delivering this commit before the next one.
+      while (committedChanges.length) {
+        const batch = committedChanges.shift()!;
+        for (const listener of changeListeners) {
+          try {
+            listener(batch);
+          } catch (error) {
+            console.error('[store] Document-change listener failed after commit:', error);
+          }
+        }
+      }
+    } finally {
+      notifying = false;
+    }
+  }
+
+  function transaction<T>(action: () => T): T {
+    const parent = transactionChanges.at(-1);
+    if (!parent && db.isTransaction) {
+      throw new Error('Document-writing transactions must use Store.transaction().');
+    }
+    const savepoint = `store_transaction_${transactionChanges.length}`;
+    db.exec(parent ? `SAVEPOINT ${savepoint}` : 'BEGIN IMMEDIATE');
+    const changes: DocumentChange[] = [];
+    transactionChanges.push(changes);
+    let result: T;
+    try {
+      result = action();
+      db.exec(parent ? `RELEASE ${savepoint}` : 'COMMIT');
+    } catch (error) {
+      db.exec(parent ? `ROLLBACK TO ${savepoint}; RELEASE ${savepoint}` : 'ROLLBACK');
+      throw error;
+    } finally {
+      transactionChanges.pop();
+    }
+    if (parent) parent.push(...changes);
+    else publishChanges(changes);
+    return result;
+  }
+
   function notifyDocumentsChanged(documents: DocumentEnvelope[]): void {
     if (!documents.length) return;
     const changes = documents.map(({ kind, metadata }): DocumentChange => ({
@@ -482,13 +541,7 @@ export function openStore(dbFilePath: string): Store {
       resourceVersion: metadata.resourceVersion,
       deleted: metadata.deletedAt !== null,
     }));
-    for (const listener of changeListeners) {
-      try {
-        listener(changes);
-      } catch (error) {
-        console.error('[store] Document-change listener failed after commit:', error);
-      }
-    }
+    transactionChanges.at(-1)!.push(...changes);
   }
 
   function createAttachment(input: CreateAttachmentInput): Attachment {
@@ -518,6 +571,10 @@ export function openStore(dbFilePath: string): Store {
   }
 
   function createDocument(input: CreateDocumentInput): DocumentEnvelope {
+    if (isFlowKind(input.kind)) {
+      input = { ...input, ...prepareFlowDocument(db, input.kind, input.spec ?? {}, input.status) };
+    }
+    if (input.id !== undefined && !isFlowKind(input.kind)) throw new Error('Stable-ID creation is reserved for flow configuration imports.');
     if (input.kind === 'Workstream' && input.spec?.title === 'Inbox' && input.spec.pinned === false) {
       throw new Error('Inbox is always pinned.');
     }
@@ -525,11 +582,9 @@ export function openStore(dbFilePath: string): Store {
     if (legacyInput) {
       const source = input.spec ?? {};
       if (source.agent_id === undefined) {
-        db.exec('BEGIN IMMEDIATE');
-        let created: boolean;
-        try { created = ensureSystemImportAgent(db); db.exec('COMMIT'); }
-        catch (error) { db.exec('ROLLBACK'); throw error; }
-        if (created) notifyDocumentsChanged([getDocument({ id: SYSTEM_IMPORT_AGENT_ID })!]);
+        transaction(() => {
+          if (ensureSystemImportAgent(db)) notifyDocumentsChanged([getDocument({ id: SYSTEM_IMPORT_AGENT_ID })!]);
+        });
       }
       input = {
         ...input, kind: AGENT_MESSAGE_KIND,
@@ -568,7 +623,7 @@ export function openStore(dbFilePath: string): Store {
       }
     }
     const now = nowSeconds();
-    const id = randomUUID();
+    const id = input.id ?? randomUUID();
     const labels = input.labels ?? {};
     const spec = input.spec ?? {};
     const status = input.status ?? {};
@@ -576,18 +631,14 @@ export function openStore(dbFilePath: string): Store {
     const specJson = JSON.stringify(spec);
     const statusJson = JSON.stringify(status);
 
-    // BEGIN IMMEDIATE so the version bump + insert are one atomic unit and take
-    // the write lock up front (single-writer model).
-    db.exec('BEGIN IMMEDIATE');
-    let resourceVersion: number;
-    try {
+    return transaction(() => {
       db.prepare(
         "UPDATE store_meta SET value = value + 1 WHERE key = 'resource_version'",
       ).run();
       const counter = db
         .prepare("SELECT value FROM store_meta WHERE key = 'resource_version'")
         .get() as unknown as { value: number } | undefined;
-      resourceVersion = counter?.value ?? 0;
+      const resourceVersion = counter?.value ?? 0;
 
       db.prepare(
         `INSERT INTO resources
@@ -596,27 +647,22 @@ export function openStore(dbFilePath: string): Store {
       ).run(id, input.kind, labelsJson, specJson, statusJson,
         input.kind === AGENT_KIND ? normalizeAgentName(String(spec.name)) : null, now, now, resourceVersion);
 
-      db.exec('COMMIT');
-    } catch (err) {
-      db.exec('ROLLBACK');
-      throw err;
-    }
-
-    const document: DocumentEnvelope = {
-      kind: input.kind,
-      metadata: {
-        id,
-        labels: labels as Record<string, string>,
-        createdAt: now,
-        updatedAt: now,
-        deletedAt: null,
-        resourceVersion,
-      },
-      spec,
-      status,
-    };
-    notifyDocumentsChanged([document]);
-    return document;
+      const document: DocumentEnvelope = {
+        kind: input.kind,
+        metadata: {
+          id,
+          labels: labels as Record<string, string>,
+          createdAt: now,
+          updatedAt: now,
+          deletedAt: null,
+          resourceVersion,
+        },
+        spec,
+        status,
+      };
+      notifyDocumentsChanged([document]);
+      return document;
+    });
   }
 
   const metadataColumns = "id, kind, labels, status, agent_name_key, created_at, updated_at, deleted_at, resource_version, json_remove(spec, '$.body') AS spec";
@@ -672,8 +718,34 @@ export function openStore(dbFilePath: string): Store {
     return row ? rowToEnvelope(row) : null;
   }
 
+  function normalizeTopicAssignment(existing: DocumentEnvelope | null, spec: Record<string, unknown>): Record<string, unknown> {
+    if (existing?.kind !== 'Topic') return spec;
+    const previous = new Set(stringArray(existing.spec.workstreams));
+    const requested = stringArray(spec.workstreams);
+    if (!requested.some(id => !previous.has(id))) return spec;
+    // A new assignment consumes prior backlog memberships, not ordinary memberships
+    // or newly selected backlogs. Unrelated edits must not reorganize existing topics.
+    const workstreams = requested.filter(id => {
+      if (!previous.has(id)) return true;
+      const workstream = getDocument({ id, kind: 'Workstream', omitBody: true });
+      return workstream?.spec.title !== 'Inbox' && workstream?.spec.pinned !== true;
+    });
+    if (workstreams.length === requested.length) return spec;
+    return {
+      ...spec,
+      workstreams,
+      ...(Array.isArray(spec.focusedWorkstreams) ? {
+        focusedWorkstreams: stringArray(spec.focusedWorkstreams).filter(id => workstreams.includes(id)),
+      } : {}),
+    };
+  }
+
   function updateDocument(input: UpdateDocumentInput, validatePreconditions?: () => void): DocumentEnvelope {
     const existing = getDocument({ id: input.id });
+    if (existing && isFlowKind(existing.kind)) {
+      input = { ...input, ...prepareFlowDocument(db, existing.kind, input.spec, input.status, existing, input.reviewedFlowTopologyMigration) };
+    }
+    input = { ...input, spec: normalizeTopicAssignment(existing, input.spec) };
     if (existing?.kind === 'Workstream' && existing.spec.title === 'Inbox') {
       if (input.spec.title !== 'Inbox') throw new Error('The Inbox workstream cannot be renamed.');
     }
@@ -693,10 +765,7 @@ export function openStore(dbFilePath: string): Store {
     const hasStatus = input.status !== undefined;
     const hasLabels = input.labels !== undefined;
 
-    // BEGIN IMMEDIATE so the version bump + conditional update are one atomic
-    // unit under the write lock (single-writer model).
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return transaction(() => {
       validatePreconditions?.();
       db.prepare(
         "UPDATE store_meta SET value = value + 1 WHERE key = 'resource_version'",
@@ -736,7 +805,6 @@ export function openStore(dbFilePath: string): Store {
         const live = db
           .prepare('SELECT resource_version FROM resources WHERE id = ? AND deleted_at IS NULL')
           .get(input.id) as unknown as { resource_version: number } | undefined;
-        db.exec('ROLLBACK');
         if (!live) {
           throw new NotFoundError(input.id);
         }
@@ -746,17 +814,11 @@ export function openStore(dbFilePath: string): Store {
       const updated = db
         .prepare('SELECT * FROM resources WHERE id = ?')
         .get(input.id) as unknown as ResourceRow;
-      db.exec('COMMIT');
+      const reconciled = reconcileFlowDocumentWrite(db, existing, rowToEnvelope(updated));
       const document = rowToEnvelope(updated);
-      notifyDocumentsChanged([document]);
+      notifyDocumentsChanged([document, ...reconciled.map(id => getDocument({ id })!)]);
       return document;
-    } catch (err) {
-      // ConflictError/NotFoundError already rolled back above; guard the rest.
-      if (!(err instanceof ConflictError) && !(err instanceof NotFoundError)) {
-        db.exec('ROLLBACK');
-      }
-      throw err;
-    }
+    });
   }
 
   function updateDocuments(inputs: UpdateDocumentInput[]): DocumentEnvelope[] {
@@ -764,11 +826,16 @@ export function openStore(dbFilePath: string): Store {
       throw new Error('Batch update contains duplicate document ids.');
     }
     const now = nowSeconds();
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return transaction(() => {
       const updated: DocumentEnvelope[] = [];
-      for (const input of inputs) {
+      const reconciledDocuments: DocumentEnvelope[] = [];
+      for (const requested of inputs) {
+        let input = requested;
         const document = getDocument({ id: input.id });
+        if (document && isFlowKind(document.kind)) {
+          input = { ...input, ...prepareFlowDocument(db, document.kind, input.spec, input.status, document) };
+        }
+        input = { ...input, spec: normalizeTopicAssignment(document, input.spec) };
         if (document?.kind === AGENT_KIND) input.spec = validateAgent(input.spec, input.id);
         if (document?.kind === AGENT_MESSAGE_KIND) {
           input.spec = validateMessage(input.spec, input.id);
@@ -810,31 +877,25 @@ export function openStore(dbFilePath: string): Store {
           throw new ConflictError(input.id, input.expectedResourceVersion, live.resource_version);
         }
         const row = db.prepare('SELECT * FROM resources WHERE id = ?').get(input.id) as unknown as ResourceRow;
+        const reconciled = reconcileFlowDocumentWrite(db, document, rowToEnvelope(row));
         updated.push(rowToEnvelope(row));
+        reconciledDocuments.push(...reconciled.map(id => getDocument({ id })!));
       }
-      db.exec('COMMIT');
-      notifyDocumentsChanged(updated);
+      notifyDocumentsChanged([...updated, ...reconciledDocuments]);
       return updated;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   function deleteDocument(input: DeleteDocumentInput): DocumentEnvelope {
     if (input.id === SYSTEM_IMPORT_AGENT_ID) throw new Error('The System Import agent cannot be deleted.');
     const target = getDocument({ id: input.id });
+    if (target) guardFlowDeletion(db, target);
     if (target?.kind === AGENT_MESSAGE_KIND) validateMessage(target.spec, input.id);
     guardMessageReferences(input.id);
     const now = nowSeconds();
     const hasExpected = input.expectedResourceVersion !== undefined;
 
-    // BEGIN IMMEDIATE so the version bump + conditional soft-delete are one
-    // atomic unit under the write lock (single-writer model). No kind lookup or
-    // spec validation here — delete is deliberately kind-agnostic so legacy /
-    // unregistered-kind documents remain deletable.
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return transaction(() => {
       db.prepare(
         "UPDATE store_meta SET value = value + 1 WHERE key = 'resource_version'",
       ).run();
@@ -864,7 +925,6 @@ export function openStore(dbFilePath: string): Store {
         const live = db
           .prepare('SELECT resource_version FROM resources WHERE id = ? AND deleted_at IS NULL')
           .get(input.id) as unknown as { resource_version: number } | undefined;
-        db.exec('ROLLBACK');
         if (!live) {
           throw new NotFoundError(input.id);
         }
@@ -878,29 +938,20 @@ export function openStore(dbFilePath: string): Store {
       const deleted = db
         .prepare('SELECT * FROM resources WHERE id = ?')
         .get(input.id) as unknown as ResourceRow;
-      db.exec('COMMIT');
       const document = rowToEnvelope(deleted);
       notifyDocumentsChanged([document]);
       return document;
-    } catch (err) {
-      // ConflictError/NotFoundError already rolled back above; guard the rest.
-      if (!(err instanceof ConflictError) && !(err instanceof NotFoundError)) {
-        db.exec('ROLLBACK');
-      }
-      throw err;
-    }
+    });
   }
 
   function restoreDocument(input: RestoreDocumentInput): DocumentEnvelope {
     const deleted = getDocument({ id: input.id, includeDeleted: true });
+    if (deleted && isFlowKind(deleted.kind)) prepareFlowDocument(db, deleted.kind, deleted.spec, deleted.status, deleted);
     if (deleted?.kind === AGENT_KIND) validateAgent(deleted.spec, input.id);
     const restoredSpec = deleted?.kind === AGENT_MESSAGE_KIND ? validateMessage(deleted.spec, input.id, true) : null;
     const now = nowSeconds();
 
-    // BEGIN IMMEDIATE so the version bump + conditional restore are one atomic
-    // unit under the write lock. Kind-agnostic, mirroring deleteDocument.
-    db.exec('BEGIN IMMEDIATE');
-    try {
+    return transaction(() => {
       db.prepare(
         "UPDATE store_meta SET value = value + 1 WHERE key = 'resource_version'",
       ).run();
@@ -925,7 +976,6 @@ export function openStore(dbFilePath: string): Store {
 
       if (Number(result.changes) === 0) {
         // No soft-deleted row for this id: unknown id or it's already live.
-        db.exec('ROLLBACK');
         throw new NotFoundError(input.id);
       }
 
@@ -934,16 +984,10 @@ export function openStore(dbFilePath: string): Store {
       const restored = db
         .prepare('SELECT * FROM resources WHERE id = ?')
         .get(input.id) as unknown as ResourceRow;
-      db.exec('COMMIT');
       const document = rowToEnvelope(restored);
       notifyDocumentsChanged([document]);
       return document;
-    } catch (err) {
-      if (!(err instanceof NotFoundError)) {
-        db.exec('ROLLBACK');
-      }
-      throw err;
-    }
+    });
   }
 
   return {
@@ -957,6 +1001,7 @@ export function openStore(dbFilePath: string): Store {
       changeListeners.add(listener);
       return () => { changeListeners.delete(listener); };
     },
+    transaction,
     createAttachment,
     getAttachment,
     createDocument,

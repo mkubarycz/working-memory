@@ -7,6 +7,23 @@ function invoke<T>(channel: string, ...args: unknown[]): Promise<T> {
 }
 
 const api: DesktopApi = {
+  flowOperation: operation => invoke('flows:operation', operation),
+  deleteFlow: (id, revision) => invoke('flows:delete', id, revision),
+  stageRunner: (id, version) => invoke('flows:stage', id, version),
+  buildAndPublishRunner: (id, version) => invoke('flows:build-publish', id, version),
+  testRunner: (id, version, input) => invoke('flows:test', id, version, input),
+  flowRuntime: () => invoke('flows:runtime'),
+  processFlowStage: (flowId, stageId) => invoke('flows:process', flowId, stageId),
+  listFlowConnections: () => invoke('flows:connections'),
+  listRunnerConnections: () => invoke('flows:runner-connections'),
+  readConnectionSettings: id => invoke('flows:connection-settings', id),
+  provisionWorkingMemoryConnection: renew => invoke('flows:provision-working-memory', renew ?? false),
+  saveWorkingMemoryConnection: input => invoke('flows:save-working-memory', input),
+  connectFlowAccount: setup => invoke('flows:connect', setup),
+  disconnectFlowAccount: id => invoke('flows:disconnect', id),
+  createFlowConnection: () => invoke('flows:create-connection'),
+  saveFlowConnection: input => invoke('flows:save-connection', input),
+  importGoogleFlowClient: id => invoke('flows:import-google-client', id),
   getEmbeddingDashboard: () => invoke('embeddings:dashboard'),
   getEmbeddingDiagnostics: () => invoke('embeddings:diagnostics'),
   setEmbeddingAction: action => invoke('embeddings:action', action),

@@ -247,6 +247,8 @@ export interface GenericDocVM {
 
 /** The discriminated document view-model pushed from the extension host. */
 export type DocumentVM =
+  | { kind: 'connection'; id: string; title: string }
+  | { kind: 'flow'; id: string; title: string }
   | { kind: 'search'; id: 'document-search'; title: string }
   | WorkstreamVM
   | TopicVM

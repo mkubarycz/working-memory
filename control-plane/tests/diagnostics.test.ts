@@ -31,6 +31,39 @@ function observer(db: DatabaseSync, clock = Date.now) {
   return exporter;
 }
 
+it('samples bounded boot-local lease counts with Observability off without invoking cleanup and stops sampling on close', () => {
+  vi.useFakeTimers();
+  const db = new DatabaseSync(':memory:');
+  const leases = { cleanup: vi.fn(), snapshot: vi.fn(() => ({ count: 7, limit: 256, maintenanceError: null })) };
+  const diagnostics = new HttpDiagnostics(db, 'fixture', Date.now, undefined, undefined, leases);
+  cleanup.push(() => db.close());
+  vi.advanceTimersByTime(1850000);
+  expect(leases.cleanup).not.toHaveBeenCalled();
+  const snapshot = diagnosticsSchema.parse(diagnostics.snapshot(0));
+  expect(snapshot).toMatchObject({ samples: [], flowRuntimeLeases: { count: 7, limit: 256, maintenanceError: null } });
+  expect(snapshot.flowRuntimeLeases?.history).toHaveLength(180);
+  expect(snapshot.flowRuntimeLeases?.history.every(sample => sample.bootId === snapshot.bootId)).toBe(true);
+  expect(snapshot.flowRuntimeLeases?.history.at(-1)?.at).toBe(snapshot.observedAt);
+  snapshot.flowRuntimeLeases!.history[0].count = 99;
+  expect(diagnostics.snapshot(0).flowRuntimeLeases!.history[0].count).toBe(7);
+  const { flowRuntimeLeases, ...legacy } = snapshot;
+  expect(diagnosticsSchema.parse(legacy).flowRuntimeLeases).toBeUndefined();
+  expect(Object.keys(flowRuntimeLeases!).sort()).toEqual(['count', 'history', 'limit', 'maintenanceError']);
+  expect(Object.keys(flowRuntimeLeases!.history[0]).sort()).toEqual(['at', 'bootId', 'count', 'limit']);
+  expect(diagnosticsSchema.safeParse({ ...snapshot, flowRuntimeLeases: { ...flowRuntimeLeases, count: 257 } }).success).toBe(false);
+  expect(diagnosticsSchema.safeParse({ ...snapshot, flowRuntimeLeases: { ...flowRuntimeLeases, credential: 'PRIVATE' } }).success).toBe(false);
+  expect(diagnosticsSchema.safeParse({ ...snapshot, flowRuntimeLeases: { ...flowRuntimeLeases, history: [...flowRuntimeLeases!.history, flowRuntimeLeases!.history[0]] } }).success).toBe(false);
+  diagnostics.close();
+  const sampleCalls = leases.snapshot.mock.calls.length;
+  vi.advanceTimersByTime(20000);
+  expect(leases.snapshot).toHaveBeenCalledTimes(sampleCalls);
+  const restarted = new HttpDiagnostics(db, 'fixture', Date.now, undefined, undefined, leases);
+  cleanup.push(() => restarted.close());
+  const next = restarted.snapshot(0);
+  expect(next.bootId).not.toBe(snapshot.bootId);
+  expect(next.flowRuntimeLeases?.history).toEqual([{ at: next.observedAt, bootId: next.bootId, count: 7, limit: 256 }]);
+});
+
 it('records runtime and operation trends without request arguments, and accepts legacy diagnostics without the new fields', async () => {
   const db = new DatabaseSync(':memory:'), controller = new AbortController();
   const exporter = observer(db);

@@ -51,7 +51,8 @@
       <dt>{sessionOnly ? 'Backend version before operation' : 'Selected backend version'}</dt><dd>{prepared.context.backend.version}</dd>
     </dl>
   {/if}
-  <p>One-time device approval is managed in Settings &gt; Feedback. No local-network fallback is used.</p>
+  <p>The first send connects this computer automatically using protected device credentials.
+    No local-network fallback is used.</p>
   {#if sessionOnly}<p>No topic is written to the affected backend.</p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
   {#if message}<p role="status">{message}</p>{/if}

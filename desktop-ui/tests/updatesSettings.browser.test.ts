@@ -125,10 +125,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           },
           async getPublicFeedbackSettings() {
             const state = probe.feedbackState ?? 'connected';
-            return { enabled: state === 'connected', state, destination: 'https://feedback.example/api',
-              ...(state === 'pending' ? { pairingCode: 'ABCDEF123456', expiresAt: '2099-01-01T00:00:00Z' } : {}) };
+            return { enabled: state === 'connected', state, destination: 'https://feedback.example/api' };
           },
-          async connectPublicFeedback() { probe.feedbackState = 'pending'; return this.getPublicFeedbackSettings(); },
+          async connectPublicFeedback() { probe.feedbackState = 'connected'; return this.getPublicFeedbackSettings(); },
           async clearPublicFeedbackSettings() {
             if (probe.failDisconnect) throw new Error('Revocation unavailable. Retry disconnect.');
             probe.feedbackState = 'disconnected'; return this.getPublicFeedbackSettings();
@@ -344,25 +343,24 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait("window.__updatesTest.operations.includes('recover') && !document.querySelector('.instances-note[role=alert]')");
           assert.equal(await evaluate(button('Recover…') + ' === undefined'), true);
           await evaluate("window.__updatesTest.feedbackState = 'disconnected'; " + button('Feedback') + '.click()');
-          await wait(button('Connect this computer') + "?.disabled === false");
+          await wait(button('Create new connection') + "?.disabled === false");
           assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback] textarea')"), null);
-          await evaluate(button('Connect this computer') + '.click()');
-          await wait("document.querySelector('section[aria-label^=Feedback]').textContent.includes('ABCDEF123456')");
-          assert.equal(await evaluate(button('Connect this computer') + '.disabled'), true);
-          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('Approval pending')"), true);
-          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('Feedback app > Device approvals')"), true);
-          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('receiving Working Memory owner password')"), true);
-          await evaluate("window.__updatesTest.feedbackState = 'connected'; " + button('Check approval') + '.click()');
+          await evaluate(button('Create new connection') + '.click()');
           await wait("document.querySelector('section[aria-label^=Feedback] [role=status]').textContent.includes('Connected.')");
-          await evaluate("window.__updatesTest.feedbackState = 'revoked'; " + button('Check approval') + '.click()');
-          await wait("document.querySelector('section[aria-label^=Feedback]').textContent.includes('approval was revoked')");
-          await evaluate(button('Connect this computer') + '.click()');
-          await wait("document.querySelector('section[aria-label^=Feedback]').textContent.includes('Approval pending')");
+          assert.equal(await evaluate(button('Create new connection') + '.disabled'), true);
+          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('Approval pending')"), false);
+          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('Device approvals')"), false);
+          await evaluate(button('Check connection') + '.click()');
+          await wait(button('Check connection') + "?.disabled === false");
+          await evaluate("window.__updatesTest.feedbackState = 'revoked'; " + button('Check connection') + '.click()');
+          await wait("document.querySelector('section[aria-label^=Feedback]').textContent.includes('credentials were revoked')");
+          await evaluate(button('Create new connection') + '.click()');
+          await wait("document.querySelector('section[aria-label^=Feedback] [role=status]').textContent.includes('Connected.')");
           await evaluate("window.__updatesTest.failDisconnect = true; " + button('Disconnect and revoke') + '.click()');
           await wait("document.querySelector('section[aria-label^=Feedback] [role=alert]').textContent.includes('Revocation unavailable')");
-          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('Approval pending')"), true);
+          assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback] [role=status]').textContent.includes('Connected.')"), true);
           await evaluate("window.__updatesTest.failDisconnect = false; " + button('Disconnect and revoke') + '.click()');
-          await wait(button('Connect this computer') + "?.disabled === false");
+          await wait(button('Create new connection') + "?.disabled === false");
           assert.equal(await evaluate("document.querySelector('section[aria-label^=Feedback]').textContent.includes('no local-network delivery fallback')"), true);
           console.log('updates-settings-browser: subtabs, actions, selection and subscriptions passed');
           window.destroy(); app.exit(0);

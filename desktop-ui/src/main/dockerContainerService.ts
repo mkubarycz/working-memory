@@ -33,6 +33,7 @@ export interface CommandRunOptions {
   timeoutMs: number;
   signal?: AbortSignal;
   env?: NodeJS.ProcessEnv;
+  input?: string;
 }
 
 export interface ClaimClient {
@@ -137,7 +138,8 @@ export class ExecFileCommandRunner implements CommandRunner {
         file = executable;
         options = { ...options, env: dockerEnvironment(host, executable, provider) };
       }
-      execFile(file, args, {
+      let inputError: Error | undefined;
+      const child = execFile(file, args, {
         encoding: 'utf8',
         maxBuffer: 10 * 1024 * 1024,
         timeout: options.timeoutMs,
@@ -154,8 +156,13 @@ export class ExecFileCommandRunner implements CommandRunner {
           reject(new CommandExecutionError(error.message, code, stderr));
           return;
         }
+        if (inputError) { reject(new CommandExecutionError('Could not deliver input to the container command.', 'EPIPE', stderr)); return; }
         resolve({ stdout, stderr });
       });
+      if (options.input !== undefined) {
+        child.stdin?.on('error', error => { inputError = error; });
+        child.stdin?.end(options.input);
+      }
     });
   }
 }

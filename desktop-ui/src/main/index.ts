@@ -88,8 +88,7 @@ import { createGracefulShutdown } from './gracefulShutdown';
 import {
   readWindowBounds,
   resolveWindowBounds,
-  writeWindowBounds,
-  writeWindowBoundsSync,
+  trackWindowState,
 } from './windowState';
 import {
   chooseWorkstream,
@@ -99,7 +98,7 @@ import {
   loadWorkstreamViewModel,
   localWorkstreamQuery,
   resolveDesktopAction,
-  toGenericDocumentViewModel,
+  toResourceDocumentViewModel,
 } from './resolver';
 import {
   parseDesktopDeepLink,
@@ -118,6 +117,8 @@ import { InstanceMcpConnector } from './instanceMcpConnector';
 import { HostTaskCredentialVault } from './hostTaskBroker';
 import { assertHostTaskSender, registerHostTaskIpc } from './hostTaskIpc';
 import { registerHostScriptIpc } from './hostScriptIpc';
+import { registerFlowPlatform } from './flowPlatform';
+import { FlowConnections } from './flowConnections';
 import { createHostScriptChatTools } from './hostScriptChatTools';
 import { DesktopInstanceIdentity } from './instanceIdentity';
 import { registerInstanceIdentityIpc } from './instanceIdentityIpc';
@@ -151,7 +152,6 @@ import { parseContainerProvider } from './containerProvider';
 const bundleDirectory = dirname(fileURLToPath(import.meta.url));
 const STABLE_DESKTOP_EXECUTABLE = '/Applications/Working Memory.app/Contents/MacOS/Electron';
 const WINDOW_DEFAULTS = { defaultWidth: 1280, defaultHeight: 820, minWidth: 900, minHeight: 600 };
-const WINDOW_STATE_SAVE_DELAY_MS = 250;
 let configFile = '';
 let credentialVault: DesktopCredentialVault | null = null;
 let feedbackSender: FeedbackSender | undefined;
@@ -165,7 +165,7 @@ let environmentFile = '';
 let windowStateFile = '';
 let mainWindow: BrowserWindow | null = null;
 let mainWindowCreation: Promise<BrowserWindow> | null = null;
-let windowStateSaveTimer: ReturnType<typeof setTimeout> | undefined;
+let saveWindowStateImmediately: (() => void) | undefined;
 let pendingDeepLink: DesktopDeepLinkTarget | null = null;
 let desktopLinkBridge: DesktopLinkBridge | null = null;
 let containerProvider: 'docker' | 'podman' = 'docker';
@@ -183,6 +183,7 @@ let documentChangeController: AbortController | undefined;
 let instanceVault: HostTaskCredentialVault | null = null;
 let instanceIdentity: DesktopInstanceIdentity | null = null;
 let hostScripts: ReturnType<typeof registerHostScriptIpc> | undefined;
+let flowPlatform: ReturnType<typeof registerFlowPlatform> | undefined;
 let observabilityContainer: ObservabilityContainer | undefined;
 let featureFailure: {
   mcpUrl: string; capturedAt: string; durationMs: number; error: string;
@@ -670,7 +671,7 @@ async function loadResource(
       result = await controlPlane().getDocument({ id: identifier, kind: controlPlaneKind });
     }
     if (!result.available) throw new Error(result.error ?? 'Control plane is unavailable.');
-    if (result.document) return toGenericDocumentViewModel(result.document);
+    if (result.document) return toResourceDocumentViewModel(result.document);
   }
   throw new Error(`Working Memory ${kind} "${identifier}" was not found.`);
 }
@@ -1100,7 +1101,7 @@ function registerIpc(): void {
   instanceIdentity = identity;
   observabilityContainer = new ObservabilityContainer(new NativeInstanceCredentialVault(safeStorage, process.platform,
     join(process.platform === 'win32' ? app.getPath('userData') : join(app.getPath('appData'), 'Working Memory'),
-      'observability-secrets')), identity);
+      'observability-secrets')), identity, join(app.getPath('userData'), 'observability-dashboard-backups'));
   const changeFeatures = async (mcpUrl: string, flags: import('../../../control-plane/src/instanceFeatures').InstanceFeatureUpdate,
     ensureCurrent: () => void) => {
     if (flags.observability === undefined) return identity.setFeatures(mcpUrl, flags);
@@ -1127,6 +1128,8 @@ function registerIpc(): void {
     const status = await dockerContainers.inspect(claim);
     if (!status.ready) throw new Error('OpenObserve is not healthy. Re-enable its feature to start or repair it.');
     const credentials = await observabilityContainer!.credentials(mcpUrl);
+    ensureCurrent();
+    await observabilityContainer!.setupBaseline(status.url, credentials, ensureCurrent);
     ensureCurrent();
     return { status, credentials };
   };
@@ -1311,6 +1314,14 @@ function registerIpc(): void {
     vault: hostTaskVault,
     platform: process.platform,
   });
+  flowPlatform = registerFlowPlatform({
+    ipc: ipcMain, dialog, getWindow: () => mainWindow,
+    getEnvironment: () => environmentManager.currentEnvironment, rendererUrl,
+    vault: hostTaskVault, platform: process.platform, provider: () => containerProvider,
+    connections: new FlowConnections(join(app.getPath('userData'), 'flow-connections'), safeStorage,
+      url => shell.openExternal(url)),
+  });
+  app.once('before-quit', () => flowPlatform?.stop());
   ipcMain.handle('feedback:public-settings', event => {
     assertHostTaskSender(event, mainWindow, rendererUrl);
     if (!publicFeedbackConfig) throw new Error('Feedback is not initialized.');
@@ -1570,8 +1581,8 @@ function registerIpc(): void {
       const config = await readStoredConfig(configFile);
       let hostTaskTools: ReturnType<typeof createHostScriptChatTools> | undefined;
       if (context?.routeKind === 'host-task') {
-        if (!hostScripts) throw new Error('Host task execution is unavailable.');
-        hostTaskTools = createHostScriptChatTools(hostScripts.forChat(event, context.identifier), context.identifier, context.hostTaskVersion);
+        if (!flowPlatform) throw new Error('Runner execution is unavailable.');
+        hostTaskTools = flowPlatform.chatTools(event, context.identifier, context.hostTaskVersion);
       }
       if (resolveModelProfile(config, 'medium', 'complex').model.trim()) return await callConfiguredModel(message, config, context, images, hostTaskTools);
       const query = localWorkstreamQuery(message);
@@ -2001,31 +2012,6 @@ function registerIpc(): void {
   });
 }
 
-function currentWindowBounds(window: BrowserWindow) {
-  return window.getNormalBounds();
-}
-
-function saveWindowState(window: BrowserWindow, immediately = false): void {
-  if (!windowStateFile || window.isDestroyed()) return;
-  if (windowStateSaveTimer) clearTimeout(windowStateSaveTimer);
-  const bounds = currentWindowBounds(window);
-  if (immediately) {
-    windowStateSaveTimer = undefined;
-    try {
-      writeWindowBoundsSync(windowStateFile, bounds);
-    } catch (error) {
-      console.warn('Unable to save desktop window state:', error);
-    }
-    return;
-  }
-  windowStateSaveTimer = setTimeout(() => {
-    windowStateSaveTimer = undefined;
-    void writeWindowBounds(windowStateFile, bounds).catch((error) => {
-      console.warn('Unable to save desktop window state:', error);
-    });
-  }, WINDOW_STATE_SAVE_DELAY_MS);
-}
-
 function followDesktopResourceLink(rawUrl: string): boolean {
   const target = parseDesktopResourceLink(rawUrl);
   if (!target) return false;
@@ -2110,13 +2096,13 @@ async function createWindow(): Promise<BrowserWindow> {
     return { action: 'deny' };
   });
   mainWindow = window;
-  window.on('move', () => saveWindowState(window));
-  window.on('resize', () => saveWindowState(window));
-  window.on('close', () => saveWindowState(window, true));
+  saveWindowStateImmediately = trackWindowState(window, windowStateFile);
+  if (savedBounds?.maximized) window.maximize();
   window.on('closed', () => {
     if (mainWindow === window) {
       documentChangeController?.abort();
       mainWindow = null;
+      saveWindowStateImmediately = undefined;
     }
   });
   if (process.env.ELECTRON_RENDERER_URL) {
@@ -2389,7 +2375,7 @@ if (!ownsSingleInstanceLock) {
 
   app.on('before-quit', (event) => {
     instanceMonitor?.stop();
-    if (mainWindow) saveWindowState(mainWindow, true);
+    saveWindowStateImmediately?.();
     void gracefulShutdown(event);
   });
 }

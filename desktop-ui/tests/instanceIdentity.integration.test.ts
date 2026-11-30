@@ -35,6 +35,30 @@ it('updates queue settings through authenticated HTTP and surfaces rejected save
   expect(vault.session(origin)).toBe(token);
 });
 
+it('validates optional runtime lease diagnostics through the selected owner-only HTTP path, without fabricating legacy data', async () => {
+  const origin = 'http://127.0.0.1:7717', token = randomBytes(32).toString('hex');
+  const vault = new HostTaskCredentialVault({ isEncryptionAvailable: () => false, encryptString: vi.fn(), decryptString: vi.fn() }, process.platform, '/not-used');
+  vault.setSession(origin, token, Date.now() + 60000);
+  const bootId = randomUUID(), snapshot = {
+    bootId, version: 'fixture', startedAt: 1, observedAt: 2,
+    runtime: { heapUsedBytes: 0, heapLimitBytes: 1, rssBytes: 0, eventLoopMaxMs: 0,
+      activeRequests: 0, activeSessions: 0, admissionBlocked: false },
+    minutes: [], callers: [], events: [],
+    flowRuntimeLeases: { count: 7, limit: 256, maintenanceError: null, history: [{ at: 1, bootId, count: 2, limit: 256 }] },
+  };
+  const fetcher = vi.fn<typeof fetch>(async () => Response.json(snapshot));
+  const identity = new DesktopInstanceIdentity(vault, async () => '', () => false, fetcher);
+  expect((await identity.diagnostics(`${origin}/mcp`)).flowRuntimeLeases).toEqual(snapshot.flowRuntimeLeases);
+  expect(fetcher.mock.calls[0][0]).toBe(`${origin}/identity/v1/diagnostics`);
+  expect(fetcher.mock.calls[0][1]).toMatchObject({ headers: expect.objectContaining({ Authorization: `Bearer ${token}` }) });
+  const { flowRuntimeLeases, ...legacy } = snapshot;
+  fetcher.mockResolvedValueOnce(Response.json(legacy));
+  expect((await identity.diagnostics(`${origin}/mcp`)).flowRuntimeLeases).toBeUndefined();
+  fetcher.mockResolvedValueOnce(Response.json({ ...snapshot, flowRuntimeLeases: { ...flowRuntimeLeases, count: 257 } }));
+  await expect(identity.diagnostics(`${origin}/mcp`)).rejects.toThrow('Lease count exceeds the limit');
+  expect(vault.session(origin)).toBe(token);
+});
+
 it('creates an authenticated SQLite snapshot through the backend-owned database handle', async () => {
   const bootstrap = randomBytes(32).toString('hex');
   const server = await startServer({ port: 0, hostTaskAdminCredential: bootstrap });

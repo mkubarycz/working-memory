@@ -5,6 +5,7 @@ import { Observability } from '../src/observability';
 import { ToolQueue } from '../src/toolQueue';
 import { HttpDiagnostics } from '../src/diagnostics';
 import { EMBEDDING_MODEL, type EmbeddingDashboard } from '../src/embeddingContract';
+import { MAX_FLOW_RUNTIME_LEASES } from '../src/runnerConnections';
 
 const cleanup: Array<() => void | Promise<void>> = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.restoreAllMocks(); });
@@ -132,6 +133,51 @@ function metricRows(fetcher: typeof fetch) {
   return vi.mocked(fetcher).mock.calls.filter(([url]) => String(url).includes('/ingest/metrics/'))
     .map(([, init]) => JSON.parse(String(init?.body)) as Array<Record<string, unknown>>);
 }
+
+it('exports sampled lease gauges only when enabled and configured, without fabricating missing readings or leaking capability data', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  cleanup.push(() => vi.useRealTimers());
+  const { db, exporter, flags, fetcher } = setup(false);
+  let count = 0;
+  const leases = { snapshot: () => ({ count, limit: MAX_FLOW_RUNTIME_LEASES, maintenanceError: null,
+    credential: 'PRIVATE_CREDENTIAL', jobId: 'PRIVATE_JOB', grants: 'PRIVATE_GRANTS' }) };
+  const diagnostics = new HttpDiagnostics(db, 'fixture', Date.now, undefined, exporter, leases);
+  cleanup.push(() => diagnostics.close());
+  vi.advanceTimersByTime(10000);
+  expect(exporter.history(1)).toEqual([]);
+  expect(fetcher).not.toHaveBeenCalled();
+  flags.enabled = true;
+  vi.advanceTimersByTime(10000);
+  await exporter.flush();
+  expect(fetcher).not.toHaveBeenCalled();
+  expect(exporter.status().lastError).toContain('not configured');
+  await exporter.configure(configuration);
+  await exporter.flush();
+  const expected = (value: number) => [
+    expect.objectContaining({ __name__: 'wm_flow_runtime_leases', __type__: 'gauge', service: 'working-memory',
+      instance: exporter.bootId, value }),
+    expect.objectContaining({ __name__: 'wm_flow_runtime_lease_limit', __type__: 'gauge', value: 256 }),
+  ];
+  expect(metricRows(fetcher).at(-1)).toEqual(expect.arrayContaining(expected(0)));
+  count = 3;
+  vi.advanceTimersByTime(10000);
+  await exporter.flush();
+  expect(metricRows(fetcher).at(-1)).toEqual(expect.arrayContaining(expected(3)));
+  for (const secret of ['PRIVATE_CREDENTIAL', 'PRIVATE_JOB', 'PRIVATE_GRANTS', configuration.password]) {
+    expect(JSON.stringify(metricRows(fetcher))).not.toContain(secret);
+  }
+  const sample = diagnostics.history()[0];
+  const { flowRuntimeLeases: _leases, ...legacy } = sample;
+  exporter.runtime(legacy);
+  await exporter.flush();
+  expect(metricRows(fetcher).at(-1)?.some(row => String(row.__name__).startsWith('wm_flow_runtime_lease'))).toBe(false);
+  flags.enabled = false;
+  exporter.syncEnabled();
+  const calls = vi.mocked(fetcher).mock.calls.length;
+  vi.advanceTimersByTime(10000);
+  await exporter.flush();
+  expect(fetcher).toHaveBeenCalledTimes(calls);
+});
 
 it.each(['idle', 'in-flight'] as const)('resets interval peaks across a collection boundary with an %s exporter while preserving cumulative counts', async state => {
   const { exporter, flags, fetcher } = setup();

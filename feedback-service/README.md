@@ -1,4 +1,4 @@
-# Approved-device encrypted Feedback service
+# Bounded public encrypted Feedback service
 
 Node 22 Azure Functions (HTTP v4), with managed-identity access to private Blob
 containers. No report plaintext or Azure upload SAS reaches this service.
@@ -47,39 +47,41 @@ only credential hashes, bounded device records and quota counters.
 for idempotency even after the receiver deletes a successfully imported report.
 Do not delete claims as routine cleanup: this would weaken retry identity.
 
-## One-time approval and revocation
+## Automatic enrollment and scoped revocation
 
-Settings > Feedback > **Connect this computer** shows a code valid for 15 minutes.
-The owner verifies the code and computer with the requester out of band, then
-opens the receiving computer's **Feedback app > Device approvals**, signs in with
-the **receiving Working Memory owner password**, and enters the code. Codes are
-case-insensitive in this screen; routine approval needs no terminal.
+The first Feedback preparation on a new desktop registers high-entropy device
+credentials and can upload immediately. No pairing code or owner sign-in is
+needed. Status uses a separate proof; registration verifies both token and proof
+for an existing identity. Retained legacy pending records migrate on verified
+status/registration under the same ETag CAS, preserving hashes and quota counters.
+Existing connected clients and tokens remain compatible.
 
-The receiver must be provisioned once with a private HTTPS read/write Blob SAS
-scoped **only** to `feedback-service/devices.json`, stored with mode0600 in
-`/data/public-inbox/device-approvals.json` as `{ "devicesUrl": "<scoped-blob-URL>" }`.
-Require `sr=b`, `sp=rw`, `spr=https`, nonempty `sig` and a future `se`; grant no
-container/account or reports access. Keep it server-side, outside source/images,
-logs and browser/desktop configuration. The existing reports pull credential does
-not grant approval authority. This explicitly delegates device approval to the
-receiving instance's authenticated owner. The receiver uses owner login/status/
-logout, short-lived HttpOnly sessions, same-origin JSON CSRF protection and
-ETag CAS to preserve the Function's counters/unknown state. No public owner approval
-endpoint is added to this service. The receiver's README documents provisioning
-and trust boundaries in detail.
+The desktop does not re-register unknown/expired saved identities or automatically
+replace revoked credentials. Settings > Feedback > **Create new connection** is
+the explicit recovery action, generating a new id, proof and token without codes.
+An unconfirmed new registration can retry identical credentials in that desktop
+process. After restart, an unknown enrollment requires explicit fresh connection.
+Uncertain reports never adopt the new identity: their original ciphertext, request
+ID and device claim remain bound.
 
-The Azure-login CLI remains available for administrators and revocation:
+Revocation rejects retained credentials; it is not a permanent computer ban.
+Revoked records still expire after 30 days, and public enrollment permits new
+bounded credentials. This expands the sender trust policy, not the cryptographic
+protocol. Encryption does not stop spam. All registration requests, including
+retries and legacy registration, consume the same hourly budget.
+
+The receiver no longer needs device approval routes or a state-blob approval SAS.
+Administrators retain the Azure-login listing/revocation CLI:
 
 ```sh
 export FEEDBACK_STORAGE_ACCOUNT=wmfeedback20261122mk
 npm run admin -- list
-npm run admin -- approve ABCDEF123456
 npm run admin -- revoke <device-uuid>
 ```
 
 These admin commands use the owner's current **Azure CLI identity**, not a public HTTP
 approval endpoint. Grant the owner Blob Data Contributor on `feedback-service`.
-Listing shows names, IDs, states and expiry, never proof/token hashes or codes.
+Listing shows names, IDs, states and legacy expiry, never proof/token hashes.
 The desktop polls with a separate unguessable proof and stores both proof and
 high-entropy upload token encrypted in its credential vault. The server stores
 only their SHA-256 hashes. Disconnect revokes before removing local credentials;
@@ -98,7 +100,7 @@ an offline revocation error is explicit, so retry or use the owner CLI.
   Content-Length required and actual streaming size checked. Invalid requests
   cannot consume unbounded pending state.
 * Authorization/revocation and quotas are checked before reading upload bodies.
-  No HTTP upload/approval forwarding or LAN fallback exists.
+  No HTTP upload forwarding or LAN fallback exists.
 * Filenames remain `<request-uuid>-<sha256-plaintext>.json` for the existing
   receiver. The service validates envelope structure, RSA key length, recipient,
   request ID and base64 lengths without decrypting. An immutable request claim
@@ -110,10 +112,10 @@ an offline revocation error is explicit, so retry or use the owner CLI.
 
 This deliberately small service has bounded application quotas, not a distributed
 DDoS shield. Anonymous floods can exhaust the global request/registration budget,
-temporarily blocking legitimate pairing. Use Azure edge/WAF ingress controls and
-cost alerts if operating beyond a small owner-approved deployment. Function-host
-ingress caps still apply before application authentication. Set cost alerts and
-monitor state contention, 429/503 rates and receiver polling errors.
+temporarily blocking legitimate enrollment/uploads. Public connected devices can
+also exhaust shared device capacity/upload budgets. Function-host ingress caps
+still apply before application authentication. Monitor state contention, 429/503
+rates and receiver polling errors; these application limits are not a DDoS shield.
 
 ## Migration and smoke validation
 
@@ -123,10 +125,18 @@ create-only sender SAS before shipping (coordinate storage signing-key rotation
 with receiver pull and Functions host storage credentials). Merely removing the
 desktop paste form does not revoke old SAS.
 
-Validate public configuration contains no SAS; pair a test desktop, observe
-pending, approve, upload a harmless report, confirm queued then receiver import
+Deploy this service before the new desktop. Older approved desktops still upload,
+and older retained pending desktops connect on their next verified status poll.
+Old desktop UI still requires Connect for first use, but registration now returns
+connected immediately. The new desktop against an old service fails explicitly
+with a service-update message, not a new code/owner ceremony. Receiver deployment
+is independent; remove the obsolete approval configuration from operational
+requirements without modifying keys, pull configuration, ciphertext or claims.
+
+Validate public configuration contains no SAS; prepare/send from a fresh desktop
+without visiting Settings, upload a harmless report, confirm queued then receiver import
 as User Story, retry identical bytes, reject changed ciphertext under the same
 request ID, revoke and verify the next upload is rejected. Test Windows credential
-storage and pairing on an actual Windows installation before declaring Windows
+storage and automatic enrollment on an actual Windows installation before declaring Windows
 runtime QA complete. Unit tests do not prove deployed Azure identity/RBAC or
 receiver connectivity.

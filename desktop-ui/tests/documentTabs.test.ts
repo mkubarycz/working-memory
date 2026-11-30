@@ -24,6 +24,7 @@ import {
   settingsDocument,
   selectedTabScrollLeft,
   selectDocumentTab,
+  setDocumentTabPinned,
   updateDocumentTab,
 } from '../src/renderer/documentTabs';
 import { containerAppDocument } from '../src/renderer/containerApps';
@@ -38,6 +39,114 @@ function topic(id: string, title = id): TopicVM {
 }
 
 describe('document tabs', () => {
+  it('repairs persisted generic platform identities without losing selection or pins', () => {
+    expect(parseDocumentTabs(JSON.stringify({
+      version: 1,
+      tabs: [{ kind: 'Flow', identifier: 'flow', pinned: true },
+        { kind: 'Runner', identifier: 'runner' }, { kind: 'Connection', identifier: 'connection' }],
+      selectedKey: 'Flow:flow',
+    }))).toEqual({
+      version: 1,
+      tabs: [{ kind: 'flow', identifier: 'flow', pinned: true },
+        { kind: 'host-task', identifier: 'runner' }, { kind: 'connection', identifier: 'connection' }],
+      selectedKey: 'flow:flow',
+    });
+  });
+
+  it('pins previews permanently in stable left order without changing selection or MRU', () => {
+    let state = openDocumentTab({ tabs: [], selectedKey: null }, topic('first'), false);
+    state = openDocumentTab(state, topic('second'));
+    const history = state.selectionHistory;
+    state = setDocumentTabPinned(state, 'topic:second', true);
+    state = setDocumentTabPinned(state, 'topic:first', true);
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:second', 'topic:first']);
+    expect(state.previewKey).toBeNull();
+    expect(state.selectedKey).toBe('topic:second');
+    expect(state.selectionHistory).toEqual(history);
+    expect(setDocumentTabPinned(state, 'missing', true)).toBe(state);
+    expect(setDocumentTabPinned(state, 'topic:first', true)).toBe(state);
+    state = openDocumentTab(state, topic('preview'));
+    state = openDocumentTab(state, settingsDocument());
+    state = openDocumentTab(state, topic('replacement'));
+    expect(state.tabs.map(documentTabKey)).toEqual([
+      'topic:second', 'topic:first', 'settings:desktop-settings', 'topic:replacement',
+    ]);
+    state = setDocumentTabPinned(state, 'topic:second', false);
+    expect(state.tabs.map(documentTabKey)).toEqual([
+      'topic:first', 'topic:second', 'settings:desktop-settings', 'topic:replacement',
+    ]);
+    expect(state.previewKey).toBe('topic:replacement');
+    state = closeDocumentTab(state, 'topic:replacement');
+    expect(state.selectedKey).toBe('settings:desktop-settings');
+    expect(state.tabs.map(documentTabKey)).toContain('topic:second');
+  });
+
+  it('clamps dragging to pin-group boundaries while allowing stable reordering within each group', () => {
+    let state = {
+      tabs: [topic('first'), topic('second'), topic('third'), topic('fourth')],
+      selectedKey: 'topic:third', previewKey: 'topic:fourth', pinnedKeys: ['topic:first', 'topic:second'],
+    };
+    const right = reorderDocumentTab(state, 'topic:first', 4);
+    expect(right.tabs.map(documentTabKey)).toEqual(['topic:second', 'topic:first', 'topic:third', 'topic:fourth']);
+    const left = reorderDocumentTab(right, 'topic:fourth', 0);
+    expect(left.tabs.map(documentTabKey)).toEqual(['topic:second', 'topic:first', 'topic:fourth', 'topic:third']);
+    expect(left.selectedKey).toBe(state.selectedKey);
+    expect(left.previewKey).toBe(state.previewKey);
+    expect(reorderDocumentTab(left, 'topic:first', 0).tabs.map(documentTabKey))
+      .toEqual(['topic:first', 'topic:second', 'topic:fourth', 'topic:third']);
+  });
+
+  it('retains pins through identity replacement and prunes them on individual and bulk closes', () => {
+    let state = openDocumentTab({ tabs: [], selectedKey: null }, topic('existing'), false);
+    state = setDocumentTabPinned(state, 'topic:existing', true);
+    state = openDocumentTab(state, topic('draft'), false);
+    state = updateDocumentTab(state, 'topic:existing', topic('saved'));
+    expect(state.pinnedKeys).toEqual(['topic:saved']);
+    state = updateDocumentTab(state, 'topic:draft', topic('saved'));
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:saved']);
+    expect(state.pinnedKeys).toEqual(['topic:saved']);
+    state = openDocumentTab(state, topic('other'), false);
+    state = setDocumentTabPinned(state, 'topic:other', true);
+    expect(closeOtherDocumentTabs(state, 'topic:saved').pinnedKeys).toEqual(['topic:saved']);
+    expect(closeDocumentTabsToRight(state, 'topic:saved').pinnedKeys).toEqual(['topic:saved']);
+    expect(closeDocumentTab(state, 'topic:saved').pinnedKeys).toEqual(['topic:other']);
+    expect(closeDocumentTab(state, 'topic:other').selectedKey).toBe('topic:saved');
+    state = closeDocumentTab(state, 'topic:saved');
+    expect(openDocumentTab(state, topic('saved')).pinnedKeys).toEqual(['topic:other']);
+
+    let collision = openDocumentTab({ tabs: [], selectedKey: null }, topic('first'), false);
+    collision = setDocumentTabPinned(collision, 'topic:first', true);
+    collision = openDocumentTab(collision, topic('second'), false);
+    collision = setDocumentTabPinned(collision, 'topic:second', true);
+    collision = openDocumentTab(collision, topic('draft'));
+    collision = updateDocumentTab(collision, 'topic:draft', topic('first', 'Saved'));
+    expect(collision.tabs.map(documentTabKey)).toEqual(['topic:first', 'topic:second']);
+    expect(collision.tabs[0].title).toBe('Saved');
+    expect(collision.previewKey).toBeNull();
+  });
+
+  it('round-trips optional pin metadata with legacy compatibility and the 50-tab bound', () => {
+    let state = { tabs: Array.from({ length: 55 }, (_, index) => topic(String(index))), selectedKey: 'topic:54' };
+    const pinned = setDocumentTabPinned(state, 'topic:54', true);
+    const persisted = parseDocumentTabs(serializeDocumentTabs(pinned))!;
+    expect(persisted.tabs).toHaveLength(50);
+    expect(persisted.tabs[0]).toEqual({ kind: 'topic', identifier: '54', pinned: true });
+    expect(persisted.selectedKey).toBe('topic:54');
+    expect(persisted.tabs.slice(1).every(tab => tab.pinned === undefined)).toBe(true);
+    const restored = persisted.tabs.reduce((tabs, reference) =>
+      reference.pinned ? setDocumentTabPinned(tabs, `topic:${reference.identifier}`, true) : tabs,
+    { tabs: persisted.tabs.map(tab => topic(tab.identifier)), selectedKey: persisted.selectedKey });
+    expect(restored.pinnedKeys).toEqual(['topic:54']);
+    expect(openDocumentTab(restored, topic('new')).tabs.slice(0, 2).map(documentTabKey))
+      .toEqual(['topic:54', 'topic:new']);
+    expect(parseDocumentTabs(JSON.stringify({
+      version: 1, tabs: [{ kind: 'topic', identifier: 'legacy' }], selectedKey: 'topic:legacy',
+    }))?.tabs).toEqual([{ kind: 'topic', identifier: 'legacy' }]);
+    expect(parseDocumentTabs(JSON.stringify({
+      version: 1, tabs: [{ kind: 'topic', identifier: 'invalid', pinned: 'yes' }], selectedKey: null,
+    }))).toBeNull();
+  });
+
   it('exports persisted resource tabs with canonical IDs, not local-only tabs or drafts', () => {
     expect(documentTabResourceUri(topic('id/with spaces'))).toBe('working-memory:/topic/id%2Fwith%20spaces.working-memory');
     const generic = { id: 'resource', title: 'Resource', createdAt: 1, updatedAt: 1, resourceVersion: 1, spec: [] };

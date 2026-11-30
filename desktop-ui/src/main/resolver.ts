@@ -1,7 +1,8 @@
 import type { ControlPlaneClient, DocumentEnvelope, Topic, Workstream } from '../../../shared/controlPlaneClient';
 import { buildWorkstreamPanels, type PanelData, type WorkstreamSection } from '../../../shared/panelData';
 import { agentMessageBubbleForTopic, agentMessageBubbleForTopics, buildAgentMessageVMs } from '../../../shared/viewModels/agentMessageVms';
-import type { GenericDocVM, RelationVM, TopicVM } from '../renderer/documents/types';
+import type { DocumentVM, GenericDocVM, RelationVM, TopicVM } from '../renderer/documents/types';
+import { projectConnection, projectFlow, projectRunner } from '../../../control-plane/src/flowDocuments';
 import type { DesktopWorkstreamReorderUpdate } from '../shared/contracts';
 export { loadWorkstreamViewModel } from '../../../shared/viewModels/workstreamViewModel';
 
@@ -181,6 +182,19 @@ export function toGenericDocumentViewModel(document: DocumentEnvelope): GenericD
     resourceVersion: document.metadata.resourceVersion,
     spec: Object.entries(document.spec).map(([key, value]) => ({ key, value: displayValue(value) })),
   };
+}
+
+export function toResourceDocumentViewModel(document: DocumentEnvelope): DocumentVM {
+  if (document.kind === 'Flow') {
+    return { kind: 'flow', id: document.metadata.id, title: projectFlow(document).definition.name };
+  }
+  if (document.kind === 'Runner') {
+    return { kind: 'host-task', id: document.metadata.id, title: projectRunner(document).name };
+  }
+  if (document.kind === 'Connection') {
+    return { kind: 'connection', id: document.metadata.id, title: projectConnection(document).name };
+  }
+  return toGenericDocumentViewModel(document);
 }
 
 export type DesktopAction =

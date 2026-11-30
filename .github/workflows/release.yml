@@ -144,7 +144,7 @@ jobs:
 
       - name: Test desktop UI
         if: matrix.target == 'mac'
-        run: npm test --prefix desktop-ui
+        run: npm test --prefix desktop-ui -- --maxWorkers=1
 
       - name: Test Windows container lifecycle
         if: matrix.target == 'win'

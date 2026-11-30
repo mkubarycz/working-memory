@@ -1095,7 +1095,7 @@ function entityRefsForCalls(calls: ModelToolCall[], relation: CommandJournalEnti
 }
 
 function entityRefsForTool(call: ModelToolCall, value: unknown, relation: CommandJournalEntityRef['relation']): CommandJournalEntityRef[] {
-  if (call.name.startsWith('desktop-host-task-')) {
+  if (call.name.startsWith('desktop-host-task-') || call.name.startsWith('desktop-runner-')) {
     if (!value || typeof value !== 'object' || !('taskId' in value) || typeof value.taskId !== 'string') return [];
     return [{ kind: 'HostTask', id: value.taskId, relation,
       ...('title' in value && typeof value.title === 'string' ? { title: value.title } : {}) }];
