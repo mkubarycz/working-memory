@@ -39,11 +39,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       const topic = (id, title, status, parents = []) => ({ id, title, status, parents,
         body: '', topicType: 'type', workstreams: ['inbox', 'first'], focusedWorkstreams: [],
         created_at: 1, updated_at: 1, resourceVersion: 1 });
-      const state = window.__preferences = { saves: [], transfers: [], reparents: [], nativeDrags: [],
+      const state = window.__preferences = { saves: [], transfers: [], removals: [], createdWorkstreams: [], reads: [], reparents: [], nativeDrags: [],
         workstreams: [ws('first', 'First', 'progress'), ws('inbox', 'Inbox', 'backlog'),
           ws('target', 'Target', 'progress'), ws('later', 'Later', 'backlog')],
         topics: [topic('closed', 'Closed parent', 'closed'),
           topic('child', 'Open child', 'open', ['closed']), topic('copy', 'Copy me', 'open'),
+          topic('menu-parent', 'Menu parent', 'open'),
+          topic('menu-child', 'Menu child', 'open', ['menu-parent']),
+          { ...topic('menu-orphan', 'Menu orphan', 'open'), workstreams: [] },
           { ...topic('reparent', 'Reparent me', 'open'), workstreams: ['target'] }],
       };
       const client = {
@@ -75,7 +78,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           passwordConfigured: true, passwordHint: '', setupAvailable: true, authenticated: true }),
         onInstanceAuthenticationChanged: () => () => {},
         onOpenResource: listener => { state.open = listener; return () => {}; },
-        openResource: async (kind, id) => kind === 'topic' ? loadTopic(id) : load(id),
+        openResource: async (kind, id) => {
+          state.reads.push({ kind, id });
+          return kind === 'topic' ? loadTopic(id) : load(id);
+        },
         onDocumentChanges: () => () => {},
         onResourceDragResult: () => () => {},
         prepareResourceDrag: async () => ({ filename: 'context.md', filePath: '/tmp/context.md', fileUrl: 'file:///tmp/context.md' }),
@@ -94,6 +100,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           state.createdTopic = input;
           state.topics.push({ ...topic('new-child', input.title, 'open', [input.parent]), workstreams: [input.workstream] });
           return loadTopic('new-child');
+        },
+        autocompleteTopic: async () => ({ workstreamTitle: 'Suggested destination' }),
+        createWorkstream: async title => {
+          const value = ws('new-' + state.createdWorkstreams.length, title, 'progress');
+          state.createdWorkstreams.push(value);
+          state.workstreams.push(value);
+          return { id: value.id, title };
         },
         listSearchWorkstreams: async () => state.workstreams.map(({ id, title }) => ({ id, title })),
         addSearchTopicToWorkstream: async (id, workstream) => {
@@ -123,9 +136,21 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           state.topics.find(topic => topic.id === id).parents = parent ? [parent] : [];
         },
         invokeAction: async (target, command, args) => {
+          structuredClone(args);
+          if (command === 'workingMemory.topic.removeFromWorkstream') {
+            const value = state.topics.find(topic => topic.id === args[0].topicId);
+            state.removals.push({ target, ...args[0] });
+            value.workstreams = value.workstreams.filter(id => id !== target);
+            value.focusedWorkstreams = value.focusedWorkstreams.filter(id => id !== target);
+            return load(target);
+          }
           if (command !== 'workingMemory.topic.transfer') throw new Error('Unexpected action: ' + command);
           const request = { target, ...args[0] };
           state.transfers.push(request);
+          if (state.failNextTransfer) {
+            state.failNextTransfer = false;
+            throw new Error('Test transfer failed');
+          }
           const topic = state.topics.find(topic => topic.id === request.topicId);
           topic.workstreams = [...new Set([...topic.workstreams.filter(id => !request.move || id !== request.sourceWorkstream), target])];
           return load(target);
@@ -173,7 +198,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           async function wait(code) {
             const until = Date.now() + 10_000;
             while (Date.now() < until) { if (await evaluate(code)) return; await delay(20); }
-            throw new Error('Timed out: ' + code + '\\n' + await evaluate('document.body.innerText'));
+            throw new Error('Timed out: ' + code + '\\nFocus: ' + await evaluate('document.activeElement?.outerHTML.slice(0, 600)') + '\\n' + await evaluate('document.body.innerText'));
           }
           async function preference(label) {
             await evaluate(\`[...document.querySelectorAll('.workstream-preferences label')].find(label => label.textContent.includes(\${JSON.stringify(label)})).querySelector('input').click()\`);
@@ -352,6 +377,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await evaluate('window.__preferences.topics.find(topic => topic.id === "reparent").workstreams = ["target"]');
           await evaluate('document.querySelector(".related-topics .topic-link").dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}))');
           await wait('!!document.querySelector(".topic-link-menu")');
+          assert.deepEqual(await evaluate('[...document.querySelectorAll(".topic-link-menu button")].map(button => button.textContent.trim())'),
+            ['Add Child...', 'Add to workstream']);
           await evaluate('[...document.querySelectorAll(".topic-link-menu button")].find(b => b.textContent.trim() === "Add Child...").click()');
           await wait('[...document.querySelectorAll("button")].some(b => b.textContent.trim() === "Create Topic")');
           await evaluate(\`{
@@ -363,6 +390,160 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait('window.__preferences.createdTopic?.title === "Related child"');
           assert.equal(await evaluate('window.__preferences.createdTopic.parent'), 'reparent');
           assert.equal(await evaluate('window.__preferences.createdTopic.workstream'), 'target');
+          // Exercise the real Backlog-pinned WorkstreamView and App action path.
+          await evaluate('document.querySelector(".topic-backlog-button").click()');
+          await subtab('Inbox');
+          await wait('document.querySelector("h1.title")?.textContent === "Inbox"');
+          async function topicMenu(label, surface = 'document') {
+            if (label === 'Menu child') {
+              await evaluate('[...document.querySelectorAll(".tree .twistie")].find(button => button.getAttribute("aria-label") === "Expand Menu parent")?.click()');
+              await wait('[...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu child")');
+            }
+            await evaluate(\`(() => {
+              const selector = \${JSON.stringify(surface)} === 'document' ? '.tree-link' : '.active-rail .active-open';
+              const row = [...document.querySelectorAll(selector)].find(row =>
+                row.querySelector('.tree-label, .active-label')?.textContent === \${JSON.stringify(label)} || row.textContent.includes(\${JSON.stringify(label)}));
+              if (!row) throw new Error('Missing menu topic: ' + \${JSON.stringify(label)});
+              row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 500, clientY: 300 }));
+            })()\`);
+            await wait('!!document.querySelector(".active-context-menu")');
+          }
+          async function transferMenu(operation, destination) {
+            await evaluate(\`[...document.querySelectorAll('.active-context-menu-entry > button')].find(button => button.textContent.trim() === \${JSON.stringify(operation + ' to...')}).click()\`);
+            await wait(\`document.activeElement?.textContent.trim() === 'New Workstream...' && getComputedStyle(document.activeElement.parentElement).visibility === 'visible'\`);
+            const selector = '.active-context-submenu[aria-label^="' + operation + '"]';
+            await evaluate(\`[...document.querySelectorAll(\${JSON.stringify(selector + ' button')})].find(button => button.textContent.trim() === \${JSON.stringify(destination)}).click()\`);
+          }
+          await topicMenu('Menu child');
+          assert.deepEqual(await evaluate('[...document.querySelectorAll(".active-context-menu-entry > button")].map(button => button.textContent.trim())'),
+            ['Add Child...', 'Pin to Workstream', 'Move to...', 'Copy to...', 'Remove from workstream']);
+          assert.deepEqual(await evaluate('[...document.querySelectorAll(".active-context-submenu")].map(menu => [...menu.querySelectorAll("button")].map(button => button.textContent.trim()))'),
+            [['New Workstream...', 'Target', 'Later', 'First retried'], ['New Workstream...', 'Target', 'Later', 'First retried']]);
+          const hover = await evaluate(\`(() => {
+            const button = [...document.querySelectorAll('.active-context-menu-entry > button')].find(button => button.textContent.trim() === 'Copy to...');
+            const rect = button.getBoundingClientRect();
+            return { x: Math.round(rect.left + rect.width / 2), y: Math.round(rect.top + rect.height / 2) };
+          })()\`);
+          window.webContents.sendInputEvent({ type: 'mouseMove', ...hover });
+          await wait('getComputedStyle(document.querySelector(".active-context-submenu[aria-label^=Copy]")).visibility === "visible"');
+          const edge = await evaluate(\`(() => {
+            const submenu = document.querySelector('.active-context-submenu[aria-label^=Copy]');
+            const rect = submenu.parentElement.getBoundingClientRect();
+            return Math.round(rect.right);
+          })()\`);
+          for (let x = edge - 1; x <= edge + 8; x++) {
+            window.webContents.sendInputEvent({ type: 'mouseMove', x, y: hover.y });
+            await delay(10);
+            assert.equal(await evaluate('getComputedStyle(document.querySelector(".active-context-submenu[aria-label^=Copy]")).visibility'), 'visible',
+              'The pointer must cross from Copy to its submenu without losing the destination menu');
+          }
+          await evaluate(\`{
+            const button = [...document.querySelectorAll('.active-context-menu-entry > button')].find(button => button.textContent.trim() === 'Copy to...');
+            button.focus();
+            button.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+          }\`);
+          await wait('document.activeElement?.textContent.trim() === "New Workstream..."');
+          assert.equal(await evaluate('document.activeElement.parentElement.getAttribute("aria-label")'), 'Copy topic tree to workstream');
+          await evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true }))');
+          assert.equal(await evaluate('document.activeElement.textContent.trim()'), 'First retried');
+          await evaluate('document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowLeft", bubbles: true }))');
+          assert.equal(await evaluate('document.activeElement.textContent.trim()'), 'Copy to...');
+          await transferMenu('Copy', 'Target');
+          await wait('window.__preferences.transfers.at(-1)?.topicId === "menu-child"');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'target', topicId: 'menu-child', sourceWorkstream: 'inbox', move: false,
+          });
+          assert.equal(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").workstreams.includes("inbox")'), true);
+          await wait('[...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu child")');
+          await topicMenu('Menu child');
+          await evaluate('[...document.querySelectorAll(".active-context-menu-entry > button")].find(button => button.textContent.trim() === "Remove from workstream").click()');
+          await wait('window.__preferences.removals.length === 1 && ![...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu child")');
+          assert.deepEqual(await evaluate('window.__preferences.removals[0]'), {
+            target: 'inbox', topicId: 'menu-child', workstreamId: 'inbox',
+          });
+          assert.deepEqual(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").workstreams'), ['first', 'target']);
+          assert.deepEqual(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").parents'), ['menu-parent']);
+          await topicMenu('Menu parent');
+          await subtab('Backlog');
+          await wait('!document.querySelector(".active-context-menu")');
+          await subtab('First retried');
+          await wait('document.querySelector(".title-input")?.value === "First retried"');
+          await topicMenu('Menu child');
+          await transferMenu('Move', 'Later');
+          await wait('window.__preferences.transfers.at(-1)?.target === "later" && ![...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu child")');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'later', topicId: 'menu-child', sourceWorkstream: 'first', move: true,
+          });
+          assert.deepEqual(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").workstreams'), ['target', 'later']);
+          // Copy/New Workstream cancellation and retry must not duplicate creation.
+          await topicMenu('Menu parent');
+          await transferMenu('Copy', 'New Workstream...');
+          await wait('document.querySelector("dialog[open] h2")?.textContent === "Copy to New Workstream"');
+          await wait('document.querySelector("dialog input")?.value === "Suggested destination"');
+          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Cancel").click()');
+          await wait('!document.querySelector("dialog[open]")');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams.length'), 0);
+          await topicMenu('Menu parent');
+          await transferMenu('Copy', 'New Workstream...');
+          await wait('document.querySelector("dialog input")?.value === "Suggested destination"');
+          await evaluate(\`{
+            window.__preferences.failNextTransfer = true;
+            const input = document.querySelector('[aria-label="New workstream"]');
+            input.value = 'Authored destination';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          }\`);
+          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Copy").click()');
+          await wait('document.querySelector("dialog [role=alert]")?.textContent.includes("Retry to copy it to the same workstream")');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams.length'), 1);
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams[0].title'), 'Authored destination');
+          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Retry Copy").click()');
+          await wait('!document.querySelector("dialog[open]")');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams.length'), 1);
+          assert.deepEqual(await evaluate('window.__preferences.transfers.slice(-2)'), [
+            { target: 'new-0', topicId: 'menu-parent', sourceWorkstream: 'first', move: false },
+            { target: 'new-0', topicId: 'menu-parent', sourceWorkstream: 'first', move: false },
+          ]);
+          await topicMenu('Menu parent');
+          await transferMenu('Move', 'New Workstream...');
+          await wait('document.querySelector("dialog[open] h2")?.textContent === "Move to New Workstream"');
+          await wait('document.querySelector("dialog input")?.value === "Suggested destination"');
+          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Move").click()');
+          await wait('!document.querySelector("dialog[open]") && ![...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu parent")');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'new-1', topicId: 'menu-parent', sourceWorkstream: 'first', move: true,
+          });
+          await subtab('Backlog');
+          await wait('!!document.querySelector(".backlog-orphan-topics .active-open")');
+          await evaluate('document.querySelector(".backlog-orphan-topics .active-open").dispatchEvent(new MouseEvent("contextmenu", {bubbles: true, cancelable: true}))');
+          await wait('!!document.querySelector(".active-context-menu")');
+          assert.equal(await evaluate('[...document.querySelectorAll(".active-context-menu-entry > button")].find(button => button.textContent.trim() === "Remove from workstream").disabled'), true);
+          await transferMenu('Copy', 'Target');
+          await wait('window.__preferences.transfers.at(-1)?.topicId === "menu-orphan"');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'target', topicId: 'menu-orphan', sourceWorkstream: '', move: false,
+          });
+          await topicMenu('Copy me', 'rail');
+          await transferMenu('Copy', 'Later');
+          await wait('window.__preferences.transfers.at(-1)?.topicId === "copy" && window.__preferences.transfers.at(-1)?.target === "later"');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'later', topicId: 'copy', sourceWorkstream: 'target', move: false,
+          });
+          // Ordinary workstream documents must also use cloneable action arguments.
+          await evaluate('window.__preferences.open("topic", "menu-child")');
+          await wait('!!document.querySelector(".topic-document") || document.querySelector("h1")?.textContent.includes("Menu child")');
+          await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab => tab.textContent.trim() === "Menu child").dispatchEvent(new MouseEvent("dblclick", {bubbles: true}))');
+          await evaluate('window.__preferences.open("workstream", "target")');
+          await wait('document.querySelector(".title-input")?.value === "Target"');
+          await topicMenu('Menu child');
+          const readsBeforeRemoval = await evaluate('window.__preferences.reads.filter(read => read.kind === "topic" && read.id === "menu-child").length');
+          await evaluate('[...document.querySelectorAll(".active-context-menu-entry > button")].find(button => button.textContent.trim() === "Remove from workstream").click()');
+          await wait('window.__preferences.removals.length === 2 && ![...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu child")');
+          assert.deepEqual(await evaluate('window.__preferences.removals.at(-1)'), {
+            target: 'target', topicId: 'menu-child', workstreamId: 'target',
+          });
+          assert.deepEqual(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").workstreams'), ['later']);
+          await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab => tab.textContent.trim() === "Menu child").click()');
+          await wait('window.__preferences.reads.filter(read => read.kind === "topic" && read.id === "menu-child").length > ' + readsBeforeRemoval);
           console.log('preferences-browser: pinning, Inbox, scoped saves, visibility and native move/copy passed');
           window.destroy(); app.exit(0);
         }).catch(error => { console.error(error); app.exit(1); });

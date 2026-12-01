@@ -1,17 +1,19 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
-  import type { TopicDragSource, TopicTransferRequest, NewWorkstreamMoveDraft } from './topicTransfer';
-  import { moveTopicToNewWorkstream } from './topicTransfer';
+  import type { TopicDragSource, TopicTransferRequest, NewWorkstreamTransferDraft } from './topicTransfer';
+  import { transferTopicToNewWorkstream } from './topicTransfer';
 
-  let { source, beforeMove, onMove, onClose }: {
+  let { source, move = true, beforeMove, onMove, onClose }: {
     source: TopicDragSource;
+    move?: boolean;
     beforeMove: () => Promise<void>;
     onMove: (request: TopicTransferRequest) => Promise<void>;
     onClose: () => void;
   } = $props();
 
   let dialog: HTMLDialogElement;
-  let draft = $state<NewWorkstreamMoveDraft>({ id: '', sourceWorkstream: '', title: '', targetWorkstream: '' });
+  let draft = $state<NewWorkstreamTransferDraft>({ id: '', sourceWorkstream: '', title: '', targetWorkstream: '', move: true });
+  const verb = $derived(move ? 'Move' : 'Copy');
   let topicTitle = $state('');
   let suggesting = $state(false);
   let moving = $state(false);
@@ -23,6 +25,7 @@
   onMount(() => {
     draft.id = source.id;
     draft.sourceWorkstream = source.sourceWorkstream;
+    draft.move = move;
     dialog.showModal();
     void suggestName();
   });
@@ -57,7 +60,7 @@
     }
   }
 
-  async function move(): Promise<void> {
+  async function transfer(): Promise<void> {
     if (moving || !draft.title.trim()) return;
     moving = true;
     generation += 1;
@@ -65,7 +68,7 @@
     error = '';
     try {
       await beforeMove();
-      await moveTopicToNewWorkstream(draft, window.workingMemory, onMove);
+      await transferTopicToNewWorkstream(draft, window.workingMemory, onMove);
       onClose();
     } catch (reason) {
       error = reason instanceof Error ? reason.message : String(reason);
@@ -74,7 +77,7 @@
 </script>
 
 <dialog bind:this={dialog} aria-labelledby="new-workstream-move-title" oncancel={(event) => { event.preventDefault(); if (!moving) onClose(); }}>
-  <h2 id="new-workstream-move-title">Move to New Workstream</h2>
+  <h2 id="new-workstream-move-title">{verb} to New Workstream</h2>
   <p>{topicTitle || source.id}</p>
   <label>
     New workstream
@@ -88,8 +91,8 @@
     />
   </label>
   <p>{draft.targetWorkstream
-    ? 'The workstream has been created. Retry Move to finish moving the topic tree.'
-    : 'Creates an In Progress workstream and moves this topic tree into it. Nothing changes until you click Move.'}</p>
+    ? `The workstream has been created. Retry ${verb} to finish transferring the topic tree.`
+    : `Creates an In Progress workstream and ${move ? 'moves' : 'copies'} this topic tree into it. Nothing changes until you click ${verb}.`}</p>
   {#if suggesting}<p role="status">Suggesting a workstream name...</p>{/if}
   {#if suggestionError}<p class="error" role="alert">{suggestionError} You can enter a name manually.</p>{/if}
   {#if error}<p class="error" role="alert">{error}</p>{/if}
@@ -98,8 +101,8 @@
     {#if suggestionError && !draft.targetWorkstream}
       <button onclick={() => void suggestName()} disabled={moving || suggesting}>Retry suggestion</button>
     {/if}
-    <button class="primary" onclick={() => void move()} disabled={moving || !draft.title.trim()}>
-      {moving ? 'Moving...' : draft.targetWorkstream ? 'Retry Move' : 'Move'}
+    <button class="primary" onclick={() => void transfer()} disabled={moving || !draft.title.trim()}>
+      {moving ? (move ? 'Moving...' : 'Copying...') : draft.targetWorkstream ? `Retry ${verb}` : verb}
     </button>
   </footer>
 </dialog>

@@ -62,10 +62,7 @@ export function allRunsForContext(runs: ChatRun[], context: ScopedChatContext | 
 }
 
 export function mergeScopedHistory(runs: ChatRun[], summaries: CommandJournalSummary[]): ChatRun[] {
-  // Live results may be newer than a cached page but still carry the previous journal version.
-  return mergeHistoryRuns(runs, summaries.filter((summary) => !runs.some((run) =>
-    run.journalId === summary.id && (run.unpersistedResult
-      || (run.resourceVersion ?? 0) >= summary.resourceVersion))));
+  return mergeHistoryRuns(runs, summaries);
 }
 
 export async function loadScopedHistory(

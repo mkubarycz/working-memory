@@ -89,6 +89,8 @@ export interface GetDocumentInput {
 
 export interface UpdateDocumentInput {
   id: string;
+  /** Internal ws-topic-transfer copy only; ordinary assignments still consume prior backlogs. */
+  topicTransferMode?: 'copy';
   /** Internal reviewed Gmail receipt/routing migration, never an authored CRUD option. */
   reviewedFlowTopologyMigration?: boolean;
   /** The resource_version the caller believes is current (CAS guard). */
@@ -718,8 +720,12 @@ export function openStore(dbFilePath: string): Store {
     return row ? rowToEnvelope(row) : null;
   }
 
-  function normalizeTopicAssignment(existing: DocumentEnvelope | null, spec: Record<string, unknown>): Record<string, unknown> {
-    if (existing?.kind !== 'Topic') return spec;
+  function normalizeTopicAssignment(
+    existing: DocumentEnvelope | null,
+    spec: Record<string, unknown>,
+    transferMode?: UpdateDocumentInput['topicTransferMode'],
+  ): Record<string, unknown> {
+    if (existing?.kind !== 'Topic' || transferMode === 'copy') return spec;
     const previous = new Set(stringArray(existing.spec.workstreams));
     const requested = stringArray(spec.workstreams);
     if (!requested.some(id => !previous.has(id))) return spec;
@@ -745,7 +751,7 @@ export function openStore(dbFilePath: string): Store {
     if (existing && isFlowKind(existing.kind)) {
       input = { ...input, ...prepareFlowDocument(db, existing.kind, input.spec, input.status, existing, input.reviewedFlowTopologyMigration) };
     }
-    input = { ...input, spec: normalizeTopicAssignment(existing, input.spec) };
+    input = { ...input, spec: normalizeTopicAssignment(existing, input.spec, input.topicTransferMode) };
     if (existing?.kind === 'Workstream' && existing.spec.title === 'Inbox') {
       if (input.spec.title !== 'Inbox') throw new Error('The Inbox workstream cannot be renamed.');
     }
@@ -835,7 +841,7 @@ export function openStore(dbFilePath: string): Store {
         if (document && isFlowKind(document.kind)) {
           input = { ...input, ...prepareFlowDocument(db, document.kind, input.spec, input.status, document) };
         }
-        input = { ...input, spec: normalizeTopicAssignment(document, input.spec) };
+        input = { ...input, spec: normalizeTopicAssignment(document, input.spec, input.topicTransferMode) };
         if (document?.kind === AGENT_KIND) input.spec = validateAgent(input.spec, input.id);
         if (document?.kind === AGENT_MESSAGE_KIND) {
           input.spec = validateMessage(input.spec, input.id);

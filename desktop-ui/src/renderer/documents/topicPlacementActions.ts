@@ -1,6 +1,12 @@
 import type { TopicPlacement, TopicPlacementApply, TopicPlacementSuggestion } from '../../../../control-plane/src/topicPlacementContract';
 import type { SearchBugReportInput } from '../../shared/contracts';
 
+function relationshipEvidence(relation: string, relationship: TopicPlacementSuggestion['workstreamRelationship'],
+  confidence: TopicPlacementSuggestion['workstreamConfidence']): string {
+  if (relationship === 'current') return `${relation} relationship: Current - already authored, not an uncertain recommendation`;
+  return `${relation} confidence: ${confidence ? `${confidence.level} - ${confidence.reason}` : 'unavailable from this backend'}`;
+}
+
 export function placementApplyInput(id: string, result: TopicPlacement, suggestion: TopicPlacementSuggestion): TopicPlacementApply {
   return {
     id, expectedResourceVersion: result.sourceVersion,
@@ -18,10 +24,12 @@ export function placementBugContext(
     context: { document: { id: source.id, title: source.title, kind: 'Topic' } },
     response: null,
     ...(selected ? { supportingEvidence: [
-      `Suggested parent: ${selected.parent?.title ?? 'No new parent recommended'}`,
-      `Suggested workstream: ${selected.workstream.title}`,
-      `Similarity: ${selected.similarity.toFixed(2)}`,
-      `Confidence: ${selected.confidence.level} - ${selected.confidence.reason}`,
+      `${selected.parentRelationship === 'current' ? 'Current' : 'Suggested'} parent: ${selected.parent?.title ?? 'No new parent recommended'}`,
+      `${selected.workstreamRelationship === 'current' ? 'Current' : 'Suggested'} workstream: ${selected.workstream.title}`,
+      `${selected.parent ? 'Parent' : 'Workstream'} similarity: ${selected.similarity.toFixed(2)}`,
+      ...(selected.parent ? [relationshipEvidence('Parent', selected.parentRelationship, selected.parentConfidence)] : []),
+      relationshipEvidence('Workstream', selected.workstreamRelationship, selected.workstreamConfidence),
+      `Joint placement confidence: ${selected.confidence.level} - ${selected.confidence.reason}`,
       selected.evidence === 'parent-membership' ? 'Evidence: parent belongs to this workstream.' : 'Evidence: similar workstream content.',
       ...(result?.limited ? ['Only the first 32,000 body characters were indexed.'] : []),
       `Supporting excerpt:\n${selected.excerpt}`,
@@ -32,6 +40,6 @@ export function placementBugContext(
       arguments: { source, result, selectedSuggestion: selected, capturedAt: new Date().toISOString(),
         note: 'Advisory placement only. Duration was not measured.' },
     }],
-    loading, error, notice: 'Topic auto-triage placement; selection is not an authored relationship.', requestId: null,
+    loading, error, notice: 'Topic auto-triage placement; Current relationships are already authored. Proposed relationships remain advisory until Apply.', requestId: null,
   };
 }

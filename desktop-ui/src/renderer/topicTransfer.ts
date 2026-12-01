@@ -10,13 +10,14 @@ export interface TopicTransferRequest extends TopicDragSource {
   move: boolean;
 }
 
-export interface NewWorkstreamMoveDraft extends TopicDragSource {
+export interface NewWorkstreamTransferDraft extends TopicDragSource {
   title: string;
   targetWorkstream: string;
+  move: boolean;
 }
 
-export async function moveTopicToNewWorkstream(
-  draft: NewWorkstreamMoveDraft,
+export async function transferTopicToNewWorkstream(
+  draft: NewWorkstreamTransferDraft,
   api: Pick<DesktopApi, 'createWorkstream'>,
   transfer: (request: TopicTransferRequest) => Promise<void>,
 ): Promise<void> {
@@ -30,12 +31,12 @@ export async function moveTopicToNewWorkstream(
       id: draft.id,
       sourceWorkstream: draft.sourceWorkstream,
       targetWorkstream: draft.targetWorkstream,
-      move: true,
+      move: draft.move,
     });
   } catch (reason) {
     throw new Error(
-      `Workstream "${draft.title}" was created, but the topic could not be moved. ` +
-      `Retry to move it to the same workstream. ${reason instanceof Error ? reason.message : String(reason)}`,
+      `Workstream "${draft.title}" was created, but the topic could not be ${draft.move ? 'moved' : 'copied'}. ` +
+      `Retry to ${draft.move ? 'move' : 'copy'} it to the same workstream. ${reason instanceof Error ? reason.message : String(reason)}`,
     );
   }
 }
@@ -66,16 +67,21 @@ export function topicTransferRefreshTargets(
   documents: TopicTransferRefreshCandidate[],
   sourceWorkstream: string,
   targetWorkstream: string,
+  selectedPinnedWorkstream?: string,
 ): TopicTransferRefreshTarget[] {
   const targets: TopicTransferRefreshTarget[] = [];
+  const seen = new Set<string>();
   for (const document of documents) {
     if (!document.id) continue;
+    const key = `${document.kind}:${document.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
     if (document.kind === 'topic') {
       targets.push({ kind: 'topic', identifier: document.id, key: `topic:${document.id}` });
       continue;
     }
     if (document.kind === 'workstream' &&
-      (document.id === sourceWorkstream || document.id === targetWorkstream)) {
+      (document.id === sourceWorkstream || document.id === targetWorkstream || document.id === selectedPinnedWorkstream)) {
       targets.push({ kind: 'workstream', identifier: document.id, key: `workstream:${document.id}` });
     }
   }

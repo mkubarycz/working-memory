@@ -85,7 +85,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           onReparentTopic: (id, parent) => fixture.parents.push({ id, parent }),
           onToggleFocus: (workstream, topic) => fixture.focus.push({ workstream, topic }),
           onAddTopic: (workstream, parent) => fixture.children.push({ workstream, parent }),
-          onMoveToNewWorkstream: source => fixture.newWorkstreams.push(source),
+          onMoveToNewWorkstream: (source, move) => fixture.newWorkstreams.push({ ...source, move }),
           async onAction(id, action) {
             fixture.actions.push({ id, action: JSON.parse(JSON.stringify(action)) });
             await new Promise(resolve => fixture.finish = resolve);
@@ -216,8 +216,11 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               { bubbles: true, cancelable: true, clientX: 400, clientY: 200 }))\`);
             await wait("document.querySelector('.active-context-menu')");
           }
-          async function menuClick(title) {
-            await evaluate(\`[...document.querySelectorAll('.active-context-menu button')].find(button => button.textContent.trim() === \${JSON.stringify(title)}).click()\`);
+          async function menuClick(title, operation = 'Move') {
+            await evaluate(\`[...document.querySelectorAll(\${JSON.stringify(
+              title === 'New Workstream...' || ['queued', 'active', 'inbox', 'later'].includes(title)
+                ? '.active-context-submenu[aria-label^="' + operation + '"] button' : '.active-context-menu button'
+            )})].find(button => button.textContent.trim() === \${JSON.stringify(title)}).click()\`);
           }
           await window.loadURL('http://127.0.0.1:${address.port}/backlog-test.html');
           await wait("document.querySelector('.backlog [aria-label=\\"Expand inbox\\"]')");
@@ -341,7 +344,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(await evaluate("getComputedStyle(document.querySelector('.backlog-context-menu')).backgroundColor"), 'rgb(255, 255, 255)');
           await screenshot('backlog-menu');
           assert.deepEqual(await evaluate("[...document.querySelectorAll('.active-context-menu > .active-context-menu-entry > button')].map(button => button.textContent.trim())"),
-            ['Add Child...', 'Remove from Focus', 'Move to...', 'Remove from workstream']);
+            ['Add Child...', 'Remove from Focus', 'Move to...', 'Copy to...', 'Remove from workstream']);
           await menuClick('Remove from Focus');
           assert.deepEqual(await evaluate("window.__backlogTest.focus.at(-1)"), { workstream: 'inbox', topic: 'parent' });
           await menu('.backlog [data-workstream=inbox] .active-row');
@@ -354,10 +357,29 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             { id: 'parent', sourceWorkstream: 'inbox', targetWorkstream: 'queued', move: true });
           await menu('.backlog [data-workstream=inbox] .active-row');
           await menuClick('New Workstream...');
-          assert.deepEqual(await evaluate("window.__backlogTest.newWorkstreams.at(-1)"), { id: 'parent', sourceWorkstream: 'inbox' });
+          assert.deepEqual(await evaluate("window.__backlogTest.newWorkstreams.at(-1)"), { id: 'parent', sourceWorkstream: 'inbox', move: true });
+          await menu('.rail [data-workstream=active] .active-row');
+          assert.deepEqual(await evaluate("[...document.querySelectorAll('.active-context-submenu')].map(menu => [...menu.querySelectorAll('button')].map(button => button.textContent.trim()))"),
+            [['New Workstream...', 'queued', 'inbox', 'later'], ['New Workstream...', 'queued', 'inbox', 'later']]);
+          await menuClick('New Workstream...', 'Copy');
+          assert.deepEqual(await evaluate("window.__backlogTest.newWorkstreams.at(-1)"),
+            { id: 'active-topic', sourceWorkstream: 'active', move: false });
+          await menu('.rail [data-workstream=active] .active-row');
+          await menuClick('queued', 'Copy');
+          assert.deepEqual(await evaluate("window.__backlogTest.transfers.at(-1)"),
+            { id: 'active-topic', sourceWorkstream: 'active', targetWorkstream: 'queued', move: false });
+          await menu('.backlog [data-workstream=inbox] .active-row');
+          await menuClick('New Workstream...', 'Copy');
+          assert.deepEqual(await evaluate("window.__backlogTest.newWorkstreams.at(-1)"),
+            { id: 'parent', sourceWorkstream: 'inbox', move: false });
+          await menu('.backlog .backlog-orphan-topics .active-row');
+          assert.equal(await evaluate("[...document.querySelectorAll('.active-context-menu button')].find(button => button.textContent.trim() === 'Remove from workstream').disabled"), true);
+          await menuClick('queued', 'Copy');
+          assert.deepEqual(await evaluate("window.__backlogTest.transfers.at(-1)"),
+            { id: 'orphan', sourceWorkstream: '', targetWorkstream: 'queued', move: false });
           await menu('.backlog .backlog-orphan-topics .active-row');
           await menuClick('New Workstream...');
-          assert.deepEqual(await evaluate("window.__backlogTest.newWorkstreams.at(-1)"), { id: 'orphan', sourceWorkstream: '' });
+          assert.deepEqual(await evaluate("window.__backlogTest.newWorkstreams.at(-1)"), { id: 'orphan', sourceWorkstream: '', move: true });
           await menu('.backlog [data-workstream=inbox] .active-card-header');
           assert.equal(await evaluate("[...document.querySelectorAll('.active-context-menu button')].some(button => button.textContent.trim() === 'Close Workstream')"), true);
           await evaluate("document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))");

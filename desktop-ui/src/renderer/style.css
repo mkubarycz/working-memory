@@ -592,8 +592,8 @@ button { cursor: pointer; }
 .active-context-menu button:hover:not(:disabled), .active-context-menu button:focus-visible { outline: none; background: var(--desktop-active-hover); color: var(--tree-menu-hover-fg, #ffffff); }
 .active-context-menu button:disabled { cursor: default; opacity: .38; }
 .active-context-menu .codicon { color: var(--desktop-accent); font-size: 15px; }
-.active-context-submenu { position: absolute; top: -5px; left: calc(100% + 4px); z-index: 21; display: grid; visibility: hidden; min-width: 220px; max-width: min(360px, calc(100vw - 8px)); max-height: min(420px, calc(100vh - 8px)); overflow-y: auto; padding: 4px; border: 1px solid var(--tree-menu-border, #505054); background: var(--desktop-active-raised); box-shadow: 0 8px 24px rgba(0, 0, 0, .38); opacity: 0; pointer-events: none; }
-.active-context-submenu.submenu-left { right: calc(100% + 4px); left: auto; }
+.active-context-submenu { position: absolute; top: -5px; left: 100%; z-index: 21; display: grid; visibility: hidden; min-width: 220px; max-width: min(360px, calc(100vw - 8px)); max-height: min(420px, calc(100vh - 8px)); overflow-y: auto; padding: 4px; border: 1px solid var(--tree-menu-border, #505054); background: var(--desktop-active-raised); box-shadow: 0 8px 24px rgba(0, 0, 0, .38); opacity: 0; pointer-events: none; }
+.active-context-submenu.submenu-left { right: 100%; left: auto; }
 .active-context-menu-entry:hover > .active-context-submenu,
 .active-context-menu-entry:focus-within > .active-context-submenu { visibility: visible; opacity: 1; pointer-events: auto; }
 .active-context-submenu-arrow { justify-self: end; }

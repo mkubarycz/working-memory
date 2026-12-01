@@ -11,7 +11,7 @@ import {
   type PanelTopic,
   type PanelTopicsGroup,
 } from '../panelData';
-import { buildAgentMessageVMs, type AgentMessageVM } from './agentMessageVms';
+import { agentMessageTopicIds, buildAgentMessageVMs, type AgentMessageTopicReference, type AgentMessageVM } from './agentMessageVms';
 
 export interface WorkstreamViewModel {
   kind: 'workstream';
@@ -153,9 +153,31 @@ export async function loadWorkstreamViewModel(
     agentMessages,
     workstream.includeClosedTopics !== false,
   );
-  const memberIds = topics
-    .map((topic) => topic.id)
-    .filter((topicId): topicId is string => Boolean(topicId));
+  const scopedMessages = buildAgentMessageVMs(agentMessages, {
+    topicIds: topics.map(topic => topic.id),
+    workstreamIds: [workstream.id],
+  }, now);
+  const topicReferences = new Map<string, AgentMessageTopicReference>(
+    topics.map(topic => [topic.id, { id: topic.id, title: topic.title }]),
+  );
+  const additionalIds = [...new Set(scopedMessages.flatMap(agentMessageTopicIds))]
+    .filter(topicId => !topicReferences.has(topicId));
+  // Only extra linked metadata is read, once per id, with bounded concurrency.
+  for (let offset = 0; offset < additionalIds.length; offset += 8) {
+    await Promise.all(additionalIds.slice(offset, offset + 8).map(async topicId => {
+      try {
+        const [topic] = await client.topicRead({ id: topicId, metadataOnly: true });
+        topicReferences.set(topicId, topic
+          ? { id: topicId, title: topic.title }
+          : { id: topicId, title: null, unavailableReason: 'Topic is missing or not readable.' });
+      } catch (error) {
+        // The client runtime imports Node transports; keep this shared read model browser-safe.
+        if (!(error instanceof Error) || error.name !== 'ControlPlaneClientError') throw error;
+        console.warn('[workstream] Linked Topic context unavailable:', topicId, error);
+        topicReferences.set(topicId, { id: topicId, title: null, unavailableReason: error.message });
+      }
+    }));
+  }
 
   return {
     kind: 'workstream',
@@ -173,10 +195,9 @@ export async function loadWorkstreamViewModel(
     includeClosedTopics: workstream.includeClosedTopics !== false,
     topics: ordered,
     tree: groups.map(treeGroup),
-    agentMessages: buildAgentMessageVMs(agentMessages, {
-
-      topicIds: topics.map((topic) => topic.id),
-      workstreamIds: [workstream.id],
-    }, now),
+    agentMessages: scopedMessages.map(message => ({
+      ...message,
+      topicReferences: agentMessageTopicIds(message).map(topicId => topicReferences.get(topicId)!),
+    })),
   };
 }

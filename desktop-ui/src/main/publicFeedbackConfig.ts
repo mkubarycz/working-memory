@@ -122,12 +122,24 @@ export class PublicFeedbackConfigStore {
   }
 
   read(): Promise<PublicFeedbackConfiguration> {
+    return this.readConfiguration(false);
+  }
+
+  readForNewReport(): Promise<PublicFeedbackConfiguration> {
+    return this.readConfiguration(true);
+  }
+
+  private readConfiguration(recoverExpired: boolean): Promise<PublicFeedbackConfiguration> {
     return this.serialize(async () => {
-      const device = await this.device() ?? await this.newDevice();
+      let device = await this.device() ?? await this.newDevice();
       if (this.registeringId === device.id) await this.register(device);
       else {
         const settings = await this.deviceStatus(device);
         if (settings.state === 'pending') await this.register(device);
+        else if (settings.state === 'expired' && recoverExpired) {
+          device = await this.newDevice();
+          await this.register(device);
+        }
         else if (!settings.enabled) throw new Error(
           `Feedback credentials are ${settings.state}. Create a new connection in Settings > Feedback; saved credentials were not replaced and no upload was attempted.`);
       }

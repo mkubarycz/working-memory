@@ -11,7 +11,7 @@ import { buildWorkstreamPanels } from '../../shared/panelData';
 import type { Topic, Workstream } from '../../shared/controlPlaneClient';
 import { build } from 'esbuild';
 
-async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = null) {
+async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = null, alertContext = false) {
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
     const directory = await mkdtemp(fileURLToPath(new URL('./.tabs-browser-', import.meta.url)));
@@ -21,6 +21,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
     const workstreams: Workstream[] = ['first', 'second', 'third', 'fourth'].map(id => ({
       id, title: id, status: 'progress', position: 0, closure: null,
       opened_at: 1, updated_at: 1, closed_at: null, resourceVersion: 1,
+      ...(alertContext && id === 'first' ? { pinned: true } : {}),
     }));
     const railTopic: Topic = {
       id: 'placement-canonical', title: 'Rail topic', body: '', topicType: 'type', status: 'open',
@@ -49,8 +50,9 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
       const model = (kind, id) => ({ kind, id: kind === 'topic' ? 'placement-canonical' : id,
         title: kind === 'topic' ? 'placement-preview' : state.titles?.[id] ?? id, status: kind === 'workstream' ? 'progress' : 'open',
         createdAt: 1, updatedAt: 1, closure: null, resourceVersion: state.version ?? 1, editable: !!state.editable,
-        topics: [], tree: [], agentMessages: [], body: '', parents: [], children: [],
+        topics: [], tree: [], agentMessages: [], body: kind === 'topic' ? state.topicBody ?? '' : '', parents: [], children: [],
         workstreams: [], focusedWorkstreams: [], topicTypes: [] });
+      state.model = model;
       const environment = { id: 'tab-test', port: 7717, displayName: 'Tab test',
         mcpUrl: 'http://127.0.0.1:7717/mcp', source: 'sandbox' };
       const storageKey = 'working-memory.desktop.document-tabs:v1:tab-test';
@@ -141,11 +143,15 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
         getActivePanel: async () => (${JSON.stringify(panel)}),
         getChatHistory: async () => ({ journals: [] }),
         getAgentMessages: async () => [],
+        setAgentMessageStatus: async (id, status) => { (state.statusCalls ??= []).push({id,status}); },
+        recordAgentMessageDecision: async (id, decision) => { (state.decisions ??= []).push({id,decision}); },
+        snoozeAgentMessage: async (id, dueAt) => { (state.snoozes ??= []).push({id,dueAt}); },
         listContainerApps: async () => [],
         getInstanceFeatures: async () => ({ hostTasks: false, search: false }),
         suggestTopicPlacement: async () => ({ state: 'ready', sourceVersion: state.version ?? 1, limited: false,
           suggestions: [{ parent: null, workstream: { id: 'destination', title: 'Destination', resourceVersion: 1 },
             similarity: 0.8, confidence: { level: 'high', reason: 'Fixture evidence' },
+            parentConfidence: null, workstreamConfidence: { level: 'high', reason: 'Fixture workstream evidence' },
             excerpt: 'Fixture', evidence: 'workstream-semantic' }] }),
         applyTopicPlacement: async input => { state.applied=input; },
         getInstanceAccess: async () => ({ requests: [], clients: [] }),
@@ -188,7 +194,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1400, height: 900, enableLargerThanScreen: true,
-            webPreferences: { backgroundThrottling: false, ...(${catalogMode !== null} ? {offscreen:true} : {}) } });
+            webPreferences: { backgroundThrottling: false, ...(${catalogMode !== null || alertContext} ? {offscreen:true} : {}) } });
           window.webContents.on('console-message', event => console.error(event.message));
           const evaluate = code => window.webContents.executeJavaScript(code);
           const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -251,6 +257,158 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           const url = 'http://127.0.0.1:${address.port}/tabs-test.html';
           await window.loadURL(url);
           await wait('document.querySelectorAll(".document-tab").length === 4');
+          if (${alertContext}) {
+            await wait('innerWidth===1400 && innerHeight===900');
+            await evaluate(\`{
+              const state=window.__tabsTest;
+              const refs=[{id:'z-primary',title:'Z first authored Topic with a deliberately long title that must ellipsize without hiding the additional linked Topic count'},
+                {id:'a-secondary',title:'A second Topic'},{id:'third-topic',title:'Third Topic'},{id:'fourth-topic',title:'Fourth Topic'}];
+              const message=(id,title,extra={})=>({id,title,agentId:'agent',agentName:'Context Agent',
+                description:'**'+id+' exact alert body**',recommendedAction:'Review '+id,status:'open',category:'completion',
+                severity:'info',attention:false,createdAt:1,updatedAt:1,topics:refs.map(ref=>ref.id),relations:[],topicReferences:refs,...extra});
+              const target=message('specific-alert','Specific workstream alert');
+              const other=message('other-alert','Other alert on the same Topic');
+              const fresh=message('fresh-alert','Alert newer than the cached Topic');
+              const wide=message('wide-alert','Workstream notice',{topics:[],topicReferences:[]});
+              const missing=message('missing-alert','Missing primary Topic',{topics:['missing','a-secondary'],topicReferences:[
+                {id:'missing',title:null,unavailableReason:'Topic is missing or not readable.'},refs[1]]});
+              const late=message('late-alert','Delayed Topic navigation',{topics:['late-topic'],
+                topicReferences:[{id:'late-topic',title:'Delayed Topic'}]});
+              const approval=message('approval-alert','Record a decision',{category:'approval'});
+              const reminder=message('reminder-alert','Snooze without navigation',{category:'reminder',dueAt:Math.floor(Date.now()/1000)+3600});
+              state.platformVMs={
+                'alert-source':{...state.model('workstream','alert-source'),title:'Alert source',agentMessages:[target,other,wide,missing,late,approval,reminder,fresh]},
+                'z-primary':{...state.model('topic','z-primary'),id:'z-primary',title:refs[0].title,body:'Topic page body',agentMessages:[other,target]},
+                'late-topic':{...state.model('topic','late-topic'),id:'late-topic',title:'Delayed Topic',agentMessages:[late]},
+                'first':{...state.model('workstream','first'),title:'first',pinned:true,agentMessages:[target]},
+              };
+              for (const value of [wide,missing]) state.platformVMs[value.id]={kind:'AgentMessage',id:value.id,title:value.title,
+                createdAt:1,updatedAt:1,resourceVersion:1,spec:[{key:'description',value:value.description}]};
+              state.open('workstream','alert-source');
+            }\`);
+            await wait('document.querySelector(".message-topic-link")');
+            const card = id => 'document.querySelector(\\'.document-host article[data-agent-message-id="'+id+'"]\\')';
+            const target = card('specific-alert');
+            async function nativeClick(expression, background=false) {
+              const point=await evaluate(\`(() => {
+                const element=\${expression};element.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+                const r=element.getBoundingClientRect();
+                const x=Math.round(r.left+(\${background}?8:r.width/2)),y=Math.round(\${background}?r.bottom-5:r.top+r.height/2);
+                return {x,y,hit:element.contains(document.elementFromPoint(x,y))};
+              })()\`);
+              assert.ok(point.hit,'Native input must hit the visible control/card');
+              window.webContents.sendInputEvent({type:'mouseMove',x:point.x,y:point.y});
+              window.webContents.sendInputEvent({type:'mouseDown',button:'left',x:point.x,y:point.y,clickCount:1});
+              window.webContents.sendInputEvent({type:'mouseUp',button:'left',x:point.x,y:point.y,clickCount:1});
+              await delay(30);
+            }
+            const selectSource = async () => {
+              await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab=>tab.textContent.trim()==="Alert source").click()');
+              await wait('document.querySelector(".message-topic-link")');
+            };
+            const assertExpanded = async id => {
+              await wait('document.querySelector(".document-host .agent-message-tile.expanded")?.dataset.messageId==='+JSON.stringify(id));
+              await wait('document.getAnimations().every(animation=>animation.playState==="finished")');
+              await wait('(() => {const tile=document.querySelector(".document-host .agent-message-tile.expanded"),r=tile.getBoundingClientRect(),s=tile.parentElement.getBoundingClientRect();return r.left>=s.left-3&&r.right<=s.right+3;})()');
+              assert.ok((await selected()).startsWith('Z first authored Topic'));
+              assert.ok(await evaluate('document.querySelector(".document-tab.selected .document-tab-select").title.includes("working-memory://open/topic/z-primary")'));
+              assert.equal(await evaluate('document.querySelectorAll(".document-host .agent-message-tile.expanded").length'),1);
+              assert.ok(await evaluate(card(id)+'.querySelector(".message-details .markdown-body").innerText.includes('+JSON.stringify(id+' exact alert body')+')'));
+              assert.equal(await evaluate(card(id)+'.querySelector(".message-details").inert'),false);
+              assert.ok(await evaluate('(() => {const r='+card(id)+'.querySelector(".message-details .markdown-body").getBoundingClientRect();return r.height>0&&r.top>=0&&r.top<innerHeight;})()'),
+                'The specific expanded alert body must be visible in the actual Topic page viewport');
+            };
+            assert.equal(await selected(),'Alert source');
+            await evaluate('document.querySelector(".document-tab.selected .document-tab-select").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
+            assert.ok(await evaluate(target+'.querySelector(".message-topic-link").textContent.startsWith("Z first authored")'));
+            assert.equal(await evaluate(target+'.querySelector(".more-topics").textContent'),'+3 more');
+            assert.equal(await evaluate(target+'.querySelector(".message-title").getAttribute("aria-expanded")'),null);
+            assert.ok((await evaluate(target+'.querySelector(".message-title").getAttribute("aria-label")')).startsWith('Open Topic: Z first'));
+            assert.equal(await evaluate(target+'.querySelector(".message-details").innerText'),'');
+            assert.ok(await evaluate('(() => {const link='+target+'.querySelector(".message-topic-link");return link.scrollWidth>link.clientWidth && getComputedStyle(link).textOverflow==="ellipsis" && link.title===link.textContent;})()'));
+            assert.ok(await evaluate('(() => {const card='+target+',more=card.querySelector(".more-topics").getBoundingClientRect(),r=card.getBoundingClientRect();return more.right<=r.right&&more.width>0&&card.scrollWidth<=card.clientWidth;})()'));
+            assert.ok(await evaluate('(() => {const card='+target+',header=card.querySelector("header"),controls=header.querySelector(".header-controls"),r=controls.getBoundingClientRect(),buttons=[...controls.querySelectorAll("button")].map(button=>button.getBoundingClientRect());return Math.abs(r.right-card.getBoundingClientRect().right+11)<2&&buttons.every(button=>Math.abs(button.top-r.top)<1&&button.right<=r.right)&&header.contains(card.querySelector("[aria-label=Acknowledge]"))&&header.contains(card.querySelector("[aria-label=Resolve]"))&&header.contains(card.querySelector(".show-full-alert"));})()'));
+            for (const [index, action, status] of [[0,'Acknowledge','acknowledged'],[1,'Resolve','resolved']]) {
+              await nativeClick(target+'.querySelector("header [aria-label='+action+']")');
+              await wait('window.__tabsTest.statusCalls?.length==='+JSON.stringify(index+1));
+              assert.deepEqual(await evaluate('window.__tabsTest.statusCalls['+index+']'),{id:'specific-alert',status});
+              assert.equal(await selected(),'Alert source','Header status actions must not navigate');
+              assert.equal(await evaluate('document.querySelector(".document-host .agent-message-tile.expanded")'),null);
+            }
+            await nativeClick(card('reminder-alert')+'.querySelector("[aria-label=Snooze]")');
+            await wait('document.querySelector("dialog[open]")');
+            assert.equal(await selected(),'Alert source','Snooze must not navigate');
+            await evaluate('document.querySelector("dialog[open]").close()');
+            await wait('!document.querySelector("dialog[open]")');
+            await nativeClick(card('approval-alert')+'.querySelector("input")');
+            await evaluate('(() => {const input='+card('approval-alert')+'.querySelector("input");input.value="Reviewer";input.dispatchEvent(new Event("input",{bubbles:true}));})()');
+            await nativeClick(card('approval-alert')+'.querySelector("[aria-label=\\\\"Record approved\\\\"]")');
+            await wait('window.__tabsTest.decisions?.length===1');
+            assert.equal(await selected(),'Alert source','Recorded decisions must not navigate');
+            assert.equal(await evaluate('window.__tabsTest.decisions[0].id'),'approval-alert');
+            await nativeClick(target+'.querySelector(".message-topic-link")');
+            await assertExpanded('specific-alert');
+            await evaluate('document.querySelector(".document-tab.selected .document-tab-select").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
+            const tabOrder=await order();
+            await nativeClick(target+'.querySelector(".show-full-alert")');
+            await wait('!document.querySelector(".document-host .agent-message-tile.expanded")');
+            await delay(250);
+            assert.equal(await evaluate('document.querySelector(".document-host .agent-message-tile.expanded")'),null,
+              'The one-shot reveal must not reopen an alert the user minimized');
+            await selectSource();
+            await nativeClick(card('other-alert')+'.querySelector(".message-title")');
+            await assertExpanded('other-alert');
+            assert.deepEqual(await order(),tabOrder,'Existing Topic tab must be reused without relocation or duplication');
+            await selectSource();
+            await nativeClick(target,true);
+            await assertExpanded('specific-alert');
+            assert.deepEqual(await order(),tabOrder,'Card background opens the same first Topic');
+            await selectSource();
+            await nativeClick(target+'.querySelector(".show-full-alert")');
+            await assertExpanded('specific-alert');
+            assert.deepEqual(await order(),tabOrder,'The Workstream open icon navigates instead of expanding inline');
+            await selectSource();
+            const primaryReads=await evaluate('window.__tabsTest.reads.filter(id=>id==="z-primary").length');
+            await evaluate('window.__tabsTest.platformVMs["z-primary"].agentMessages.push(window.__tabsTest.platformVMs["alert-source"].agentMessages.find(message=>message.id==="fresh-alert"))');
+            await nativeClick(card('fresh-alert')+'.querySelector(".message-title")');
+            await assertExpanded('fresh-alert');
+            assert.equal(await evaluate('window.__tabsTest.reads.filter(id=>id==="z-primary").length'),primaryReads+1,
+              'A Topic cached before the alert must refresh its messages to reveal the requested alert');
+            assert.deepEqual(await order(),tabOrder);
+            await selectSource();
+            await nativeClick(card('wide-alert')+'.querySelector(".message-title")');
+            await wait('document.querySelector(".document-host .kind-badge")?.textContent==="AgentMessage"');
+            assert.equal(await selected(),'Workstream notice');
+            assert.equal(await evaluate('window.__tabsTest.reads.at(-1)'),'wide-alert');
+            await selectSource();
+            assert.ok(await evaluate(card('missing-alert')+'.innerText.includes("Topic unavailable")'));
+            assert.ok(await evaluate(card('missing-alert')+'.innerText.includes("+1 more")'));
+            await nativeClick(card('missing-alert')+'.querySelector(".message-title")');
+            await wait('document.querySelector(".document-host h1.title")?.textContent==="Missing primary Topic"');
+            assert.equal(await selected(),'Missing primary Topic');
+            assert.equal(await evaluate('window.__tabsTest.reads.at(-1)'),'missing-alert');
+            assert.equal(await evaluate('window.__tabsTest.reads.includes("a-secondary")'),false,
+              'An unavailable primary must not silently open another Topic');
+            await selectSource();
+            await evaluate('window.__tabsTest.hold="late-topic"');
+            await nativeClick(card('late-alert')+'.querySelector(".message-title")');
+            await wait('window.__tabsTest.release && window.__tabsTest.reads.includes("late-topic")');
+            await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab=>tab.textContent.trim()==="second").click();window.__tabsTest.release()');
+            await delay(100);
+            assert.equal(await selected(),'second','Late async navigation must not steal the selected tab or apply a stale reveal');
+            assert.equal(await evaluate('[...document.querySelectorAll(".document-tab-label")].some(tab=>tab.textContent==="Delayed Topic")'),false);
+            await nativeClick('document.querySelector(".topic-backlog-button")');
+            await wait('document.querySelector("[aria-label=Workstreams] [role=tab]")');
+            await nativeClick('[...document.querySelectorAll("[aria-label=Workstreams] [role=tab]")].find(tab=>tab.textContent==="first")');
+            await wait('document.querySelector("[aria-label=Workstreams] [role=tab][aria-selected=true]")?.textContent==="first"');
+            await wait('document.querySelector(".message-topic-link")');
+            assert.equal(await evaluate('document.querySelector(".document-host .message-details").innerText'),'');
+            await nativeClick(target+'.querySelector(".message-topic-link")');
+            await assertExpanded('specific-alert');
+            assert.equal(await evaluate('[...document.querySelectorAll(".document-tab-label")].filter(tab=>tab.textContent.startsWith("Z first")).length'),1);
+            console.log('tabs-browser: Workstream first Topic context, specific visible alert reveal, tab reuse, fallback, action isolation, stale navigation and Backlog navigation passed');
+            window.destroy();app.exit(0);return;
+          }
           if (${catalogMode !== null}) {
             await wait('innerWidth===1400 && innerHeight===900');
             const mode=${JSON.stringify(catalogMode)},label=mode==='flows'?'Flow':'Runner';
@@ -327,6 +485,39 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           assert.equal(await selected(), 'second');
           assert.equal(await evaluate('document.querySelector(".document-tab-select").draggable'), true);
           assert.equal(await evaluate('document.querySelector(".document-tab-close").draggable'), false);
+
+          await evaluate(\`window.__tabsTest.topicBody = '[New workstream](working-memory://open/workstream/linked) [Existing workstream](working-memory://open/workstream/second)';
+            window.__tabsTest.open('topic', 'placement-canonical')\`);
+          await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent === "placement-preview"');
+          assert.deepEqual(await order(), ['first', 'second', 'placement-preview', 'third', 'fourth']);
+          await evaluate('document.querySelector(".document-tab.selected .document-tab-select").dispatchEvent(new MouseEvent("dblclick", {bubbles:true}))');
+          await wait('document.querySelector(".document-tab.preview") === null');
+          async function clickDocumentLink(id) {
+            const point = await evaluate(\`(() => {
+              const link = document.querySelector('.document-host .markdown-body a[href="working-memory://open/workstream/'+\${JSON.stringify(id)}+'"]');
+              link.scrollIntoView({block:'nearest',inline:'nearest'});
+              const bounds = link.getBoundingClientRect();
+              const x = Math.round(bounds.left+bounds.width/2), y = Math.round(bounds.top+bounds.height/2);
+              return {x,y,hit:link.contains(document.elementFromPoint(x,y))};
+            })()\`);
+            assert.ok(point.hit, 'Native document input must hit the rendered Working Memory link');
+            window.webContents.sendInputEvent({type:'mouseDown',button:'left',x:point.x,y:point.y,clickCount:1});
+            window.webContents.sendInputEvent({type:'mouseUp',button:'left',x:point.x,y:point.y,clickCount:1});
+          }
+          await clickDocumentLink('linked');
+          await wait('document.querySelector(".document-tab.selected .document-tab-label")?.textContent === "linked"');
+          const linkedOrder = ['first', 'second', 'placement-preview', 'linked', 'third', 'fourth'];
+          assert.deepEqual(await order(), linkedOrder, 'An in-document link must insert immediately after the source tab');
+          assert.deepEqual((await persisted()).tabs.map(tab => tab.identifier), ['first', 'second', 'placement-canonical', 'third', 'fourth']);
+          await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab => tab.textContent.trim() === "placement-preview").click()');
+          await clickDocumentLink('second');
+          await wait('document.querySelector(".document-tab.selected .document-tab-label")?.textContent === "second"');
+          assert.deepEqual(await order(), linkedOrder, 'Following a link to an existing tab must not move or duplicate it');
+          assert.equal(await evaluate('document.querySelector(".document-tab.preview .document-tab-label").textContent'), 'linked');
+          console.log('tabs-browser: native in-document links open beside the source and reuse existing tabs without relocation');
+          await evaluate('localStorage.removeItem("working-memory.desktop.document-tabs:v1:tab-test")');
+          await window.loadURL(url);
+          await wait('document.querySelectorAll(".document-tab").length === 4');
 
           await drag('first', 'fourth', true);
           assert.deepEqual(await order(), ['second', 'third', 'fourth', 'first']);
@@ -697,7 +888,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           assert.deepEqual(await order(), ['third', 'pin-preview', 'fourth', 'first', 'second']);
           await evaluate('window.__tabsTest.open("workstream","after-unpin")');
           await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent === "after-unpin"');
-          assert.deepEqual(await order(), ['third', 'after-unpin', 'pin-preview', 'fourth', 'first', 'second']);
+          assert.deepEqual(await order(), ['third', 'pin-preview', 'after-unpin', 'fourth', 'first', 'second']);
           assert.deepEqual((await persisted()).tabs.filter(tab=>tab.pinned).map(tab=>tab.identifier), ['third']);
           await window.loadURL(url);
           await wait('document.querySelectorAll(".document-tab").length === 5');
@@ -842,11 +1033,16 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
       const { stdout, stderr } = await promisify(execFile)(executable, [script], {
         timeout: 60_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
+      if (alertContext) {
+        expect(stdout, stderr).toContain('tabs-browser: Workstream first Topic context, specific visible alert reveal, tab reuse, fallback, action isolation, stale navigation and Backlog navigation passed');
+        return;
+      }
       if (catalogMode) {
         expect(stdout, stderr).toContain('tabs-browser: '+catalogMode+' Add waits for initial snapshot, preserves failure, recovers and selects the new native editor');
         return;
       }
       expect(stdout, stderr).toContain('tabs-browser: reorder, cancellation, persistence, previews and close actions passed');
+      expect(stdout, stderr).toContain('tabs-browser: native in-document links open beside the source and reuse existing tabs without relocation');
       expect(stdout, stderr).toContain('tabs-browser: activation refresh, cached content and retry passed');
       expect(stdout, stderr).toContain('tabs-browser: unsaved edits and inactive save completion passed');
       expect(stdout, stderr).toContain('tabs-browser: manual selection history and inactive close passed');
@@ -871,4 +1067,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
 it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each(['flows', 'runners'] as const)(
   'waits for the initial %s catalog before Add, preserves load errors and opens the created editor after polling recovery',
   mode => runDocumentTabsBrowser(mode), 90_000,
+);
+
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
+  'opens the first Workstream alert Topic with that specific alert visible, reusing tabs and preserving action isolation',
+  () => runDocumentTabsBrowser(null, true), 90_000,
 );

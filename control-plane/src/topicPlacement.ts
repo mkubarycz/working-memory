@@ -1,6 +1,6 @@
 import type { Store, DocumentEnvelope } from './store.js';
-import { EMBEDDING_MODEL, EMBEDDING_TEXT_LIMIT, matchConfidence } from './embeddingContract.js';
-import { HYBRID_CANDIDATE_LIMIT, hybridRanks, lexicalCandidates, lexicalConfidence, refreshDocumentSearch } from './documentSearch.js';
+import { EMBEDDING_MODEL, EMBEDDING_TEXT_LIMIT, matchConfidence, type MatchConfidence } from './embeddingContract.js';
+import { HYBRID_CANDIDATE_LIMIT, hybridRanks, lexicalCandidates, lexicalConfidence, refreshDocumentSearch, type LexicalEvidence } from './documentSearch.js';
 import { similarity, vector } from './topicEmbeddings.js';
 import { validateSpec } from './kinds/registry.js';
 import { stringArray } from './kinds/topic/topic.js';
@@ -31,6 +31,20 @@ const reference = (document: DocumentEnvelope) => ({
   resourceVersion: document.metadata.resourceVersion,
 });
 
+function hasBacklogMembership(store: Store, topic: DocumentEnvelope): boolean {
+  return stringArray(topic.spec.workstreams).some(id =>
+    store.getDocument({ id, kind: 'Workstream' })?.spec.status === 'backlog');
+}
+
+// Template vocabulary can verify an occurrence without establishing placement relevance.
+const placementBoilerplate = new Set(('a an and are as at be been being bug bugs by can criteria description do does '
+  + 'expected actual behavior behaviour for from in is it its issue issues new not of on or report reports reproduce '
+  + 'reproduction result results search should steps summary task that the this title to topic using was were with acceptance').split(' '));
+function hasPlacementContent(text: string): boolean {
+  return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
+    .some(term => /\p{L}/u.test(term) ? !placementBoilerplate.has(term) : term.length >= 3);
+}
+
 export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boolean): TopicPlacement {
   const input = topicPlacementInputSchema.parse(raw);
   const topic = store.getDocument({ id: input.id, kind: 'Topic' });
@@ -51,10 +65,18 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   refreshDocumentSearch(store.db);
   const source = vector(indexed.centroid);
   const forbidden = forbiddenParents(store, input.id);
-  const suggestions: Array<Omit<TopicPlacementSuggestion, 'confidence'> & { limited: boolean }> = [];
-  const neighbors = new Map<string, { title: string; similarity: number; parents: string[]; workstreams: string[]; limited: boolean }>();
+  const currentParents = new Set(stringArray(topic.spec.parents));
+  const currentWorkstreams = new Set(stringArray(topic.spec.workstreams));
+  const sourceHasContent = hasPlacementContent(`${topic.spec.title ?? ''}\n${topic.spec.body ?? ''}`);
+  type Candidate = Omit<TopicPlacementSuggestion, 'confidence' | 'parentConfidence' | 'workstreamConfidence'
+    | 'parentRelationship' | 'workstreamRelationship'> & { limited: boolean };
+  const suggestions: Candidate[] = [];
+  const neighbors = new Map<string, { title: string; similarity: number; parents: string[]; workstreams: string[]; limited: boolean; excerpt: string }>();
+  const workstreamEvidence = new Map<string, { title: string; similarity: number; limited: boolean; excerpt: string }>();
+  const allowBacklog = hasBacklogMembership(store, topic);
   const liveWorkstreams = new Map(store.listDocuments({ kind: 'Workstream' })
-    .filter(document => document.spec.status !== 'closed').map(document => [document.metadata.id, document]));
+    .filter(document => document.spec.status !== 'closed' && (allowBacklog || document.spec.status !== 'backlog'))
+    .map(document => [document.metadata.id, document]));
   for (const row of store.db.prepare(`SELECT r.id, r.kind, r.resource_version, i.centroid, i.limited,
     s.title, substr(s.body, 1, 600) AS excerpt,
     json_extract(r.spec, '$.status') AS status,
@@ -69,24 +91,25 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
     const score = similarity(source, vector(row.centroid));
     const excerpt = String(row.excerpt);
     const limited = !!indexed.limited || !!row.limited;
+    if (row.kind === 'Workstream') workstreamEvidence.set(id, { title: String(row.title), similarity: score, limited, excerpt });
     if (row.kind === 'Topic') {
       const workstreams = stringArray(JSON.parse(String(row.workstreams)));
       neighbors.set(id, { title: String(row.title), similarity: score,
-        parents: stringArray(JSON.parse(String(row.parents))), workstreams, limited });
+        parents: stringArray(JSON.parse(String(row.parents))), workstreams, limited, excerpt });
       if (row.status === 'closed') continue;
       for (const workstreamId of workstreams) {
         const workstream = liveWorkstreams.get(workstreamId);
         if (!workstream) continue;
-        if (stringArray(topic.spec.parents).includes(id) && stringArray(topic.spec.workstreams).includes(workstreamId)) continue;
+        if (currentParents.has(id) && currentWorkstreams.has(workstreamId)) continue;
         suggestions.push({ parent: { id, title: String(row.title), resourceVersion: Number(row.resource_version) },
           workstream: reference(workstream), similarity: score, limited, excerpt, evidence: 'parent-membership' });
       }
-    } else if (liveWorkstreams.has(id) && !stringArray(topic.spec.workstreams).includes(id)) {
+    } else if (liveWorkstreams.has(id) && !currentWorkstreams.has(id)) {
       suggestions.push({ parent: null, workstream: reference(liveWorkstreams.get(id)!),
         similarity: score, limited, excerpt, evidence: 'workstream-semantic' });
     }
   }
-  const evidenceId = (suggestion: TopicPlacementSuggestion | Omit<TopicPlacementSuggestion, 'confidence'>) =>
+  const evidenceId = (suggestion: Pick<Candidate, 'parent' | 'workstream'>) =>
     suggestion.parent?.id ?? suggestion.workstream.id;
   const eligible = new Map(suggestions.map(suggestion => [evidenceId(suggestion), suggestion.similarity]));
   const lexical = lexicalCandidates(store.db, new Set(eligible.keys()), { sourceId: input.id });
@@ -101,11 +124,30 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   const neighborLexical = lexicalCandidates(store.db, new Set(neighborPairs.keys()), { sourceId: input.id });
   const neighborRanks = hybridRanks(new Map([...neighbors].filter(([id]) => neighborPairs.has(id))
     .map(([id, neighbor]) => [id, neighbor.similarity])), neighborLexical);
+  const contentEvidence = (id: string, document: { title: string; similarity: number; limited: boolean; excerpt: string }, literal?: LexicalEvidence) => {
+    let excerpt = document.excerpt, passageScore = -1;
+    for (const passage of store.db.prepare('SELECT excerpt, vector FROM topic_embedding_passages WHERE topic_id = ?').iterate(id)) {
+      const score = similarity(source, vector(passage.vector));
+      if (score > passageScore) { passageScore = score; excerpt = String(passage.excerpt); }
+    }
+    const semantic = matchConfidence(passageScore, document.similarity, false, document.limited);
+    const meaningfulTerms = literal?.terms.filter(hasPlacementContent);
+    if (literal && meaningfulTerms?.length) excerpt = literal.excerpt;
+    const confidence: MatchConfidence = !sourceHasContent || !hasPlacementContent(`${document.title}\n${excerpt}`)
+      ? { level: 'low', reason: 'Only generic placement/template content is available; it does not establish relevant placement evidence.' }
+      : meaningfulTerms?.length ? lexicalConfidence({ terms: meaningfulTerms, excerpt })
+      : literal ? { level: semantic.level,
+        reason: `${lexicalConfidence(literal).reason} Only generic placement/template terms matched; they do not raise confidence. ${semantic.reason}` }
+      : semantic;
+    return { excerpt, confidence };
+  };
   const support = new Map<string, { weight: number; examples: Array<{ id: string; title: string }>; strong: number; limited: boolean }>();
   let totalWeight = 0, organized = 0;
   for (const [id] of [...neighborRanks].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, HYBRID_CANDIDATE_LIMIT)) {
     const neighbor = neighbors.get(id)!;
     const destinations = neighborPairs.get(id)!;
+    const strong = neighbor.similarity >= 0.65
+      && contentEvidence(id, neighbor, neighborLexical.get(id)).confidence.level === 'high';
     // Each authored example has one vote budget, divided across its eligible pairs.
     const weight = neighborLexical.has(id) ? 1 : neighbor.similarity;
     totalWeight += weight;
@@ -114,7 +156,7 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
       const evidence = support.get(key) ?? { weight: 0, examples: [], strong: 0, limited: false };
       evidence.weight += weight / destinations.size;
       evidence.examples.push({ id, title: neighbor.title });
-      evidence.strong += Number(neighbor.similarity >= 0.65);
+      evidence.strong += Number(strong);
       evidence.limited ||= neighbor.limited;
       support.set(key, evidence);
     }
@@ -132,17 +174,16 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   ranked.sort((a, b) => placementRank(b) - placementRank(a)
     || Number(b.parent !== null) - Number(a.parent !== null)
     || (a.parent?.id ?? '').localeCompare(b.parent?.id ?? '') || a.workstream.id.localeCompare(b.workstream.id));
+  const workstreamConfidences = new Map<string, MatchConfidence>();
+  const confidenceOrder = { low: 0, medium: 1, high: 2 };
+  const lowerLevel = (a: MatchConfidence['level'], b: MatchConfidence['level']) => confidenceOrder[a] < confidenceOrder[b] ? a : b;
   const selected = ranked.slice(0, input.limit).map(candidate => {
     const { limited, ...suggestion } = candidate;
     const literal = lexical.get(evidenceId(suggestion));
-    let excerpt = literal?.excerpt ?? suggestion.excerpt, passageScore = -1;
-    for (const passage of store.db.prepare('SELECT excerpt, vector FROM topic_embedding_passages WHERE topic_id = ?').iterate(evidenceId(suggestion))) {
-      const score = similarity(source, vector(passage.vector));
-      if (score > passageScore) { passageScore = score; if (!literal) excerpt = String(passage.excerpt); }
-    }
+    const { excerpt, confidence: directConfidence } = contentEvidence(evidenceId(suggestion),
+      { ...candidate, title: suggestion.parent?.title ?? suggestion.workstream.title }, literal);
     const evidence = structural(candidate);
-    const directConfidence = literal ? lexicalConfidence(literal) : matchConfidence(passageScore, suggestion.similarity, false, limited);
-    const confidence = evidence ? {
+    const neighborhood: MatchConfidence | undefined = evidence ? {
       level: evidence.strong >= 2 && evidence.weight === totalWeight && !evidence.limited ? 'medium' as const : 'low' as const,
       reason: `Authored neighborhood support: ${evidence.examples.length} of ${organized} similar organized topics support this parent/workstream pair. `
         + `Weighted support: ${evidence.weight.toFixed(2)} of ${totalWeight.toFixed(2)} organized vote weight. `
@@ -150,8 +191,52 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
         + `Examples: ${evidence.examples.slice(0, 3).map(example => `${JSON.stringify(example.title)} (${example.id})`).join(', ')}. `
         + `This is structural evidence, not a probability or routing instruction. Similarity and excerpt describe the proposed parent, not these examples. `
         + `Direct evidence: ${directConfidence.reason}`,
-    } : directConfidence;
-    return { ...suggestion, excerpt, confidence };
+    } : undefined;
+    const parentRelationship: TopicPlacementSuggestion['parentRelationship'] =
+      suggestion.parent ? currentParents.has(suggestion.parent.id) ? 'current' : 'proposed' : null;
+    const workstreamRelationship: TopicPlacementSuggestion['workstreamRelationship'] =
+      currentWorkstreams.has(suggestion.workstream.id) ? 'current' : 'proposed';
+    const parentConfidence = parentRelationship === 'proposed' ? {
+      level: neighborhood ? lowerLevel(neighborhood.level, directConfidence.level) : directConfidence.level,
+      reason: (neighborhood
+        ? `Parent content evidence: ${directConfidence.level}; authored parent/workstream recommendation evidence: ${neighborhood.level}. The lower level is shown. ${neighborhood.reason}`
+        : `Parent content evidence: ${directConfidence.reason}`)
+        + ' This is not a probability or confirmation of a parent relationship.' } : null;
+    const workstreamId = suggestion.workstream.id;
+    let workstreamConfidence: MatchConfidence | null = null;
+    if (workstreamRelationship === 'proposed') {
+      let direct = workstreamConfidences.get(workstreamId);
+      if (!direct) {
+        const document = workstreamEvidence.get(workstreamId);
+        if (!document) throw new Error('Workstream placement evidence is unavailable. Suggest placement again.');
+        direct = contentEvidence(workstreamId, document, lexical.get(workstreamId)).confidence;
+        workstreamConfidences.set(workstreamId, direct);
+      }
+      workstreamConfidence = { ...direct,
+        reason: `Workstream content evidence: ${direct.reason}` };
+      if (suggestion.parent) {
+        const conditional = parentConfidence ? lowerLevel(parentConfidence.level, 'medium') : 'medium';
+        const relationshipReason = parentConfidence
+          ? `The proposed parent belongs to this workstream. This evidence is conditional on Parent relevance (${parentConfidence.level}), not independent confirmation.`
+          : 'The current authored parent belongs to this workstream.';
+        if (confidenceOrder[conditional] > confidenceOrder[workstreamConfidence.level]) workstreamConfidence.level = conditional;
+        workstreamConfidence.reason += ` ${relationshipReason} Parent membership alone is capped at Medium.`;
+        if (neighborhood) {
+          if (confidenceOrder[neighborhood.level] > confidenceOrder[workstreamConfidence.level]) workstreamConfidence.level = neighborhood.level;
+          workstreamConfidence.reason += ` ${neighborhood.reason}`;
+        }
+      }
+      workstreamConfidence.reason += ' This is not a probability or confirmation of placement.';
+    }
+    const proposed = [parentConfidence, workstreamConfidence].filter((value): value is MatchConfidence => value !== null);
+    const confidence: MatchConfidence = {
+      level: proposed.reduce<MatchConfidence['level']>((level, value) => lowerLevel(level, value.level), 'high'),
+      reason: 'Joint confidence uses the lower evidence level of the proposed relationships only. '
+        + (parentConfidence ? `Parent: ${parentConfidence.level}. ${parentConfidence.reason} ` : suggestion.parent ? 'Parent is Current (already authored). ' : '')
+        + (workstreamConfidence ? `Workstream: ${workstreamConfidence.level}. ${workstreamConfidence.reason}`
+          : 'Workstream is Current (already assigned), not an uncertain recommendation.'),
+    };
+    return { ...suggestion, excerpt, confidence, parentConfidence, workstreamConfidence, parentRelationship, workstreamRelationship };
   });
   return { ...result, state: 'ready', suggestions: selected };
 }
@@ -164,6 +249,9 @@ export function applyTopicPlacement(store: Store, raw: unknown): DocumentEnvelop
   const workstream = store.getDocument({ id: input.workstream.id, kind: 'Workstream' });
   if (!workstream || workstream.spec.status === 'closed') throw new Error('That workstream is no longer open.');
   if (workstream.metadata.resourceVersion !== input.workstream.resourceVersion) throw new Error('Conflict: the workstream changed. Suggest placement again.');
+  if (workstream.spec.status === 'backlog' && !hasBacklogMembership(store, topic)) {
+    throw new Error('Backlog placement requires a current Backlog workstream membership. Suggest placement again.');
+  }
   const parents = stringArray(topic.spec.parents);
   if (input.parent) {
     const parent = store.getDocument({ id: input.parent.id, kind: 'Topic' });

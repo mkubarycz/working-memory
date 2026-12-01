@@ -37,13 +37,18 @@ For   **topics**, topic types, Agent Messages, and related control-plane documen
   **Close Workstream**. It moves to the archive; its topics, memberships, and
   authored content remain unchanged. **Reopen Workstream** returns it to
   In Progress.
-- **Move to a new workstream:** right-click a topic in the Active rail, then
-  **Move to... > New Workstream...**. Its saved title and body are used to suggest
-  an editable workstream name. **Move** creates the In Progress workstream and
-  moves the existing topic tree into it without changing topic statuses or other
-  workstream memberships. Cancel makes no changes; a failed move can be retried
-  without creating another workstream. The Active topic menu omits the redundant
-  **Add to workstream** action; **Remove from workstream** remains available.
+- **Move or copy a topic tree:** right-click a topic in the left navigation or
+  a workstream's document tree, including either Backlog view. **Move to...**
+  and **Copy to...** each offer existing destinations and **New Workstream...**.
+  Copy adds membership to the same topic IDs and retains all existing memberships
+  and focus pins, including Inbox and other Backlog Workstreams; it does not clone
+  documents. Move removes the source and consumes prior Backlog Workstream
+  memberships as ordinary assignment does. Both preserve hierarchy, topic types,
+  statuses, and authored content. New Workstream suggests an editable name and
+  creates an In Progress workstream only on confirmation. Cancel makes no changes;
+  a failed transfer retries against the already-created workstream. **Remove from
+  workstream** removes only the selected topic's membership in the actual source
+  workstream, not its other memberships or parent links.
 - **Link targets:** hover over an internal or external link to see its target
   URL in a tooltip, including links in live Markdown, document previews, and chat.
   Authored Markdown is not changed.
@@ -511,7 +516,7 @@ Create a local `.env` with an absolute host path. On macOS:
 ```bash
 cp .env.example .env
 # Edit WORKING_MEMORY_DATA_DIR for your username if needed.
-docker compose up -d --build control-plane
+npm run container:start
 docker compose ps
 curl http://127.0.0.1:7717/health
 ```
@@ -521,6 +526,17 @@ The default production data directory on macOS is
 process before starting the container so only one process opens the SQLite
 store. View logs with `npm run container:logs` and stop the service with
 `npm run container:stop`.
+
+Use `npm run container:start` for local replacements as well as initial startup.
+It registers planned deployment maintenance before invoking Compose and waits
+for container health. It defaults to `http://127.0.0.1:7717/mcp` and the installed
+desktop's `Working Memory` user-data profile. Set `WM_INSTANCE_MCP_URL` and
+`WM_DESKTOP_USER_DATA` for another endpoint or desktop profile (including
+source-tree development profiles). Custom stop/backup/replace sequences must
+wrap the **whole sequence** with the maintenance wrapper described under
+[instance monitoring](#instance-monitoring-and-automatic-incident-reports-141), rather than call
+bare `docker stop` / `docker compose up`. Bare container commands do not convey
+deployment intent and their boot changes remain reportable.
 
 The daemon binds to loopback by default outside Docker. The container sets
 `WM_CONTROL_PLANE_HOST=0.0.0.0` internally so Docker can publish it, while the
@@ -576,6 +592,14 @@ errors or tool failures. Longer requests use the configured
    `nextBodyOffset` count Unicode code points. AgentMessage evidence includes
    searchable scheduling, recommendations, decisions and relationships, not
    opaque metadata. Ranked excerpts are SQL-capped at 1,200 code points.
+   Structured query `version`/`expectedVersion` remains numeric but is scoped to
+   the readable queried kinds, not the whole store. Topic-only pages survive
+   CommandJournal/log writes; changes, deletion, restoration or membership edits
+   to any Topic still invalidate them. Keep filters fixed between pages. Collect
+   all matching identities before updating them; after a conflict restart at
+   offset 0 rather than advancing a stale offset. Per-kind counters and SQL
+   triggers are installed with the existing search-index setup; they preserve
+   authored documents and also detect direct resource writes and hard deletion.
 3. Discovery embeds the search phrase using the same local model/index as
    Related topics, then ranks supporting passages across readable Topics,
    Workstreams, AgentMessages, CommandJournals, TopicTypes, Agents and
@@ -792,6 +816,33 @@ outlined pink-accent style, with action names in tooltips and accessible labels.
 the placement body contains only the proposed parent/workstream. Supporting evidence
 is shown in the bug-report dialog and included in the report explanation. Bug-report
 privacy/delivery details are collapsed rather than four default paragraphs.
+Already-authored Parent and Workstream relationships show a neutral **Current**
+indicator, not an uncertain confidence level or arrow. A new Parent can still be
+recommended in the current Workstream; Apply only adds missing relationships.
+Each proposed relationship shows its own **Low**, **Medium** or **High** evidence
+confidence, with a distinct reason in its tooltip and accessible label. Workstream
+evidence considers relevant destination content, authored neighborhood support,
+and the parent's membership. Membership of a proposed parent is conditional on
+that parent's relevance and capped at Medium, not independent confirmation;
+an existing authored parent's membership can also provide Medium evidence.
+Parent confidence is additionally capped by the existing
+authored parent/workstream recommendation confidence when that evidence is present,
+so a literal occurrence cannot promote weak structural support. Joint confidence
+uses the lower level of the relationships actually proposed; Current facts are
+excluded rather than assigned Low or High. These levels are not percentages or
+calibrated probabilities. Generic template words alone (such as "Search", "bug
+report" and "Acceptance Criteria") cannot provide High placement confidence;
+verified meaningful references and strong semantic matches remain usable.
+This safeguard is placement-only: Search/Related occurrence and ranking semantics
+are unchanged. High lexical evidence verifies text occurrence, not meaning or
+correct placement.
+No Parent indicator is shown for workstream-only suggestions. Older backends that
+only return joint confidence show **Unavailable** for the separate indicators,
+with guidance to update the backend and refresh, rather than copying the joint
+level. Bug reports retain both separate reasons and the existing joint confidence.
+The indicators share a right-hand column regardless of resource title length.
+High is bold with an up arrow; Low has a down arrow. Current, Medium and Unavailable stay
+neutral without arrows; arrow glyphs are decorative for assistive technology.
 The trusted-LAN warning remains visible before sending and retrying a report.
 The same notice explains that configured public delivery uploads encrypted reports
 to Azure; otherwise delivery uses the trusted-LAN route. Preview retries reuse the
@@ -809,6 +860,17 @@ Similarity remains the actual cosine score; literal confidence is not approval
 to create a relationship. Parents must still be open, non-descendants and members
 of an open workstream; a matching unplaced topic remains searchable but is not
 an eligible parent/workstream pair.
+Backlog destinations are filtered before direct ranking, structural pair support
+and result limits unless the source currently belongs to an eligible Backlog
+workstream. This uses saved Workstream lifecycle status (`backlog`), not a title,
+pin or unsaved UI draft; missing/deleted memberships do not qualify. The same
+eligibility is checked again by placement-specific **Apply**, including when a
+source workstream's lifecycle changes without changing the topic version.
+Ordinary manual placement and document CRUD are not restricted by this rule.
+All real Backlog workstreams, including Inbox, qualify identically. The virtual
+**Backlog** view contains topics without a workstream; it is not a membership
+and does not qualify an unassigned topic for Backlog destinations. Inbox's
+existing lifecycle invariant is unchanged.
 Placement also uses up to 50 hybrid-ranked, live, non-descendant topic neighbors
 with usable authored destinations as examples of organization. Closed children
 can remain examples without being reopened; proposed parents and workstreams must
@@ -823,9 +885,11 @@ vote weight, so disagreement and multiple destinations dilute support. This is
 added to the direct hybrid rank normalized to the best direct candidate.
 Multiple strong agreeing examples can therefore recommend a container whose own
 text is less similar; direct and exact-reference matches remain eligible candidates.
-Lone, weak or conflicting examples remain Low confidence; at least two strong
-semantic examples with undivided agreement and complete coverage can reach Medium,
-never a calibrated probability. The existing supporting-evidence report names up
+Lone, weak or conflicting examples remain Low structural evidence; at least two
+strong, relevant semantic examples with undivided agreement and complete coverage
+can reach Medium structural evidence, never a calibrated probability. This can
+support Workstream relevance but does not hide a weak proposed Parent in the joint
+confidence. The existing supporting-evidence report names up
 to three examples and reports weighted support. Similarity and excerpt still
 describe the proposed parent (or direct workstream), not its supporting children.
 Relationships are read fresh on every suggestion, with no learned persisted state,
@@ -1125,7 +1189,7 @@ due open reminders require attention. Red overdue styling is display urgency,
 not a change to the reminder's informational severity.
 
 All AgentMessages (reminders, info/completion notices, requests, approvals, and
-errors) share fixed-width, horizontally scrolling cards in their linked
+errors) share compact, horizontally scrolling cards in their linked
 topic/workstream. They are not duplicated in those documents' Recent messages,
 which retain conversation history and trusted tool confirmations. The global
 Log retains all message history, with open reminders above other messages.
@@ -1138,9 +1202,23 @@ The next lifecycle action uses a pink outline and icon with no background fill:
 Acknowledge for open messages,
 then Resolve for acknowledged messages. Resolved messages have no highlighted
 action; Reopen remains secondary.
-**Show full alert** (expand icon) opens a
-temporary detail stage below the slider; selecting another message replaces
-that stage, and **Hide full alert** dismisses it. Reminder cards show the
+Workstream cards (including a selected Backlog Workstream) show the first linked
+Topic's title, with **+N more** for other unique linked Topics in authored order.
+The title, Topic link, open icon, or card background opens that first Topic and
+reveals the specific alert there, reusing an existing tab without moving it.
+Workstream cards never expand inline. Messages without Topic associations are
+marked **Workstream-wide** and open their own Agent Message page. An unavailable
+first Topic is explicitly marked **Topic unavailable**; opening the card falls
+back to its Agent Message, not another linked Topic.
+On a Topic page, clicking a card's title or **Show full alert** (expand icon) expands that same
+card to the available slider width, showing the full title, Markdown body, and
+recommended action without a second detail box. The button becomes
+**Minimize alert** (collapse icon) at the top of the card; it or the title
+collapses the card again. Lifecycle actions sit beside the expand/minimize
+or Workstream open icon in the upper-right header; there is no bottom minimize
+control. Only one card expands at a time; neighboring cards
+stay compact. Expansion and collapse animate unless reduced motion is enabled.
+Reading or minimizing a card does not acknowledge or resolve it. Reminder cards show the
 requester in gray above friendly deadlines such as "Due in 8 minutes" or
 "Due 3 minutes ago"; other open messages show their relative received time instead.
 Acknowledged and resolved messages show "Acknowledged" or "Resolved" in that
@@ -1265,7 +1343,10 @@ tabs; it stays permanent. Other close actions are unchanged.
 Pins and their order are saved per environment alongside tab identities
 within the existing 50-tab restore limit. Older saved tabs restore unpinned.
 
-New document tabs open on the left, after any pinned tabs. Selecting a tab reveals it in the navigation
+New document tabs open immediately to the right of the current tab, after the
+whole pinned group when a pinned tab is selected. Existing tabs are selected
+without moving, and an existing preview is still replaced in place.
+Selecting a tab reveals it in the navigation
 strip, including after resizing the stage or closing neighboring tabs. Empty
 new-topic forms use the same available document width as populated topics;
 typing does not change the form's width.
@@ -1336,13 +1417,15 @@ workstream view, without the Send to Queue/In Progress buttons. Enable or disabl
 these navigation tabs, not in the ordinary rail or backlog sections. The setting
 retains its existing persisted `pinned` field; topic focus pins are separate.
 
-When an existing topic gains a new workstream assignment (including tab drops,
-copy gestures, and approved placement suggestions), it leaves all its prior
+When an existing topic gains an ordinary new workstream assignment (including
+move/tab drops and approved placement suggestions), it leaves all its prior
 Backlog Workstreams, including Inbox. Other ordinary memberships and parent links
 are preserved, and focus pins are cleared only for memberships that are removed.
 Assigning to another Backlog Workstream keeps the newly selected backlog and
-removes the prior ones. Tree transfers apply this rule to each topic gaining an
-assignment. This does not bulk reorganize existing topics: unrelated edits,
+removes the prior ones. Moves apply this rule to each topic gaining an
+assignment. Explicit **Copy to...** and modifier-copy transfers are the narrow
+exception: they preserve every existing membership and focus pin while adding
+the destination to the same topic tree. This does not bulk reorganize existing topics: unrelated edits,
 preference changes, and unchanged assignments leave membership alone. A workstream's
 backlog lifecycle status by itself does not enable this preference.
 Switching pinned tabs during autosave retains in-flight drafts and restores the
@@ -1362,13 +1445,18 @@ when switching document tabs or refreshing the backlog. Closing the Backlog tab 
 switching environments clears that view's expansion state.
 
 Backlog nodes use the same tree interactions as the left rail: right-click for
-context-sensitive topic/workstream actions, drag between workstreams to move a
+**Move to...**, **Copy to...**, or removal from the selected real workstream.
+Both destination submenus include **New Workstream...**. Removal is disabled for
+unassigned topics in the virtual Backlog because they have no source membership.
+Membership changes refresh the selected Backlog Workstream tree and navigation.
+Drag between workstreams to move a
 topic tree (hold Option/Alt, Ctrl, or Command to copy), drop on topics to reparent, and drag workstreams
 between Backlog, Queue, and In Progress or reorder within a section. Dragged
 resources also carry the same Markdown/context-file references for editors and
 other apps. Unassigned topic trees can be added to a workstream without removing
 ordinary existing memberships; this requires a backend supporting source-free
-`ws-topic-transfer`.
+`ws-topic-transfer`. Modifier-copy uses the same membership-preserving Copy
+operation, including when its source is a Backlog Workstream.
 Internal moves and external Markdown-file exports use the same drag gesture,
 including on Windows; no extra modifier or separate handle is required.
 The shared tree uses light cards and menus on the backlog page while retaining
@@ -1705,6 +1793,27 @@ the Log for global conversations.
 Chat requests and write confirmations are scoped to their originating
 conversation. You can switch to another topic and submit a query while the
 first is still running; a background completion does not select its document.
+If saving a final journal status fails, chat keeps the known local result and
+journal identity, displays the persistence error, and does not let stale global
+or scoped history turn it back into a running request. **Retry saving status**
+only retries the terminal save, not the model or any tool. A lost write response
+is reconciled by reading the journal before retrying its compare-and-swap.
+
+After the originating process exits, no local timer can finish its run.
+**Mark interrupted...** in either history surface provides explicit recovery
+for untracked running or confirmation-waiting journals, including legacy records
+without an owner. A native confirmation requires you to verify execution has
+stopped on the originating desktop and every other desktop. Local absence and
+age alone are never evidence of abandonment; this action cannot stop execution
+elsewhere. Tracked local executions are refused, and ownership, environment,
+status and version are rechecked after confirmation before any recovery write.
+Cancellation changes nothing. Recovery preserves journal events and completed
+effects, cancels an outstanding confirmation without executing it, and marks the
+journal interrupted without replaying the old request. Because effects may have
+occurred or be uncertain, recovered runs conservatively disable **Retry**; this
+is a replay-safety flag, not a claim that recovery performed a document mutation.
+Review the evidence before making a new request. Pending local terminal results
+are held only for the current desktop process/environment, not a new disk queue.
 For lookup-and-update requests, the assistant uses case numbers or titles from
 the current topic to find matching Working Memory topics, verifies the matches,
 and saves links without replacing unrelated content. Literal topic queries work
@@ -1853,10 +1962,13 @@ Feedback uses an automatically configured HTTPS service; direct LAN discovery,
 self-signed receiving endpoints and manual sender SAS setup have been removed.
 The first Feedback preparation connects a new sender automatically: no pairing
 code or receiving-owner sign-in. Retained pending connections migrate using their
-verified proof; existing connected credentials keep working. Unknown/expired or
-revoked saved credentials are not silently restored or replaced. Use **Settings >
-Feedback > Create new connection** explicitly for fresh credentials, with no code
-or owner ceremony. **Disconnect and revoke** invalidates the retained credentials
+verified proof; existing connected credentials keep working. When the service
+explicitly reports saved credentials as expired, preparing a brand-new,
+unprepared report automatically protects and registers a fresh device ID, proof
+and token. It never restores the old identity. Revoked credentials, network errors
+and other service failures do not trigger automatic replacement. **Settings >
+Feedback > Create new connection** remains an explicit recovery action, with no
+code or owner ceremony. **Disconnect and revoke** invalidates the retained credentials
 before forgetting them; offline errors remain explicit. There is no fallback to
 another destination.
 
@@ -1880,11 +1992,15 @@ body; no fabricated tracking receipt or note is appended. Upload confirmation
 means **queued**, not imported or resolved. Keep the dialog open after an uncertain
 upload: retries retain identical encrypted bytes and request ID, even beyond five
 minutes. Prepared snapshots without an upload attempt expire after five minutes.
-Explicitly reconnecting does not rebind an uncertain report to new credentials:
-that dialog retains its original ciphertext, request ID and device identity.
-Unconfirmed first registration retries the same protected credentials within the
-running desktop; after restart, an unknown enrollment requires explicit fresh
-connection rather than guessing its history.
+Neither automatic recovery nor explicit reconnecting rebinds a prepared or
+uncertain report: that dialog retains its original ciphertext, request ID and
+device identity. If another report displaces its cached snapshot, reusing the old
+request is blocked rather than recapturing it under new credentials; check any
+previous upload before starting another report. Unconfirmed registration retries
+the same protected credentials within the running desktop, including recovery
+retried with the same UI request ID before preparation succeeds. After restart,
+an unknown enrollment can recover only while preparing a brand-new report, not
+through a direct send or a retry of an already prepared report.
 
 Deploy the updated Feedback service before the desktop. Older connected desktops
 remain compatible, and retained pending desktops migrate on their next proof-
@@ -3303,7 +3419,8 @@ The desktop also reports heap admission pressure and event-loop stalls, with
 deduplication/cooldowns. App-initiated upgrades are excluded from monitoring.
 
 External deployment commands must also coordinate planned maintenance with the
-running desktop before stopping a backend:
+running desktop before stopping a backend. The normal `npm run container:start`
+entry point does this automatically; custom deployment/rollback scripts must use:
 
 ```bash
 node --experimental-strip-types scripts/with-instance-maintenance.mjs \
@@ -3311,20 +3428,35 @@ node --experimental-strip-types scripts/with-instance-maintenance.mjs \
   --mcp-url http://127.0.0.1:7717/mcp --seconds 600 -- node deployment.mjs
 ```
 
-Use the desktop's exact user-data directory and selected MCP URL. Wrap the entire
+Use the desktop's exact user-data directory and selected MCP URL. If omitted,
+`--user-data` defaults to `WM_DESKTOP_USER_DATA` or the installed desktop's
+`Working Memory` profile under the platform app-data directory; `--mcp-url`
+defaults to `WM_INSTANCE_MCP_URL` or `http://127.0.0.1:7717/mcp`.
+Wrap the entire
 backup/upgrade/offline-verification sequence, not each individual restart. The
 private per-instance lease survives desktop restarts, defaults to ten minutes,
 and cannot exceed fifteen minutes. Command failure remains an explicit failure:
 cleanup accepts a health-verified recovery boot, or expires the lease immediately
 after a failed health check (at most five seconds).
-Successful completion requires a healthy backend and records its exact boot ID;
-only that verified boot is accepted as the new baseline. A subsequent boot change
+Successful completion requires a healthy backend and records its exact boot ID,
+the pre-deployment boot ID, the reason (`deployment`, or `--reason maintenance`),
+and whether the command succeeded or recovered after failure. The reason remains
+in the private maintenance record and relevant incident evidence; it is not
+inferred from a version change or elapsed time. Only that verified boot is accepted
+as the new baseline, and only from the boot observed before maintenance. Missing
+preflight health cannot explain an earlier restart. A subsequent boot change
 still reports a restart, even before the first post-maintenance probe. Existing
 outages are retained. Expired or invalid leases never disable normal monitoring;
 an unresolved outage uses the normal three-failed-probe threshold. In-app upgrade
 suspensions also expire after fifteen minutes. Concurrent wrappers for the same
 instance are rejected; after a killed wrapper, remove its `.lock` directory only
 after verifying that its deployment process has stopped.
+
+Health and owner diagnostics also expose the immediately preceding backend boot
+and its existing clean-shutdown flag, even with Observability disabled. This
+retains useful lifecycle evidence across container replacement without adding
+another history store. A clean shutdown is **not** deployment intent; an unclean
+one is **not** proof of a crash. Neither flag suppresses automatic reports.
 
 Reports are atomically queued in the desktop user profile and survive desktop
 and backend restarts. Once the same selected backend is reachable and signed

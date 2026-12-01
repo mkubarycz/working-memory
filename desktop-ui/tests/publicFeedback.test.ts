@@ -61,7 +61,8 @@ describe('automatically connected encrypted Feedback', () => {
       });
       const store = new PublicFeedbackConfigStore(file, vault(directory), fetcher);
       expect((await store.status()).state).toBe('disconnected');
-      const sender = new FeedbackSender(async () => ({ topic: { title: 'Test', body: 'Private evidence' }, sourceUrl: '', context }), () => store.read());
+      const sender = new FeedbackSender(async () => ({ topic: { title: 'Test', body: 'Private evidence' }, sourceUrl: '', context }),
+        operation => operation === 'prepare' ? store.readForNewReport() : store.read());
       vi.stubGlobal('fetch', fetcher);
       await sender.prepare('topic', requestId);
       expect(fetcher.mock.calls.filter(([url]) => url.includes('/reports/'))).toHaveLength(0);
@@ -102,26 +103,109 @@ describe('automatically connected encrypted Feedback', () => {
       await expect(store.status()).rejects.toThrow('unreachable');
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
-  it('retries uncertain first registration with the same protected credentials and serializes concurrent preparation', async () => {
+  it('recovers expired credentials only for new preparations and serializes concurrent fresh enrollment', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'wm-feedback-expired-prepare-'));
+    try {
+      const file = join(directory, 'device.json');
+      const registrations: Array<Record<string, string>> = [];
+      let expiredId = '';
+      const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith('devices/register')) {
+          const device = JSON.parse(String(init?.body));
+          expect(await readFile(file, 'utf8')).not.toContain(device.token);
+          registrations.push(device);
+          return response({ state: 'connected' });
+        }
+        if (url.endsWith('devices/status')) return response({
+          state: JSON.parse(String(init?.body)).id === expiredId ? 'expired' : 'connected',
+        });
+        if (url.includes('/reports/')) return response({ queued: true, requestId: otherRequest });
+        return response(configuration);
+      });
+      const store = new PublicFeedbackConfigStore(file, vault(directory), fetcher);
+      expiredId = (await store.read()).deviceId!;
+      const protectedFile = await readFile(file, 'utf8');
+      const source = vi.fn(async () => ({ topic: { title: 'Test', body: 'Evidence' }, sourceUrl: '', context }));
+      const sender = new FeedbackSender(source, operation => operation === 'prepare' ? store.readForNewReport() : store.read());
+      await expect(sender.send('topic', requestId)).rejects.toThrow('credentials are expired');
+      expect(source).not.toHaveBeenCalled();
+      expect(await readFile(file, 'utf8')).toBe(protectedFile);
+      const otherRequest = '652baf6c-3a8b-4814-b5d7-87d7da0dc948';
+      await Promise.all([sender.prepare('topic', requestId), sender.prepare('other', otherRequest)]);
+      expect(registrations).toHaveLength(2);
+      for (const field of ['id', 'proof', 'token']) expect(registrations[0][field]).not.toBe(registrations[1][field]);
+      expect(fetcher.mock.calls.some(([url]) => url.includes('/reports/'))).toBe(false);
+      vi.stubGlobal('fetch', fetcher);
+      expect(await sender.send('other', otherRequest)).toMatchObject({ status: 'queued', requestId: otherRequest });
+      expect(fetcher.mock.calls.filter(([url]) => url.includes('/reports/'))).toHaveLength(1);
+      const upload = fetcher.mock.calls.find(([url]) => url.includes('/reports/'));
+      expect(upload?.[1]?.headers).toMatchObject({
+        authorization: `Bearer ${registrations[1].token}`, 'x-feedback-device': registrations[1].id,
+      });
+    } finally { vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); }
+  });
+  it.each(['revoked', 'offline', 'invalid JSON', 'HTTP 403', 'HTTP 429', 'malformed configuration', 'malformed saved configuration'])(
+    'does not replace saved credentials during new preparation on %s', async failure => {
+      const directory = await mkdtemp(join(tmpdir(), 'wm-feedback-prepare-rejected-'));
+      try {
+        const file = join(directory, 'device.json');
+        const fetcher = vi.fn(async (url: string) => {
+          if (url.endsWith('devices/register')) return response({ state: 'connected' });
+          if (failure === 'offline') throw new Error('offline');
+          if (failure === 'invalid JSON') return new Response('invalid JSON');
+          if (failure.startsWith('HTTP')) return new Response(null, { status: Number(failure.slice(5)) });
+          if (url.endsWith('configuration')) return response({ invalid: true });
+          return response({ state: failure === 'revoked' ? 'revoked' : 'connected' });
+        });
+        const store = new PublicFeedbackConfigStore(file, vault(directory), fetcher);
+        await store.connect();
+        if (failure === 'malformed saved configuration') await writeFile(file, JSON.stringify({ version: 2, encryptedApiKey: 123 }));
+        const saved = await readFile(file, 'utf8');
+        const source = vi.fn();
+        const sender = new FeedbackSender(source, operation => operation === 'prepare' ? store.readForNewReport() : store.read());
+        await expect(sender.prepare('topic', requestId)).rejects.toThrow(
+          failure === 'revoked' ? 'credentials are revoked' : failure === 'offline' ? 'unreachable'
+            : failure === 'malformed configuration' ? 'invalid public configuration'
+              : failure === 'malformed saved configuration' ? 'configuration is malformed' : failure);
+        expect(source).not.toHaveBeenCalled();
+        expect(await readFile(file, 'utf8')).toBe(saved);
+        expect(fetcher.mock.calls.filter(([url]) => url.endsWith('devices/register'))).toHaveLength(1);
+      } finally { await rm(directory, { recursive: true, force: true }); }
+    });
+  it.each(['initial', 'replacement'])('retries uncertain %s registration with the same protected credentials through preparation', async kind => {
     const directory = await mkdtemp(join(tmpdir(), 'wm-feedback-register-retry-'));
     try {
       const registrations: unknown[] = [];
+      let expiredId = '';
+      let interrupt = false;
       const fetcher = vi.fn(async (url: string, init?: RequestInit) => {
         if (url.endsWith('devices/register')) {
           registrations.push(JSON.parse(String(init?.body)));
-          if (registrations.length === 1) throw new Error('Registration response lost');
+          if (interrupt) { interrupt = false; throw new Error('Registration response lost'); }
         }
+        if (url.endsWith('devices/status')) return response({
+          state: JSON.parse(String(init?.body)).id === expiredId ? 'expired' : 'connected',
+        });
         return response(url.endsWith('configuration') ? configuration : { state: 'connected' });
       });
       const file = join(directory, 'device.json');
       const store = new PublicFeedbackConfigStore(file, vault(directory), fetcher);
-      await expect(store.read()).rejects.toThrow('unreachable');
+      if (kind === 'replacement') {
+        expiredId = (await store.read()).deviceId!;
+        registrations.length = 0;
+      }
+      interrupt = true;
+      const source = vi.fn(async () => ({ topic: { title: 'Test', body: 'Evidence' }, sourceUrl: '', context }));
+      const sender = new FeedbackSender(source, operation => operation === 'prepare' ? store.readForNewReport() : store.read());
+      await expect(sender.prepare('topic', requestId)).rejects.toThrow('unreachable');
+      expect(source).not.toHaveBeenCalled();
       const protectedFile = await readFile(file, 'utf8');
-      const [first, second] = await Promise.all([store.read(), store.read()]);
+      const [first, second] = await Promise.all([sender.prepare('topic', requestId), sender.prepare('topic', requestId)]);
       expect(first).toEqual(second);
       expect(registrations).toHaveLength(2);
       expect(registrations[0]).toEqual(registrations[1]);
       expect(await readFile(file, 'utf8')).toBe(protectedFile);
+      expect(source).toHaveBeenCalledTimes(1);
     } finally { await rm(directory, { recursive: true, force: true }); }
   });
   it.each(['expired', 'revoked'])('never silently replaces %s saved credentials; explicit new connection uses a fresh identity', async state => {
@@ -229,7 +313,8 @@ describe('automatically connected encrypted Feedback', () => {
       const fetcher = vi.fn(async (url: string) => response(url.endsWith('configuration') ? configuration
         : { state: url.endsWith('devices/status') && expired ? 'expired' : 'connected' }));
       const store = new PublicFeedbackConfigStore(join(directory, 'device.json'), vault(directory), fetcher);
-      const sender = new FeedbackSender(async () => ({ topic: { title: 'Test', body: 'Evidence' }, sourceUrl: '', context }), () => store.read());
+      const sender = new FeedbackSender(async () => ({ topic: { title: 'Test', body: 'Evidence' }, sourceUrl: '', context }),
+        operation => operation === 'prepare' ? store.readForNewReport() : store.read());
       const uploads = vi.fn().mockRejectedValueOnce(new Error('Upload response lost')).mockResolvedValueOnce(new Response(null, { status: 403 }));
       vi.stubGlobal('fetch', uploads);
       await sender.prepare('topic', requestId);
@@ -242,6 +327,45 @@ describe('automatically connected encrypted Feedback', () => {
       expect(uploads.mock.calls[0][1].headers).toEqual(uploads.mock.calls[1][1].headers);
       expect(fetcher.mock.calls.filter(([url]) => url.endsWith('devices/register'))).toHaveLength(2);
       expect(fetcher.mock.calls.filter(([url]) => url.endsWith('configuration'))).toHaveLength(1);
+    } finally { vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); }
+  });
+  it.each(['prepared', 'uncertain'])('does not rebind an expired %s report, even after its cached snapshot is displaced', async state => {
+    const directory = await mkdtemp(join(tmpdir(), 'wm-feedback-original-identity-'));
+    try {
+      const file = join(directory, 'device.json');
+      let expiredId = '';
+      const fetcher = vi.fn(async (url: string, init?: RequestInit) => response(url.endsWith('configuration') ? configuration
+        : { state: url.endsWith('devices/status') && JSON.parse(String(init?.body)).id === expiredId ? 'expired' : 'connected' }));
+      const store = new PublicFeedbackConfigStore(file, vault(directory), fetcher);
+      const sender = new FeedbackSender(async () => ({ topic: { title: 'Test', body: 'Evidence' }, sourceUrl: '', context }),
+        operation => operation === 'prepare' ? store.readForNewReport() : store.read());
+      const uploads = vi.fn();
+      vi.stubGlobal('fetch', uploads);
+      await sender.prepare('topic', requestId);
+      const saved = await readFile(file, 'utf8');
+      if (state === 'uncertain') {
+        uploads.mockRejectedValueOnce(new Error('Upload response lost'));
+        await expect(sender.send('topic', requestId)).rejects.toThrow('could not be confirmed');
+      }
+      expiredId = (await store.read()).deviceId!;
+      await sender.prepare('topic', requestId);
+      uploads.mockResolvedValue(new Response(null, { status: 403 }));
+      await expect(sender.send('topic', requestId)).rejects.toThrow('not resubmitted with new credentials');
+      expect(await readFile(file, 'utf8')).toBe(saved);
+      expect(fetcher.mock.calls.filter(([url]) => url.endsWith('devices/register'))).toHaveLength(1);
+      expect(uploads.mock.calls[0][1].headers['x-feedback-device']).toBe(expiredId);
+      if (state === 'uncertain') {
+        expect(uploads.mock.calls[0][0]).toBe(uploads.mock.calls[1][0]);
+        expect(uploads.mock.calls[0][1].body).toBe(uploads.mock.calls[1][1].body);
+        expect(uploads.mock.calls[0][1].headers).toEqual(uploads.mock.calls[1][1].headers);
+      }
+      await sender.prepare('other', '652baf6c-3a8b-4814-b5d7-87d7da0dc948');
+      const calls = fetcher.mock.calls.length;
+      const uploadCount = uploads.mock.calls.length;
+      await expect(sender.prepare('topic', requestId)).rejects.toThrow('original Feedback snapshot');
+      await expect(sender.send('topic', requestId)).rejects.toThrow('original Feedback snapshot');
+      expect(fetcher).toHaveBeenCalledTimes(calls);
+      expect(uploads).toHaveBeenCalledTimes(uploadCount);
     } finally { vi.unstubAllGlobals(); await rm(directory, { recursive: true, force: true }); }
   });
   it('expires only unattempted snapshots and treats rejected uploads as errors, not duplicate success', async () => {

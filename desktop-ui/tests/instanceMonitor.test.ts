@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeAll, expect, it, vi } from 'vitest';
-import { InstanceMonitor, deliverIncident, formatIncidentToolQueue, type MonitorProbe, type MonitorTarget } from '../src/main/instanceMonitor';
+import { InstanceMonitor, deliverIncident, formatIncidentToolQueue, probeInstanceHealth, type MonitorProbe, type MonitorTarget } from '../src/main/instanceMonitor';
 import { incidentReportRequestSchema, type InstanceIncident, type InstanceDiagnostics } from '../../control-plane/src/diagnosticContract';
 import { startServer } from '../../control-plane/src/server';
 import { openStore } from '../../control-plane/src/store';
@@ -210,6 +210,34 @@ it('does not confuse successful health probes, transient failures, environment c
   expect(f.monitor.incidents('http://127.0.0.1:7720/mcp')).toHaveLength(0);
 });
 
+it.each([true, false])('retains backend shutdown evidence without treating clean=%s as deployment intent', async clean => {
+  const f = fixture();
+  const store = openStore(':memory:');
+  let server = await startServer({ port: 0, store });
+  cleanup.push(async () => { await server.close(); store.close(); });
+  const mcpUrl = `${server.url}/mcp`, port = server.port;
+  const monitor = new InstanceMonitor({ ...f.options, selected: () => ({ mcpUrl }),
+    probe: () => probeInstanceHealth(mcpUrl) });
+  cleanup.push(() => monitor.stop());
+  const firstHealth = await probeInstanceHealth(mcpUrl);
+  expect(firstHealth.healthy).toBe(true);
+  await monitor.tick();
+  await server.close();
+  if (!clean) store.db.prepare('UPDATE instance_diagnostic_run SET clean=0 WHERE singleton=1').run();
+  server = await startServer({ port, store });
+  await vi.waitFor(async () => {
+    const response = await fetch(`${server.url}/health`);
+    const health = await response.json();
+    expect(health.previousRun).toEqual({ bootId: firstHealth.bootId, clean });
+  });
+  await monitor.tick();
+  const incident = monitor.incidents(mcpUrl)[0];
+  expect(incident.kind).toBe('restart');
+  expect(incident.evidence).toContain(firstHealth.bootId);
+  expect(incident.evidence).toContain(clean ? 'shutdown completed cleanly' : 'no completed clean shutdown was recorded');
+  expect(incident.evidence).toContain('not deployment intent');
+});
+
 function maintenance(f: ReturnType<typeof fixture>, changes: Record<string, unknown> = {}) {
   const record = { id: randomUUID(), mcpUrl: 'http://127.0.0.1:7719/mcp',
     startedAt: 1793733600000, expiresAt: 1793733660000, ...changes };
@@ -268,6 +296,18 @@ it('rejects a post-maintenance crash before the first completion probe and prese
   await f.monitor.tick();
   expect(f.monitor.incidents(url)).toHaveLength(2);
   expect(f.monitor.incidents(url).some(incident => incident.evidence.includes('restart after the outage'))).toBe(true);
+});
+
+it('does not classify a previously observed boot change as planned when preflight health was unavailable', async () => {
+  const f = fixture(), url = 'http://127.0.0.1:7719/mcp';
+  await f.monitor.tick();
+  const bootId = randomUUID();
+  maintenance(f, { completedAt: 1793733600000, previousBootId: null, bootId, outcome: 'recovered_after_failure' });
+  f.result({ bootId });
+  await f.monitor.tick();
+  expect(f.monitor.incidents(url)).toEqual([
+    expect.objectContaining({ kind: 'restart', evidence: expect.stringContaining('recovered_after_failure') }),
+  ]);
 });
 
 it('discards an in-flight probe when external maintenance begins and expires in-app suspensions', async () => {

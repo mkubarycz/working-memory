@@ -11,6 +11,11 @@ export const topicPlacementInputSchema = z.object({
 export const topicPlacementSuggestionSchema = z.object({
   parent: referenceSchema.nullable(), workstream: referenceSchema,
   similarity: z.number(), confidence: matchConfidenceSchema, excerpt: z.string(),
+  // Older backends provide only joint confidence; null explicitly means unavailable.
+  parentConfidence: matchConfidenceSchema.nullable().default(null),
+  workstreamConfidence: matchConfidenceSchema.nullable().default(null),
+  parentRelationship: z.enum(['current', 'proposed']).nullable().default(null),
+  workstreamRelationship: z.enum(['current', 'proposed']).nullable().default(null),
   evidence: z.enum(['parent-membership', 'workstream-semantic']),
 }).strict();
 export const topicPlacementSchema = z.object({

@@ -1,10 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { topicDropMoves } from '../src/renderer/resourceDrag';
 import {
-  moveTopicToNewWorkstream,
+  transferTopicToNewWorkstream,
   planTopicTransfer,
   topicTransferRefreshTargets,
-  type NewWorkstreamMoveDraft,
+  type NewWorkstreamTransferDraft,
   type TopicTransferRequest,
 } from '../src/renderer/topicTransfer';
 
@@ -23,30 +23,30 @@ describe('topic transfer drag planning', () => {
   });
 
   describe('moving to a new workstream', () => {
-    function draft(): NewWorkstreamMoveDraft {
-      return { id: 'parent', sourceWorkstream: 'source', title: 'Edited workstream name', targetWorkstream: '' };
+    function draft(move = true): NewWorkstreamTransferDraft {
+      return { id: 'parent', sourceWorkstream: 'source', title: 'Edited workstream name', targetWorkstream: '', move };
     }
 
-    it('creates the named workstream then uses the existing topic-tree move operation', async () => {
-      const value = draft();
+    it.each([true, false])('creates the named workstream then transfers with move=%s', async move => {
+      const value = draft(move);
       const createWorkstream = vi.fn().mockResolvedValue({ id: 'new-target', title: value.title });
       const transfer = vi.fn<(request: TopicTransferRequest) => Promise<void>>().mockResolvedValue();
-      await moveTopicToNewWorkstream(value, { createWorkstream }, transfer);
+      await transferTopicToNewWorkstream(value, { createWorkstream }, transfer);
       expect(createWorkstream).toHaveBeenCalledExactlyOnceWith('Edited workstream name');
       expect(transfer).toHaveBeenCalledExactlyOnceWith({
-        id: 'parent', sourceWorkstream: 'source', targetWorkstream: 'new-target', move: true,
+        id: 'parent', sourceWorkstream: 'source', targetWorkstream: 'new-target', move,
       });
     });
 
-    it('reuses the created workstream after a failed move', async () => {
-      const value = draft();
+    it.each([true, false])('reuses the created workstream after a failed transfer with move=%s', async move => {
+      const value = draft(move);
       const createWorkstream = vi.fn().mockResolvedValue({ id: 'new-target', title: value.title });
       const transfer = vi.fn<(request: TopicTransferRequest) => Promise<void>>()
         .mockRejectedValueOnce(new Error('Backend unavailable')).mockResolvedValue();
-      await expect(moveTopicToNewWorkstream(value, { createWorkstream }, transfer))
-        .rejects.toThrow('Retry to move it to the same workstream.');
+      await expect(transferTopicToNewWorkstream(value, { createWorkstream }, transfer))
+        .rejects.toThrow(`Retry to ${move ? 'move' : 'copy'} it to the same workstream.`);
       expect(value.targetWorkstream).toBe('new-target');
-      await moveTopicToNewWorkstream(value, { createWorkstream }, transfer);
+      await transferTopicToNewWorkstream(value, { createWorkstream }, transfer);
       expect(createWorkstream).toHaveBeenCalledTimes(1);
       expect(transfer).toHaveBeenCalledTimes(2);
     });
@@ -55,7 +55,7 @@ describe('topic transfer drag planning', () => {
       const value = draft();
       const createWorkstream = vi.fn().mockRejectedValue(new Error('Backend unavailable'));
       const transfer = vi.fn<(request: TopicTransferRequest) => Promise<void>>();
-      await expect(moveTopicToNewWorkstream(value, { createWorkstream }, transfer)).rejects.toThrow('Backend unavailable');
+      await expect(transferTopicToNewWorkstream(value, { createWorkstream }, transfer)).rejects.toThrow('Backend unavailable');
       expect(value.targetWorkstream).toBe('');
       expect(transfer).not.toHaveBeenCalled();
     });
@@ -78,13 +78,16 @@ describe('topic transfer drag planning', () => {
       { kind: 'topic', id: 'child' },
       { kind: 'workstream', id: 'source' },
       { kind: 'workstream', id: 'target' },
+      { kind: 'workstream', id: 'source' },
+      { kind: 'workstream', id: 'selected-backlog' },
       { kind: 'workstream', id: 'unrelated' },
       { kind: 'Config', id: 'runner' },
-    ], 'source', 'target')).toEqual([
+    ], 'source', 'target', 'selected-backlog')).toEqual([
       { kind: 'topic', identifier: 'parent', key: 'topic:parent' },
       { kind: 'topic', identifier: 'child', key: 'topic:child' },
       { kind: 'workstream', identifier: 'source', key: 'workstream:source' },
       { kind: 'workstream', identifier: 'target', key: 'workstream:target' },
+      { kind: 'workstream', identifier: 'selected-backlog', key: 'workstream:selected-backlog' },
     ]);
   });
 });

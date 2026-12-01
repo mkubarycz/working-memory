@@ -13,6 +13,9 @@
   import type { WorkstreamPatch } from '../../shared/contracts';
   import { TopicLinkDragController, resourceDropEffect, topicDropMoves, type ActiveResourceDrag } from '../resourceDrag';
   import { planTopicTransfer, type TopicTransferRequest } from '../topicTransfer';
+  import type { TopicDragSource } from '../topicTransfer';
+  import { activeContextMenuItems, type ActiveContextMenuItem, type ActiveMoveTarget, type RowContextMenu as RowMenu } from '../activeContextMenu';
+  import RowContextMenu from '../RowContextMenu.svelte';
 
   interface Props {
     unreadResponses?: UnreadResponse[];
@@ -21,10 +24,13 @@
     onSave: (patch: WorkstreamPatch) => void;
     activeDrag?: ActiveResourceDrag | null;
     onTransferTopic?: (request: TopicTransferRequest) => void;
+    transferTargets?: ActiveMoveTarget[];
+    onMoveToNewWorkstream?: (source: TopicDragSource, move: boolean) => void;
     onReparentTopic?: (id: string, parent: string | null) => void;
     onOpenTopic: (id: string) => void;
+    onOpenAgentMessage: (message: AgentMessageVM) => void;
     onAddTopic: (parent?: { id: string; title: string }) => void;
-    onInvoke: (command: string, args: unknown[]) => void;
+    onInvoke: (command: string, args: unknown[], workstream: string) => void;
     onTogglePin: (id: string) => void;
     onSetAgentMessageStatus: (id: string, status: AgentMessageVM['status']) => void;
     onRecordDecision?: import('./types').RecordAgentMessageDecision;
@@ -38,6 +44,7 @@
     saveState,
     onSave,
     onOpenTopic,
+    onOpenAgentMessage,
     onAddTopic,
     onInvoke,
     onTogglePin,
@@ -47,6 +54,8 @@
     attachmentBaseUrl = '',
     activeDrag = $bindable(null),
     onTransferTopic,
+    transferTargets = [],
+    onMoveToNewWorkstream,
     onReparentTopic,
   }: Props = $props();
 
@@ -148,87 +157,30 @@
     }
   }
 
-  // --- Custom right-click context menu (webviews get no native tree menu) ---
-  interface MenuItem {
-    label: string;
-    icon: string;
-    disabled: boolean;
-    run: () => void;
-  }
+  let menu = $state<(RowMenu & { topic: TreeTopicVM }) | null>(null);
+  $effect(() => { ws.id; menu = null; });
 
-  let menu = $state<{ x: number; y: number; items: MenuItem[] } | null>(null);
-  let menuEl = $state<HTMLElement | undefined>();
-
-  function topicMenu(node: TreeTopicVM): MenuItem[] {
-    const items: MenuItem[] = [
-      {
-        label: 'Add Child...',
-        icon: 'add',
-        disabled: false,
-        run: () => onAddTopic({ id: node.id, title: node.label }),
-      },
-      {
-        label: node.pinned ? 'Unpin from Workstream' : 'Pin to Workstream',
-        icon: node.pinned ? 'pinned' : 'pin',
-        disabled: false,
-        run: () => onTogglePin(node.id),
-      },
-    ];
-    for (const a of node.actions) {
-      items.push({
-        label: a.title,
-        icon: a.icon,
-        disabled: !a.enabled,
-        run: () => onInvoke(a.command, a.args),
-      });
-    }
-    return items;
-  }
-
-  function openMenu(event: MouseEvent, items: MenuItem[]): void {
+  function openMenu(event: MouseEvent, node: TreeTopicVM): void {
     event.preventDefault();
     event.stopPropagation();
-    if (items.length === 0) {
-      menu = null;
-      return;
-    }
-    // Clamp so the menu stays on-screen (rough size estimate is fine — the box
-    // is small and the clamp only nudges it away from the far edges).
-    const estWidth = 220;
-    const estHeight = items.length * 28 + 8;
-    const x = Math.min(event.clientX, window.innerWidth - estWidth - 4);
-    const y = Math.min(event.clientY, window.innerHeight - estHeight - 4);
-    menu = { x: Math.max(4, x), y: Math.max(4, y), items };
+    const rect = event.currentTarget instanceof HTMLElement ? event.currentTarget.getBoundingClientRect() : null;
+    menu = {
+      x: event.clientX || (rect?.left ?? 0) + 24,
+      y: event.clientY || rect?.bottom || 4,
+      workstream: ws.id,
+      topic: node,
+      items: activeContextMenuItems(node.actions, {
+        topic: node.id, focused: node.pinned, sourceWorkstream: ws.id,
+        moveTargets: transferTargets, editable: ws.editable,
+      }).map(item => item.kind === 'focus'
+        ? { ...item, title: node.pinned ? 'Unpin from Workstream' : 'Pin to Workstream' } : item),
+    };
   }
 
-  function closeMenu(): void {
-    menu = null;
-  }
-
-  function runItem(item: MenuItem): void {
-    if (item.disabled) {
-      return;
-    }
-    item.run();
-    closeMenu();
-  }
-
-  function onWindowClick(event: MouseEvent): void {
-    if (
-      menu &&
-      menuEl &&
-      event.target instanceof Element &&
-      menuEl.contains(event.target)
-    ) {
-      return;
-    }
-    closeMenu();
-  }
-
-  function onWindowKeydown(event: KeyboardEvent): void {
-    if (event.key === 'Escape') {
-      closeMenu();
-    }
+  function runItem(context: RowMenu & { topic: TreeTopicVM }, item: ActiveContextMenuItem): void {
+    if (item.kind === 'create-child') onAddTopic({ id: context.topic.id, title: context.topic.label });
+    else if (item.kind === 'focus') onTogglePin(item.topic);
+    else if (item.kind === 'action') onInvoke(item.action.command, item.action.args ?? [], context.workstream);
   }
 
   function onTitleInput(event: Event): void {
@@ -243,7 +195,7 @@
 
 </script>
 
-<svelte:window onclick={onWindowClick} onkeydown={onWindowKeydown}
+<svelte:window
   onpointermove={event => { if (event.buttons === 0 && topicDrags.native) finishDrag(); }}
   onpointerup={event => { if (event.buttons === 0 && topicDrags.native) finishDrag(); }} />
 
@@ -318,7 +270,8 @@
 {/if}
 {#if dragError}<p role="alert">{dragError}</p>{/if}
 
-<AgentMessageCallouts agentMessages={ws.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl} />
+<AgentMessageCallouts agentMessages={ws.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl}
+  onOpenMessage={onOpenAgentMessage} />
 
 {#snippet treeNode(node: TreeTopicVM)}
     {@const hasChildren = node.children.length > 0}
@@ -327,7 +280,7 @@
       <div class="row-wrap" role="group" class:drop-target={dropTarget === node.id}
         ondragover={event => acceptDrop(event, node.id)}
         ondrop={event => acceptDrop(event, node.id, true)}
-        oncontextmenu={(e) => openMenu(e, topicMenu(node))}>
+        oncontextmenu={(e) => openMenu(e, node)}>
         {#if hasChildren}
           <button
             class="twistie"
@@ -432,29 +385,13 @@
 {/if}
 
 {#if menu}
-  <div
-    class="ctx-menu"
-    role="menu"
-    tabindex="-1"
-    bind:this={menuEl}
-    style="left: {menu.x}px; top: {menu.y}px;"
-  >
-    {#each menu.items as item}
-      <button
-        class="ctx-item"
-        role="menuitem"
-        disabled={item.disabled}
-        onclick={() => runItem(item)}
-      >
-        {#if item.icon}
-          <span class="codicon codicon-{item.icon}"></span>
-        {:else}
-          <span class="ctx-icon-spacer"></span>
-        {/if}
-        <span class="ctx-label">{item.label}</span>
-      </button>
-    {/each}
-  </div>
+  {#key menu}
+    {@const context = menu}
+    <RowContextMenu {menu} light
+      onSelect={item => runItem(context, item)}
+      onTransfer={onTransferTopic} onNewWorkstream={onMoveToNewWorkstream}
+      onClose={() => { menu = null; }} />
+  {/key}
 {/if}
 
 <style>
@@ -742,47 +679,4 @@
   }
 
   /* Custom right-click context menu — webviews get no native tree menu. */
-  .ctx-menu {
-    position: fixed;
-    z-index: 50;
-    min-width: 180px;
-    padding: 4px;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-    background: var(--vscode-menu-background, var(--vscode-editorWidget-background));
-    color: var(--vscode-menu-foreground, var(--vscode-foreground));
-    border: 1px solid var(--vscode-menu-border, var(--vscode-widget-border, rgba(128, 128, 128, 0.35)));
-    border-radius: 6px;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
-  }
-
-  .ctx-item {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    width: 100%;
-    text-align: left;
-    padding: 5px 10px;
-    border: none;
-    border-radius: 4px;
-    background: transparent;
-    color: inherit;
-    cursor: pointer;
-    font-size: 0.9em;
-  }
-
-  .ctx-item:hover:not(:disabled) {
-    background: var(--vscode-menu-selectionBackground, var(--vscode-list-activeSelectionBackground));
-    color: var(--vscode-menu-selectionForeground, var(--vscode-list-activeSelectionForeground));
-  }
-
-  .ctx-item:disabled {
-    opacity: 0.5;
-    cursor: default;
-  }
-
-  .ctx-icon-spacer {
-    width: 16px;
-  }
 </style>

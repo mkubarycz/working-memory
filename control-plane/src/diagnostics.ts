@@ -3,7 +3,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { monitorEventLoopDelay, PerformanceObserver } from 'node:perf_hooks';
 import { getHeapStatistics } from 'node:v8';
-import type { InstanceDiagnostics, FlowRuntimeLeases } from './diagnosticContract.js';
+import { previousRunSchema, type InstanceDiagnostics, type FlowRuntimeLeases } from './diagnosticContract.js';
 import type { RunnerConnections } from './runnerConnections.js';
 import { DOCUMENT_CHANGE_POLL_TIMEOUT_MS } from './documentChangeFeed.js';
 import type { ToolQueue } from './toolQueue.js';
@@ -27,6 +27,7 @@ export function diagnosticRoute(raw: string): string {
 export class HttpDiagnostics {
   readonly bootId: string;
   readonly startedAt: number;
+  readonly previousRun: InstanceDiagnostics['previousRun'];
   private activeRequests = 0;
   private readonly lag = monitorEventLoopDelay({ resolution: 20 });
   private readonly timer: ReturnType<typeof setInterval>;
@@ -48,7 +49,8 @@ export class HttpDiagnostics {
         singleton INTEGER PRIMARY KEY CHECK(singleton=1), boot_id TEXT NOT NULL, clean INTEGER NOT NULL
       ) STRICT;
     `);
-    const previous = db.prepare('SELECT clean FROM instance_diagnostic_run WHERE singleton=1').get();
+    const previous = db.prepare('SELECT boot_id, clean FROM instance_diagnostic_run WHERE singleton=1').get();
+    this.previousRun = previous ? previousRunSchema.parse({ bootId: previous.boot_id, clean: previous.clean === 1 }) : undefined;
     if (previous && previous.clean === 0) this.event('unclean_restart');
     db.prepare(`INSERT INTO instance_diagnostic_run VALUES(1,?,0)
       ON CONFLICT(singleton) DO UPDATE SET boot_id=excluded.boot_id,clean=0`).run(this.bootId);
@@ -171,6 +173,7 @@ export class HttpDiagnostics {
     const memory = process.memoryUsage(), limit = getHeapStatistics().heap_size_limit;
     return {
       bootId: this.bootId, version: this.version, startedAt: this.startedAt, observedAt: this.clock(),
+      previousRun: this.previousRun,
       runtime: { heapUsedBytes: memory.heapUsed, heapLimitBytes: limit, rssBytes: memory.rss,
         eventLoopMaxMs: this.lag.max / 1e6, activeRequests: this.activeRequests, activeSessions,
         admissionBlocked: memory.heapUsed >= limit * 0.6 },

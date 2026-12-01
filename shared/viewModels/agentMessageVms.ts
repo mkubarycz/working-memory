@@ -1,5 +1,19 @@
 import type { AgentMessage } from '../controlPlaneClient';
 
+export interface AgentMessageTopicReference {
+  id: string;
+  title: string | null;
+  unavailableReason?: string;
+}
+
+/** Authored topics precede Topic relations; repeated associations are one destination. */
+export function agentMessageTopicIds(message: Pick<AgentMessage, 'topics' | 'relations'>): string[] {
+  return [...new Set([
+    ...message.topics,
+    ...message.relations.filter(relation => relation.kind === 'Topic').map(relation => relation.id),
+  ].filter(Boolean))];
+}
+
 export interface AgentMessageVM {
   id: string;
   agentId: string;
@@ -13,6 +27,7 @@ export interface AgentMessageVM {
   severity: AgentMessage['severity'];
   attention: boolean;
   topics: string[];
+  topicReferences?: AgentMessageTopicReference[];
   relations: AgentMessage['relations'];
   provenance?: AgentMessage['provenance'];
   decision?: AgentMessage['decision'];

@@ -162,7 +162,6 @@ describe('Topic ID-only domain API', () => {
   it.each([
     { source: false, move: true },
     { source: true, move: true },
-    { source: true, move: false },
   ])('consumes prior backlog memberships on a tab/tree transfer ($source, $move)', async ({ source, move }) => {
     const { call, workstream, seed, read, store } = await connect();
     const inbox = workstream('Inbox');
@@ -192,6 +191,44 @@ describe('Topic ID-only domain API', () => {
     expect(await read(unrelated)).toMatchObject({ workstreams: [inbox, backlog] });
   });
 
+  it.each(['inbox', 'backlog', 'ordinary', 'unassigned'] as const)(
+    'copies the same topic subtree from %s without consuming any memberships or focus',
+    async sourceKind => {
+      const { call, workstream, seed, read, store } = await connect();
+      const inbox = workstream('Inbox');
+      const backlog = store.createDocument({ kind: 'Workstream', spec: { title: 'Triage', pinned: true } }).metadata.id;
+      const ordinary = workstream('Ordinary');
+      const target = workstream('Destination');
+      const sources = { inbox, backlog, ordinary, unassigned: '' };
+      const memberships = sourceKind === 'unassigned' ? [] : [inbox, backlog, ordinary];
+      const parent = seed('Outside parent');
+      const root = seed('Root', {
+        workstreams: memberships, focusedWorkstreams: memberships, parents: [parent], body: '# Keep authored Markdown',
+      });
+      const child = seed('Child', { workstreams: memberships, parents: [root], status: 'closed' });
+      const before = [await read(root), await read(child)];
+      const result = await call('ws-topic-transfer', {
+        id: root, ...(sources[sourceKind] ? { sourceWorkstream: sources[sourceKind] } : {}),
+        targetWorkstream: target, move: false,
+      });
+      expect(error(result)).toBe(false);
+      expect(json<ITopic[]>(result).map(topic => topic.id)).toEqual([root, child]);
+      for (const original of before) {
+        expect(await read(original.id)).toMatchObject({
+          id: original.id, body: original.body, status: original.status, topicType: original.topicType,
+          parents: original.parents, workstreams: [...memberships, target],
+          focusedWorkstreams: original.focusedWorkstreams,
+        });
+      }
+      const version = store.getResourceVersion();
+      expect(error(await call('ws-topic-transfer', {
+        id: root, ...(sources[sourceKind] ? { sourceWorkstream: sources[sourceKind] } : {}),
+        targetWorkstream: target, move: false,
+      }))).toBe(false);
+      expect(store.getResourceVersion()).toBe(version);
+    },
+  );
+
   it('only consumes prior backlogs on new assignments, including backlog-to-backlog updates', async () => {
     const { call, workstream, seed, read, store } = await connect();
     const inbox = workstream('Inbox');
@@ -207,13 +244,13 @@ describe('Topic ID-only domain API', () => {
     expect(json<ITopic>(assigned)).toMatchObject({
       workstreams: [ordinary, backlog], focusedWorkstreams: [ordinary], parents: [parent], title: 'Edited',
     });
-    const returned = await call('ws-topic-transfer', { id, targetWorkstream: inbox });
+    const returned = await call('ws-topic-transfer', { id, targetWorkstream: inbox, move: true });
     expect(error(returned)).toBe(false);
     expect(await read(id)).toMatchObject({ workstreams: [ordinary, inbox], focusedWorkstreams: [ordinary], parents: [parent] });
     expect(store.getDocument({ id: backlog })!.spec.pinned).toBe(true);
   });
 
-  it('rolls back backlog removals and focus changes if a descendant transfer conflicts', async () => {
+  it.each([true, false])('rolls back a descendant transfer conflict with move=%s', async move => {
     const { call, workstream, seed, store, read } = await connect();
     const inbox = workstream('Inbox'), target = workstream('Target');
     const root = seed('Root', { workstreams: [inbox], focusedWorkstreams: [inbox] });
@@ -222,15 +259,17 @@ describe('Topic ID-only domain API', () => {
     const spy = vi.spyOn(store, 'updateDocuments').mockImplementation(inputs =>
       original(inputs.map((input, i) => i === 1 ? { ...input, expectedResourceVersion: -1 } : input)));
     const version = store.getResourceVersion();
-    expect(error(await call('ws-topic-transfer', { id: root, targetWorkstream: target }))).toBe(true);
+    expect(error(await call('ws-topic-transfer', { id: root, targetWorkstream: target, move }))).toBe(true);
     expect(store.getResourceVersion()).toBe(version);
     for (const id of [root, child]) {
       expect(await read(id)).toMatchObject({ workstreams: [inbox], focusedWorkstreams: [inbox] });
     }
     spy.mockRestore();
-    expect(error(await call('ws-topic-transfer', { id: root, targetWorkstream: target }))).toBe(false);
+    expect(error(await call('ws-topic-transfer', { id: root, targetWorkstream: target, move }))).toBe(false);
     for (const id of [root, child]) {
-      expect(await read(id)).toMatchObject({ workstreams: [target], focusedWorkstreams: [] });
+      expect(await read(id)).toMatchObject({
+        workstreams: move ? [target] : [inbox, target], focusedWorkstreams: move ? [] : [inbox],
+      });
     }
   });
 

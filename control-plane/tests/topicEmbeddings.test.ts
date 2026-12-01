@@ -137,7 +137,9 @@ describe('topic embeddings', () => {
       const placement = await client.topicSuggestPlacement(source.metadata.id);
       expect(topicPlacementSchema.parse(placement).suggestions[0]).toMatchObject({
         parent: { id: target.metadata.id }, workstream: { id: targetWs.metadata.id }, similarity: 0,
-        confidence: { level: 'high' },
+        parentConfidence: { level: 'high' },
+        workstreamConfidence: { level: field === 'body' ? 'medium' : 'high' },
+        confidence: { level: field === 'body' ? 'medium' : 'high' },
       });
       const response = await client.callTool('wm-related-topics', { id: source.metadata.id, limit: 1 });
       if (!response.ok) throw new Error(response.error);

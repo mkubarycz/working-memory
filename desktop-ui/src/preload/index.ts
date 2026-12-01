@@ -148,6 +148,7 @@ const api: DesktopApi = {
   resolveChatConfirmation: (id, confirmed, context) => invoke('chat:confirm', id, confirmed, context),
   getChatHistory: (input = {}) => invoke('chat:history', input),
   getChatJournal: (id) => invoke('chat:journal', id),
+  recoverChatRun: (id, action) => invoke('chat:recover', { id, action }),
   openWorkstream: (query: string) => invoke('workstream:open', query),
   openResource: (kind, identifier) => invoke('resource:open', kind, identifier),
   onOpenResource: (listener) => {

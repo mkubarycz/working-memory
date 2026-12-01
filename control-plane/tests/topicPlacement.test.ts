@@ -43,6 +43,324 @@ const applyInput = (id: string, version: number, parent: { id: string; resourceV
     workstream: { id: workstream.id, resourceVersion: workstream.resourceVersion } });
 
 describe('topic placement production MCP/client entry points', () => {
+  it.each(['unassigned', 'ordinary', 'missing', 'deleted', 'closed', 'pinned-progress'] as const)(
+    'excludes direct, parent and structurally supported Backlog destinations for a %s source', async membership => {
+      const { server, client } = await setup();
+      try {
+        const destination = store.createDocument({ kind: 'Workstream', spec: {
+          title: membership === 'unassigned' ? 'Inbox' : 'Destination', status: 'backlog',
+        } });
+        const parent = store.createDocument({ kind: 'Topic', spec: { title: 'Container', workstreams: [destination.metadata.id] } });
+        const ordinary = store.createDocument({ kind: 'Workstream', spec: { title: 'Ordinary', status: 'queue' } });
+        const eligible = store.createDocument({ kind: 'Topic', spec: { title: 'Eligible', workstreams: [ordinary.metadata.id] } });
+        const current = store.createDocument({ kind: 'Workstream', spec: {
+          title: membership === 'pinned-progress' ? 'Backlog' : 'Current',
+          status: membership === 'closed' ? 'closed' : membership === 'deleted' ? 'backlog' : 'progress',
+          pinned: membership === 'pinned-progress',
+        } });
+        if (membership === 'deleted') store.deleteDocument({ id: current.metadata.id });
+        const source = store.createDocument({ kind: 'Topic', spec: { title: 'Nimbus',
+          workstreams: membership === 'unassigned' ? [] : [membership === 'missing' ? 'missing' : current.metadata.id] } });
+        for (let i = 0; i < 2; i++) store.createDocument({ kind: 'Topic', spec: {
+          title: `Authored ${i}`, status: 'closed', parents: [parent.metadata.id], workstreams: [destination.metadata.id],
+        } });
+        store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+        indexAll();
+        const result = await client.topicSuggestPlacement(source.metadata.id);
+        expect(result.state).toBe('ready');
+        expect(result.suggestions.some(s => s.workstream.id === destination.metadata.id)).toBe(false);
+        expect(result.suggestions).toEqual(expect.arrayContaining([
+          expect.objectContaining({ parent: { id: eligible.metadata.id, title: 'Eligible', resourceVersion: eligible.metadata.resourceVersion } }),
+          expect.objectContaining({ parent: null, workstream: { id: ordinary.metadata.id, title: 'Ordinary', resourceVersion: ordinary.metadata.resourceVersion } }),
+        ]));
+        expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+      } finally { await client.dispose(); await server.close(); }
+    });
+
+  it.each([['Intake', false], ['Intake', true], ['Inbox', false], ['Inbox', true]] as const)(
+    'retains direct and parent Backlog destinations with current %s membership (mixed=%s)', async (title, mixed) => {
+    const { server, client } = await setup();
+    try {
+      const backlog = store.createDocument({ kind: 'Workstream', spec: { title, status: 'backlog' } });
+      const ordinary = store.createDocument({ kind: 'Workstream', spec: { title: 'Ordinary', status: 'progress' } });
+      const destination = store.createDocument({ kind: 'Workstream', spec: { title: 'Destination', status: 'backlog' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: { title: 'Container', workstreams: [destination.metadata.id] } });
+      const existing = store.createDocument({ kind: 'Topic', spec: { title: 'Current container', workstreams: [backlog.metadata.id] } });
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'Nimbus',
+        topicType: store.listDocuments({ kind: 'TopicType' })[0].metadata.id,
+        workstreams: mixed ? [ordinary.metadata.id, backlog.metadata.id] : [backlog.metadata.id] } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexAll();
+      const result = await client.topicSuggestPlacement(source.metadata.id);
+      expect(result.suggestions.some(s => s.parent === null && s.workstream.id === destination.metadata.id)).toBe(true);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair.workstream.id).toBe(destination.metadata.id);
+      expect(result.suggestions.some(s => s.parent?.id === existing.metadata.id)).toBe(true);
+      const updated = await client.topicApplyPlacement(applyInput(source.metadata.id, result.sourceVersion, pair.parent, pair.workstream));
+      expect(updated.spec).toMatchObject({ status: 'open', parents: [parent.metadata.id] });
+      expect(updated.spec.workstreams).toContain(destination.metadata.id);
+      expect(store.getDocument({ id: backlog.metadata.id })).toEqual(backlog);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it.each(['parent', 'direct'] as const)('filters Backlog %s destinations before hybrid ranking and top-one limits', async path => {
+    const { server, client } = await setup();
+    try {
+      const ordinary = store.createDocument({ kind: 'Workstream', spec: { title: 'Helios' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: { title: 'Quartz', workstreams: [ordinary.metadata.id] } });
+      const backlog = store.createDocument({ kind: 'Workstream', spec: { title: 'Intake', status: 'backlog' } });
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'Nimbus' } });
+      const scores = new Map([[source.metadata.id, 1], [ordinary.metadata.id, 0.6], [parent.metadata.id, 0.7]]);
+      for (let i = 0; i < 55; i++) {
+        const excluded = store.createDocument(path === 'parent'
+          ? { kind: 'Topic', spec: { title: `Container ${i}`, workstreams: [backlog.metadata.id] } }
+          : { kind: 'Workstream', spec: { title: `Destination ${i}`, status: 'backlog' } });
+        scores.set(excluded.metadata.id, 0.99);
+      }
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(scores);
+      const response = await client.callTool('wm-topic-suggest-placement', { id: source.metadata.id, limit: 1 });
+      if (!response.ok) throw new Error(response.error);
+      expect(topicPlacementSchema.parse(response.result)).toMatchObject({
+        state: 'ready', suggestions: [{ parent: { id: parent.metadata.id }, workstream: { id: ordinary.metadata.id } }],
+      });
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it.each(['progress', 'deleted'] as const)('rechecks Backlog eligibility when the source membership becomes %s without a topic version change', async change => {
+    const { server, client } = await setup();
+    try {
+      const backlog = store.createDocument({ kind: 'Workstream', spec: { title: 'Intake', status: 'backlog' } });
+      const destination = store.createDocument({ kind: 'Workstream', spec: { title: 'Destination', status: 'backlog' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: { title: 'Container', workstreams: [destination.metadata.id] } });
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'Nimbus', workstreams: [backlog.metadata.id],
+        topicType: store.listDocuments({ kind: 'TopicType' })[0].metadata.id } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexAll();
+      const result = await client.topicSuggestPlacement(source.metadata.id);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      const direct = result.suggestions.find(s => !s.parent && s.workstream.id === destination.metadata.id)!;
+      expect(pair).toBeDefined();
+      expect(direct).toBeDefined();
+      if (change === 'deleted') store.deleteDocument({ id: backlog.metadata.id });
+      else store.updateDocument({ id: backlog.metadata.id, expectedResourceVersion: backlog.metadata.resourceVersion,
+        spec: { ...backlog.spec, status: 'progress' } });
+      for (const suggestion of [pair, direct]) {
+        await expect(client.topicApplyPlacement(applyInput(source.metadata.id, result.sourceVersion, suggestion.parent, suggestion.workstream)))
+          .rejects.toThrow(/requires a current Backlog workstream membership/);
+      }
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+      const manual = await client.topicUpdate({ id: source.metadata.id, expectedResourceVersion: source.metadata.resourceVersion,
+        workstreams: [destination.metadata.id] });
+      expect(manual.workstreams).toContain(destination.metadata.id);
+      expect(manual.status).toBe('open');
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it.each([
+    [0.8, 0.1, 'high', 'medium', 'medium'],
+    [0.55, 0.8, 'medium', 'high', 'medium'],
+    [0.8, 0.55, 'high', 'medium', 'medium'],
+    [0.8, 0.8, 'high', 'high', 'high'],
+    [0.4, 0.1, 'low', 'low', 'low'],
+  ] as const)('combines relevant parent cosine %s with workstream cosine %s without inventing independent certainty', async (parentCosine, workstreamCosine, parentLevel, workstreamLevel, jointLevel) => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Helios' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: { title: 'Quartz', workstreams: [ws.metadata.id] } });
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'Nimbus' } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.metadata.id, 1], [parent.metadata.id, parentCosine], [ws.metadata.id, workstreamCosine]]));
+      const result = await client.topicSuggestPlacement(source.metadata.id);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair).toMatchObject({
+        similarity: expect.closeTo(parentCosine),
+        parentConfidence: { level: parentLevel, reason: expect.stringContaining('Parent content evidence:') },
+        workstreamConfidence: { level: workstreamLevel, reason: expect.stringContaining('Workstream content evidence:') },
+        parentRelationship: 'proposed', workstreamRelationship: 'proposed',
+      });
+      expect(pair.workstreamConfidence!.reason).toContain(`conditional on Parent relevance (${parentLevel})`);
+      expect(pair.confidence.level).toBe(jointLevel);
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('marks existing workstream membership Current and applies only a new parent without reorganizing the source', async () => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'WM 2.2' } });
+      const other = store.createDocument({ kind: 'Workstream', spec: { title: 'Other authored membership' } });
+      const inbox = store.createDocument({ kind: 'Workstream', spec: { title: 'Inbox' } });
+      const oldParent = store.createDocument({ kind: 'Topic', spec: { title: 'Previous grouping' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Renderer selection is lost after reload', workstreams: [ws.metadata.id],
+      } });
+      const source = await client.topicCreate({ title: 'Saved selection disappears after reopening the renderer',
+        body: '# Authored Markdown\n\nKeep **this** intact.', parents: [oldParent.metadata.id],
+        workstreams: [ws.metadata.id, other.metadata.id, inbox.metadata.id],
+        focusedWorkstreams: [ws.metadata.id, other.metadata.id, inbox.metadata.id] });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.id, 1], [parent.metadata.id, 0.8]]));
+      const before = store.getDocument({ id: source.id })!;
+      const result = await client.topicSuggestPlacement(source.id);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair).toMatchObject({
+        parentRelationship: 'proposed', parentConfidence: { level: 'high' },
+        workstreamRelationship: 'current', workstreamConfidence: null,
+        confidence: { level: 'high', reason: expect.stringContaining('Current (already assigned)') },
+      });
+      expect(store.getDocument({ id: source.id })).toEqual(before);
+      const input = applyInput(source.id, result.sourceVersion, pair.parent, pair.workstream);
+      await expect(client.topicApplyPlacement({ ...input, workstream: { ...input.workstream, resourceVersion: 0 } }))
+        .rejects.toThrow(/workstream changed/i);
+      const updated = await client.topicApplyPlacement(input);
+      expect(updated.spec).toEqual({ ...before.spec, parents: [oldParent.metadata.id, parent.metadata.id] });
+      await expect(client.topicApplyPlacement(input)).rejects.toThrow(/topic changed/i);
+      indexSimilarities(new Map([[source.id, 1], [parent.metadata.id, 0.8]]));
+      expect((await client.topicSuggestPlacement(source.id)).suggestions.some(s =>
+        s.parent?.id === parent.metadata.id && s.workstream.id === ws.metadata.id)).toBe(false);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('marks an existing parent Current while explaining a new workstream through its authored membership', async () => {
+    const { server, client } = await setup();
+    try {
+      const current = store.createDocument({ kind: 'Workstream', spec: { title: 'Current release' } });
+      const destination = store.createDocument({ kind: 'Workstream', spec: { title: 'WM 2.2' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Authored grouping', workstreams: [current.metadata.id, destination.metadata.id],
+      } });
+      const source = await client.topicCreate({ title: 'Saved renderer selection',
+        body: 'Do not rewrite **Markdown**.', parents: [parent.metadata.id], workstreams: [current.metadata.id] });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.id, 1], [parent.metadata.id, 0.4]]));
+      const result = await client.topicSuggestPlacement(source.id);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair).toMatchObject({
+        workstream: { id: destination.metadata.id },
+        parentRelationship: 'current', parentConfidence: null,
+        workstreamRelationship: 'proposed', workstreamConfidence: {
+          level: 'medium', reason: expect.stringContaining('current authored parent belongs to this workstream'),
+        },
+        confidence: { level: 'medium', reason: expect.stringContaining('Parent is Current') },
+      });
+      const input = applyInput(source.id, result.sourceVersion, pair.parent, pair.workstream);
+      await expect(client.topicApplyPlacement({ ...input, parent: { id: parent.metadata.id, resourceVersion: 0 } }))
+        .rejects.toThrow(/parent changed/i);
+      const updated = await client.topicApplyPlacement(input);
+      expect(updated.spec).toMatchObject({
+        parents: [parent.metadata.id], workstreams: [current.metadata.id, destination.metadata.id],
+        status: 'open', body: 'Do not rewrite **Markdown**.',
+      });
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it.each([0.1, 0.8])('does not turn generic template occurrences or cosine %s into High placement confidence', async cosine => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Search bug report' } });
+      const generic = { title: 'Search bug report', body: '# Acceptance Criteria\n\nThe bug report. Steps to reproduce.' };
+      const parent = store.createDocument({ kind: 'Topic', spec: { ...generic, workstreams: [ws.metadata.id] } });
+      const source = store.createDocument({ kind: 'Topic', spec: generic });
+      const examples = Array.from({ length: 2 }, () => store.createDocument({ kind: 'Topic', spec: {
+        ...generic, status: 'closed', parents: [parent.metadata.id], workstreams: [ws.metadata.id],
+      } }));
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.metadata.id, 1], [parent.metadata.id, cosine], [ws.metadata.id, cosine],
+        ...examples.map(example => [example.metadata.id, 0.8] as [string, number])]));
+      const result = await client.topicSuggestPlacement(source.metadata.id);
+      expect(result.suggestions.length).toBeGreaterThan(0);
+      expect(result.suggestions.every(s => s.confidence.level === 'low' && s.workstreamConfidence?.level === 'low')).toBe(true);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair.parentConfidence).toMatchObject({ level: 'low', reason: expect.stringContaining('generic placement/template') });
+      expect(pair.similarity).toBeCloseTo(cosine);
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('retains a meaningful exact-reference parent but does not copy its High confidence to a sparse new workstream or the joint decision', async () => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'WM 2.2' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Investigation INC-2048', workstreams: [ws.metadata.id],
+      } });
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'Follow-up INC-2048' } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.metadata.id, 1], [parent.metadata.id, -0.05]]));
+      const result = await client.topicSuggestPlacement(source.metadata.id);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair).toMatchObject({
+        parentConfidence: { level: 'high', reason: expect.stringContaining('INC-2048') },
+        workstreamConfidence: { level: 'medium', reason: expect.stringContaining('conditional on Parent relevance (high)') },
+        confidence: { level: 'medium' }, similarity: expect.closeTo(-0.05),
+      });
+      expect(pair.excerpt).toContain('INC-2048');
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('keeps strong meaningful semantic evidence when the only literal overlap is a generic template heading', async () => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Helios' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: { title: 'Search bug report',
+        body: 'Search bug report. '.repeat(40) + 'Cursor selection resets after renderer restart. '.repeat(60),
+        workstreams: [ws.metadata.id] } });
+      const source = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Search bug report', body: 'Caret location forgotten when application relaunches.',
+      } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      for (;;) {
+        const work = nextEmbeddingWork(store.db).work;
+        if (!work) break;
+        submitEmbeddings(store.db, { id: work.id, sourceVersion: work.sourceVersion,
+          contentHash: work.contentHash, model: EMBEDDING_MODEL,
+          vectors: work.passages.map(passage => {
+            const cosine = work.id === source.metadata.id ? 1
+              : work.id === parent.metadata.id && !passage.includes('Cursor selection') ? 0.1 : 0.8;
+            return Array.from({ length: 384 }, (_, i) => i === 0 ? cosine : i === 1 ? Math.sqrt(1 - cosine * cosine) : 0);
+          }) });
+      }
+      const pair = (await client.topicSuggestPlacement(source.metadata.id)).suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair).toMatchObject({
+        parentConfidence: { level: 'high', reason: expect.stringContaining('Only generic placement/template terms matched') },
+        workstreamConfidence: { level: 'high' }, confidence: { level: 'high' },
+        excerpt: expect.stringContaining('Cursor selection'),
+      });
+      expect(pair.parentConfidence!.reason).toContain('Strong supporting-passage similarity');
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it.each([1, 2])(
+    'does not promote a negative-cosine parent for generic lexical matches (%s authored examples)', async count => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Helios' } });
+      const parent = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Quartz', body: 'using the', workstreams: [ws.metadata.id],
+      } });
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'Nimbus', body: 'using the' } });
+      const examples = Array.from({ length: count }, (_, i) => store.createDocument({ kind: 'Topic', spec: {
+        title: `Cobalt ${i}`, status: 'closed', parents: [parent.metadata.id], workstreams: [ws.metadata.id],
+      } }));
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.metadata.id, 1], [parent.metadata.id, -0.05],
+        [ws.metadata.id, 0.8], ...examples.map(example => [example.metadata.id, 0.8] as [string, number])]));
+      const result = await client.topicSuggestPlacement(source.metadata.id);
+      const pair = result.suggestions.find(s => s.parent?.id === parent.metadata.id)!;
+      expect(pair).toMatchObject({
+        similarity: expect.closeTo(-0.05),
+        confidence: { level: 'low', reason: expect.stringContaining(`${count} of ${count} similar organized topics`) },
+        parentConfidence: { level: 'low' },
+        workstreamConfidence: { level: 'high' },
+      });
+      expect(pair.confidence.reason).toContain('"using the"');
+      expect(pair.parentConfidence!.reason).toContain('authored parent/workstream');
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
   it.each(['title', 'body'])('uses closed exact-reference examples from the %s below the semantic threshold', async field => {
     const { server, client } = await setup();
     try {
@@ -66,6 +384,7 @@ describe('topic placement production MCP/client entry points', () => {
       expect(result.suggestions[0]).toMatchObject({ parent: { id: parent.metadata.id }, workstream: { id: ws.metadata.id },
         confidence: { level: 'low', reason: expect.stringContaining('4 of 4 similar organized topics') } });
       expect(result.suggestions[0].similarity).toBeCloseTo(0.1);
+      expect(result.suggestions[0]).toMatchObject({ parentConfidence: { level: 'low' }, workstreamConfidence: { level: 'low' } });
       expect(result.suggestions[0].confidence.reason).toContain('4.00 of 4.00');
       expect(result.suggestions.some(s => examples.some(example => example.metadata.id === s.parent?.id))).toBe(false);
       expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(authored);
@@ -101,11 +420,12 @@ describe('topic placement production MCP/client entry points', () => {
       expect(result.suggestions).toHaveLength(1);
       expect(result.suggestions[0]).toMatchObject({
         parent: { id: parent.metadata.id }, workstream: { id: ws.metadata.id },
-        confidence: { level: 'medium', reason: expect.stringContaining('4 of 4 similar organized topics') },
+        confidence: { level: 'low', reason: expect.stringContaining('4 of 4 similar organized topics') },
         evidence: 'parent-membership',
       });
       expect(result.suggestions[0].similarity).toBeCloseTo(0.1);
       expect(result.suggestions[0].confidence.reason).toContain('3.20 of 3.20 organized vote weight');
+      expect(result.suggestions[0]).toMatchObject({ parentConfidence: { level: 'low' }, workstreamConfidence: { level: 'medium' } });
       expect(result.suggestions[0].confidence.reason).toContain('Similarity and excerpt describe the proposed parent');
       expect(examples.filter(example => result.suggestions[0].confidence.reason.includes(example.metadata.id))).toHaveLength(3);
       expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(authored);
@@ -172,7 +492,7 @@ describe('topic placement production MCP/client entry points', () => {
       expect(result.suggestions).toHaveLength(1);
       expect(result.suggestions[0]).toMatchObject({
         parent: { id: parent.metadata.id }, workstream: { id: ws.metadata.id },
-        confidence: { level: 'medium', reason: expect.stringContaining('2 of 2 similar organized topics') },
+        confidence: { level: 'low', reason: expect.stringContaining('2 of 2 similar organized topics') },
         evidence: 'parent-membership',
       });
       expect(result.suggestions[0].similarity).toBeCloseTo(0.1);
@@ -250,6 +570,7 @@ describe('topic placement production MCP/client entry points', () => {
       if (!response.ok) throw new Error(response.error);
       expect(topicPlacementSchema.parse(response.result)).toMatchObject({
         state: 'ready', suggestions: [{ parent: null, workstream: { id: destination.metadata.id },
+          parentConfidence: null, workstreamConfidence: { level: 'high', reason: expect.stringContaining('verifies the text match') },
           similarity: 0, confidence: { reason: expect.stringContaining('Verified lexical evidence') } }],
       });
       expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
@@ -288,7 +609,9 @@ describe('topic placement production MCP/client entry points', () => {
       expect(capped).toMatchObject({ state: 'ready', sourceVersion: source.metadata.resourceVersion,
         suggestions: [{ parent: { id: exact.metadata.id, resourceVersion: exact.metadata.resourceVersion },
           workstream: { id: ws.metadata.id }, similarity: 0,
-          confidence: { level: 'high', reason: expect.stringContaining('verifies the text match') },
+          confidence: { level: field === 'body' ? 'medium' : 'high', reason: expect.stringContaining('verifies the text match') },
+          parentConfidence: { level: 'high', reason: expect.stringContaining('verifies the text match') },
+          workstreamConfidence: { level: field === 'body' ? 'medium' : 'high' },
           excerpt: expect.stringContaining(caseId), evidence: 'parent-membership' }] });
       const all = await client.topicSuggestPlacement(source.metadata.id);
       expect(all.suggestions[0].parent?.id).toBe(exact.metadata.id);

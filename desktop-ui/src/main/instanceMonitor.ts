@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { monitorStateSchema, type MonitorState, type InstanceIncident, type InstanceDiagnostics } from '../../../control-plane/src/diagnosticContract';
+import { backendHealthSchema, monitorStateSchema, type MonitorState, type InstanceIncident, type InstanceDiagnostics } from '../../../control-plane/src/diagnosticContract';
 import type { DesktopInstanceIdentity } from './instanceIdentity';
 import type { SessionSnapshot } from '../../../control-plane/src/sessionPolicy';
 import { abortable } from '../../../shared/abort';
@@ -38,6 +38,7 @@ function formatIncidentDiagnostics(diagnostics: InstanceDiagnostics): string {
     + `heap used: ${diagnostics.runtime.heapUsedBytes}; heap limit: ${diagnostics.runtime.heapLimitBytes}; `
     + `RSS: ${diagnostics.runtime.rssBytes}; event-loop max: ${Math.round(diagnostics.runtime.eventLoopMaxMs)} ms; `
     + `active requests: ${diagnostics.runtime.activeRequests}; active sessions: ${diagnostics.runtime.activeSessions}.\n`
+    + formatPreviousRun(diagnostics.previousRun)
     + diagnostics.events.slice(0, 10).map(event => `${new Date(event.at).toISOString()}: ${event.code} ${event.route}: `
       + `HTTP ${event.status}, ${Math.round(event.durationMs)} ms, count ${event.count}`).join('\n');
   if (diagnostics.samples?.length) evidence += '\n\nRecent runtime samples:\n'
@@ -54,6 +55,25 @@ export interface MonitorProbe {
   bootId: string | null;
   diagnostics: InstanceDiagnostics | null;
   evidence: string;
+}
+
+function formatPreviousRun(previous: InstanceDiagnostics['previousRun']): string {
+  return previous ? `Previous backend boot ${previous.bootId}: `
+    + (previous.clean ? 'shutdown completed cleanly' : 'no completed clean shutdown was recorded')
+    + '. This identifies shutdown state, not deployment intent or a proven crash cause.\n' : '';
+}
+
+export async function probeInstanceHealth(mcpUrl: string, fallbackBootId: string | null = null): Promise<MonitorProbe> {
+  try {
+    const response = await fetch(`${new URL(mcpUrl).origin}/health`, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    if (!response.ok) return { healthy: false, bootId: null, diagnostics: null, evidence: `Health returned HTTP ${response.status}.` };
+    const health = backendHealthSchema.parse(await response.json());
+    return { healthy: true, bootId: health.bootId ?? fallbackBootId, diagnostics: null, evidence: formatPreviousRun(health.previousRun) };
+  } catch (error) {
+    const timeout = error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name);
+    return { healthy: false, bootId: null, diagnostics: null, evidence: timeout
+      ? 'Health probe exceeded its 5-second deadline.' : 'Health endpoint could not be reached or did not return a valid Working Memory response.' };
+  }
 }
 interface MonitorOptions {
   file: string;
@@ -212,10 +232,17 @@ export class InstanceMonitor {
         lastEvidence: 'No pre-incident runtime sample was available.',
       };
       const captures: Array<{ incident: InstanceIncident; recovery: boolean }> = [];
+      const maintenance = this.maintenance(target.mcpUrl);
+      const maintenanceEvidence = maintenance ? `Latest maintenance record (not proof of incident cause): ${maintenance.reason}, ${maintenance.id}; `
+        + `started ${new Date(maintenance.startedAt).toISOString()}; deadline ${new Date(maintenance.expiresAt).toISOString()}; `
+        + (maintenance.completedAt === undefined ? 'no health-verified completion.'
+          : `completed ${new Date(maintenance.completedAt).toISOString()}; verified boot ${maintenance.bootId}; `
+            + `outcome ${maintenance.outcome ?? 'not recorded'}.`) : '';
       const add = (kind: InstanceIncident['kind'], evidence: string): string => {
         const id = randomUUID();
         const incident = { id, environment: target.mcpUrl, at: this.clock(), kind,
-          evidence: boundedEvidence(evidence), topicId: null, deliveryError: null };
+          evidence: boundedEvidence(evidence + (maintenanceEvidence ? `\n\n${maintenanceEvidence}` : '')),
+          topicId: null, deliveryError: null };
         this.state.incidents.push(incident);
         captures.push({ incident, recovery: false });
         return id;
@@ -227,9 +254,12 @@ export class InstanceMonitor {
             + `Last successful sample:\n${state.lastEvidence}`);
       } else {
         const recovered = this.state.incidents.find(item => item.id === state.outageId && !item.topicId);
-        const maintenance = this.maintenance(target.mcpUrl);
         if (!state.outageId && maintenance?.completedAt !== undefined && maintenance.completedAt <= this.clock()
-          && maintenance.bootId === probe.bootId) state.bootId = probe.bootId;
+          && maintenance.bootId === probe.bootId
+          && (maintenance.previousBootId === undefined || state.bootId === maintenance.previousBootId || state.bootId === probe.bootId)) {
+          if (state.bootId !== probe.bootId) console.info(`[instance-monitor] ${maintenanceEvidence}`);
+          state.bootId = probe.bootId;
+        }
         if (state.bootId && probe.bootId && state.bootId !== probe.bootId) {
           if (state.outageId) {
             const incident = this.state.incidents.find(item => item.id === state.outageId);
@@ -245,7 +275,8 @@ export class InstanceMonitor {
         state.outageId = null;
         const diagnostics = probe.diagnostics;
         if (diagnostics) {
-          state.lastEvidence = formatIncidentDiagnostics(diagnostics);
+          state.lastEvidence = formatIncidentDiagnostics(diagnostics)
+            + (maintenance?.bootId === probe.bootId ? `\n\n${maintenanceEvidence}` : '');
           if (diagnostics.runtime.admissionBlocked && !state.memoryBlocked) {
             add('memory_pressure', `JavaScript heap usage reached the 60% session-admission cutoff.\n\n`
               + `Heap used: ${diagnostics.runtime.heapUsedBytes} bytes; heap limit: ${diagnostics.runtime.heapLimitBytes} bytes; `
@@ -261,7 +292,8 @@ export class InstanceMonitor {
               + 'This can explain stalled health checks but does not identify the allocation or scheduling cause.\n\n' + state.lastEvidence);
             state.stallAt = stall.at;
           }
-        }
+        } else state.lastEvidence = `Healthy boot ${probe.bootId ?? 'unknown'}; ${probe.evidence}`
+          + (maintenance?.bootId === probe.bootId ? `\n\n${maintenanceEvidence}` : '');
         if (recovered) {
           recovered.evidence = boundedEvidence(recovered.evidence + '\n\nRecovery observation:\n' + probe.evidence
             + '\n' + (diagnostics ? boundedEvidence(formatIncidentDiagnostics(diagnostics), 4000) : 'Backend diagnostics unavailable after recovery.'));

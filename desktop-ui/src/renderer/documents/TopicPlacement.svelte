@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import type { TopicPlacement } from '../../../../control-plane/src/topicPlacementContract';
+  import type { MatchConfidence } from '../../../../control-plane/src/embeddingContract';
   import type { SearchBugReportInput } from '../../shared/contracts';
   import ReportBugDialog from '../ReportBugDialog.svelte';
   import PopupFrame from '../PopupFrame.svelte';
@@ -86,6 +87,20 @@
   }
 </script>
 
+{#snippet confidenceIndicator(relation: string, confidence: MatchConfidence | null, relationship: 'current' | 'proposed' | null)}
+  {@const current = relationship === 'current'}
+  {@const level = current ? 'Current' : confidence ? confidence.level[0].toUpperCase() + confidence.level.slice(1) : 'Unavailable'}
+  {@const reason = current ? `This ${relation.toLowerCase()} relationship is already authored. It is not an uncertain recommendation.`
+    : confidence?.reason ?? `Separate ${relation} confidence is unavailable from this backend. Update the backend and refresh placement.`}
+  <span class="placement-confidence" class:confidence-high={!current && confidence?.level === 'high'} role="note" title={reason}
+    aria-label={`${relation} ${current ? 'relationship' : 'confidence'}: ${level}. ${reason}`}>
+    <span class="confidence-level">{level}</span>
+    {#if !current && (confidence?.level === 'high' || confidence?.level === 'low')}
+      <span class="codicon codicon-arrow-{confidence.level === 'high' ? 'up' : 'down'}" aria-hidden="true"></span>
+    {/if}
+  </span>
+{/snippet}
+
 {#snippet placementActions()}
       <button class="placement-action-button" aria-label="Refresh" disabled={loading || applying || !saved} onclick={suggest} title="Refresh placement suggestions">
         <span class="codicon codicon-refresh" class:codicon-modifier-spin={loading} aria-hidden="true"></span>
@@ -115,6 +130,7 @@
         <div class="placement-relation">
           <span class="relation-label">Parent</span>
           {#if selected.parent}<TopicLink topic={selected.parent} onOpen={onOpenTopic} />
+            {@render confidenceIndicator('Parent', selected.parentConfidence, selected.parentRelationship)}
           {:else}<span>No new parent recommended</span>{/if}
         </div>
         <div class="placement-relation">
@@ -123,6 +139,7 @@
             <span aria-hidden="true" class="codicon codicon-briefcase"></span>
             <span class="ws-chip-title">{selected.workstream.title}</span>
           </button>
+          {@render confidenceIndicator('Workstream', selected.workstreamConfidence, selected.workstreamRelationship)}
         </div>
       </article>
     {:else}<p>No sufficiently similar eligible placement found. You can place the topic manually.</p>{/if}
@@ -137,13 +154,15 @@
 {/if}
 
 <style>
-  article { margin-top: 8px; }
+  article { margin-top: 8px; display: grid; grid-template-columns: max-content minmax(0, 1fr) max-content; gap: 8px; }
   p { margin: 8px 0 0; font-size: 0.9em; }
-  .placement-relation { display: flex; align-items: center; gap: 8px; margin: 8px 0; min-width: 0; }
+  .placement-relation { display: grid; grid-template-columns: subgrid; grid-column: 1 / -1; align-items: center; min-width: 0; }
   .relation-label { min-width: 104px; color: var(--desktop-chat-muted); font-size: 0.85em; }
+  .placement-confidence { display: flex; align-items: center; justify-content: space-between; gap: 4px; justify-self: stretch; white-space: nowrap; font-size: 0.85em; color: var(--desktop-chat-muted); cursor: help; }
+  .confidence-high { font-weight: 700; }
   .ws-chip {
-    display: flex; align-items: center; gap: 6px; max-width: 100%; min-width: 0;
-    text-align: left; padding: 2px 6px; border: none; border-radius: 4px; background: transparent;
+    display: flex; align-items: center; gap: 8px; max-width: 100%; min-width: 0;
+    text-align: left; padding: 2px 8px; border: none; border-radius: 4px; background: transparent;
     color: var(--vscode-textLink-foreground); cursor: pointer; font-size: 0.95em;
   }
   .ws-chip:hover { background: var(--vscode-list-hoverBackground); text-decoration: underline; }
