@@ -1231,6 +1231,8 @@ Workstream cards (including a selected Backlog Workstream) show the first linked
 Topic's title, with **+N more** for other unique linked Topics in authored order.
 The title, Topic link, open icon, or card background opens that first Topic and
 reveals the specific alert there, reusing an existing tab without moving it.
+New destinations open as permanent tabs immediately to the right of the selected
+tab, preserving the Workstream and any unrelated preview tab.
 Workstream cards never expand inline. Messages without Topic associations are
 marked **Workstream-wide** and open their own Agent Message page. An unavailable
 first Topic is explicitly marked **Topic unavailable**; opening the card falls

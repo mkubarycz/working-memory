@@ -319,7 +319,8 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
                 'The specific expanded alert body must be visible in the actual Topic page viewport');
             };
             assert.equal(await selected(),'Alert source');
-            await evaluate('document.querySelector(".document-tab.selected .document-tab-select").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
+            assert.ok(await evaluate('document.querySelector(".document-tab.selected").classList.contains("preview")'));
+            const sourceOrder = await order();
             assert.ok(await evaluate(target+'.querySelector(".message-topic-link").textContent.startsWith("Z first authored")'));
             assert.equal(await evaluate(target+'.querySelector(".more-topics").textContent'),'+3 more');
             assert.equal(await evaluate(target+'.querySelector(".message-title").getAttribute("aria-expanded")'),null);
@@ -328,6 +329,17 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             assert.ok(await evaluate('(() => {const link='+target+'.querySelector(".message-topic-link");return link.scrollWidth>link.clientWidth && getComputedStyle(link).textOverflow==="ellipsis" && link.title===link.textContent;})()'));
             assert.ok(await evaluate('(() => {const card='+target+',more=card.querySelector(".more-topics").getBoundingClientRect(),r=card.getBoundingClientRect();return more.right<=r.right&&more.width>0&&card.scrollWidth<=card.clientWidth;})()'));
             assert.ok(await evaluate('(() => {const card='+target+',header=card.querySelector("header"),controls=header.querySelector(".header-controls"),r=controls.getBoundingClientRect(),buttons=[...controls.querySelectorAll("button")].map(button=>button.getBoundingClientRect());return Math.abs(r.right-card.getBoundingClientRect().right+11)<2&&buttons.every(button=>Math.abs(button.top-r.top)<1&&button.right<=r.right)&&header.contains(card.querySelector("[aria-label=Acknowledge]"))&&header.contains(card.querySelector("[aria-label=Resolve]"))&&header.contains(card.querySelector(".show-full-alert"));})()'));
+            await nativeClick(target+'.querySelector(".message-topic-link")');
+            await assertExpanded('specific-alert');
+            const destinationTitle = await selected();
+            const sourceIndex = sourceOrder.indexOf('Alert source');
+            assert.deepEqual(await order(), [
+              ...sourceOrder.slice(0,sourceIndex+1),destinationTitle,...sourceOrder.slice(sourceIndex+1),
+            ],'An alert link must retain its preview source and insert the destination immediately to its right');
+            assert.equal(await evaluate('document.querySelector(".document-tab.selected").classList.contains("preview")'),false,
+              'An alert destination is a link-opened permanent tab, not a replacement preview');
+            const tabOrder=await order();
+            await selectSource();
             for (const [index, action, status] of [[0,'Acknowledge','acknowledged'],[1,'Resolve','resolved']]) {
               await nativeClick(target+'.querySelector("header [aria-label='+action+']")');
               await wait('window.__tabsTest.statusCalls?.length==='+JSON.stringify(index+1));
@@ -348,8 +360,6 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             assert.equal(await evaluate('window.__tabsTest.decisions[0].id'),'approval-alert');
             await nativeClick(target+'.querySelector(".message-topic-link")');
             await assertExpanded('specific-alert');
-            await evaluate('document.querySelector(".document-tab.selected .document-tab-select").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}))');
-            const tabOrder=await order();
             await nativeClick(target+'.querySelector(".show-full-alert")');
             await wait('!document.querySelector(".document-host .agent-message-tile.expanded")');
             await delay(250);
@@ -376,9 +386,18 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
               'A Topic cached before the alert must refresh its messages to reveal the requested alert');
             assert.deepEqual(await order(),tabOrder);
             await selectSource();
+            await evaluate('document.querySelector(".document-tab.selected .document-tab-select").dispatchEvent(new MouseEvent("dblclick",{bubbles:true}));window.__tabsTest.open("workstream","unrelated-preview")');
+            await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent==="unrelated-preview"');
+            await selectSource();
+            const beforeMessage = await order();
             await nativeClick(card('wide-alert')+'.querySelector(".message-title")');
             await wait('document.querySelector(".document-host .kind-badge")?.textContent==="AgentMessage"');
             assert.equal(await selected(),'Workstream notice');
+            const messageIndex = beforeMessage.indexOf('Alert source')+1;
+            assert.deepEqual(await order(), [
+              ...beforeMessage.slice(0,messageIndex),'Workstream notice',...beforeMessage.slice(messageIndex),
+            ],'Workstream-wide alerts also open to the right without replacing an unrelated preview');
+            assert.equal(await evaluate('document.querySelector(".document-tab.preview .document-tab-label").textContent'),'unrelated-preview');
             assert.equal(await evaluate('window.__tabsTest.reads.at(-1)'),'wide-alert');
             await selectSource();
             assert.ok(await evaluate(card('missing-alert')+'.innerText.includes("Topic unavailable")'));

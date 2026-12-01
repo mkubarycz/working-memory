@@ -2161,14 +2161,15 @@
   function openWorkstreamAgentMessage(message: AgentMessageVM): void {
     const firstTopic = message.topicReferences?.[0];
     if (firstTopic && firstTopic.title !== null) {
-      void openResource('topic', firstTopic.id, message.id);
+      void openResource('topic', firstTopic.id, { revealMessageId: message.id, preview: false });
     } else {
-      void openResource('agent-message', message.id);
+      void openResource('agent-message', message.id, { preview: false });
     }
   }
 
   async function openResource(
-    kind: DesktopResourceKind | 'host-task', identifier: string, revealMessageId?: string,
+    kind: DesktopResourceKind | 'host-task', identifier: string,
+    { revealMessageId, preview = true }: { revealMessageId?: string; preview?: boolean } = {},
   ): Promise<void> {
     if (kind === 'host-task') {
       const generation = environmentGeneration;
@@ -2187,6 +2188,7 @@
       const existing = documents.find((document) => documentTabKey(document) === `${kind}:${identifier}`);
       if (existing && (!revealMessageId || existing.kind === 'topic'
         && existing.agentMessages.some(message => message.id === revealMessageId))) {
+        if (!preview) promoteDocument(documentTabKey(existing));
         selectDocument(documentTabKey(existing));
         if (revealMessageId) topicMessageReveal = { topicId: identifier, messageId: revealMessageId };
         return;
@@ -2206,11 +2208,12 @@
               { ...cached, agentMessages: document.agentMessages }).tabs;
           }
         }
+        if (!preview) promoteDocument(documentTabKey(document));
         selectDocument(documentTabKey(document));
         if (revealMessageId) topicMessageReveal = { topicId: identifier, messageId: revealMessageId };
         return;
       }
-      const next = openDocumentTab(documentTabsState(), document);
+      const next = openDocumentTab(documentTabsState(), document, preview);
       setDocumentTabs(next);
       activateHeaderTab('log');
       restoreDocumentSaveStatus(next.selectedKey);
