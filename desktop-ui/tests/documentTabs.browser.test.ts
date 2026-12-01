@@ -825,10 +825,19 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           window.setSize(1024, 677);
           await evaluate('new Promise(resolve => requestAnimationFrame(resolve))');
           async function tabInputPoint(id, selector) {
-            const result = await evaluate(\`(() => {
+            const result = await evaluate(\`(async () => {
               const tab = [...document.querySelectorAll('.document-tab')].find(tab => tab.querySelector('.document-tab-label').textContent === \${JSON.stringify(id)});
               const control = tab.querySelector(\${JSON.stringify(selector)});
               control.scrollIntoView({block:'nearest',inline:'nearest',behavior:'instant'});
+              let previous, stable = 0;
+              for (let frame = 0; frame < 60 && stable < 2; frame++) {
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                const current = control.getBoundingClientRect();
+                stable = previous && Math.abs(current.left-previous.left) < .5
+                  && Math.abs(current.top-previous.top) < .5 && Math.abs(current.width-previous.width) < .5 ? stable+1 : 0;
+                previous = current;
+              }
+              if (stable < 2) throw new Error('Tab control did not settle before native input');
               const bounds = control.getBoundingClientRect();
               const x = Math.round(bounds.left+bounds.width/2), y = Math.round(bounds.top+bounds.height/2);
               return {x,y,hit:control.contains(document.elementFromPoint(x,y)),
@@ -840,6 +849,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           }
           async function pinMenu(id, label) {
             const bounds = await tabInputPoint(id, '.document-tab-select');
+            window.webContents.sendInputEvent({type:'mouseMove',...bounds});
             window.webContents.sendInputEvent({type:'mouseDown',button:'right',...bounds,clickCount:1});
             window.webContents.sendInputEvent({type:'mouseUp',button:'right',...bounds,clickCount:1});
             await wait('document.querySelector(".document-tab-menu") !== null');
@@ -900,6 +910,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           const beforeUnpin = await order();
           async function clickTabControl(id, selector) {
             const bounds = await tabInputPoint(id, selector);
+            window.webContents.sendInputEvent({type:'mouseMove',...bounds});
             window.webContents.sendInputEvent({type:'mouseDown',button:'left',...bounds,clickCount:1});
             window.webContents.sendInputEvent({type:'mouseUp',button:'left',...bounds,clickCount:1});
           }
