@@ -131,7 +131,7 @@
           <span class="relation-label">Parent</span>
           {#if selected.parent}<TopicLink topic={selected.parent} onOpen={onOpenTopic} />
             {@render confidenceIndicator('Parent', selected.parentConfidence, selected.parentRelationship)}
-          {:else}<span>No new parent recommended</span>{/if}
+          {:else}<span>No parent recommended</span>{/if}
         </div>
         <div class="placement-relation">
           <span class="relation-label">Workstream</span>
@@ -142,7 +142,7 @@
           {@render confidenceIndicator('Workstream', selected.workstreamConfidence, selected.workstreamRelationship)}
         </div>
       </article>
-    {:else}<p>No sufficiently similar eligible placement found. You can place the topic manually.</p>{/if}
+    {:else}<p>No new placement justified by authored evidence. No parent recommended. You can place the topic manually.</p>{/if}
   {/if}
 </PopupFrame>
 

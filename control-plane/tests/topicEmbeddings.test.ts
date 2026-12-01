@@ -92,7 +92,7 @@ describe('topic embeddings', () => {
     expect(() => vector(encoded.subarray(offset, offset + 384 * 4 - 1))).toThrow('Stored embedding is invalid');
   });
 
-  it.each(['title', 'body'] as const)('shows the shared case reference from the source %s across Related topics and placement MCP paths', async field => {
+  it.each(['title', 'body'] as const)('retains the shared case reference from the source %s in Related without inferring hierarchy in placement', async field => {
     const store = fixture();
     const caseId = '20261411192068475308';
     const sourceWs = store.createDocument({ kind: 'Workstream', spec: { title: 'Email' } });
@@ -136,11 +136,12 @@ describe('topic embeddings', () => {
       });
       const placement = await client.topicSuggestPlacement(source.metadata.id);
       expect(topicPlacementSchema.parse(placement).suggestions[0]).toMatchObject({
-        parent: { id: target.metadata.id }, workstream: { id: targetWs.metadata.id }, similarity: 0,
-        parentConfidence: { level: 'high' },
+        parent: null, workstream: { id: targetWs.metadata.id }, similarity: 1,
+        parentConfidence: null,
         workstreamConfidence: { level: field === 'body' ? 'medium' : 'high' },
         confidence: { level: field === 'body' ? 'medium' : 'high' },
       });
+      expect(placement.suggestions.every(suggestion => suggestion.parent === null)).toBe(true);
       const response = await client.callTool('wm-related-topics', { id: source.metadata.id, limit: 1 });
       if (!response.ok) throw new Error(response.error);
       expect(relatedTopicsSchema.parse(response.result)).toMatchObject({ state: 'ready', results: [{

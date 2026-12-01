@@ -46,6 +46,32 @@ function placementContentWords(text: string): string[] {
 }
 const hasPlacementContent = (text: string) => placementContentWords(text).length > 0;
 
+function authoredPlacementText(title: string, body: string): { text: string; captured: boolean } {
+  // Report builders indent every section. Only the user's complaint is authored evidence;
+  // suggestions, tool output and nested reports in the remaining sections are not.
+  const report = /^# (?:Search|Chat message|Desktop session|Feature settings|Backend settings) bug report\r?$/m.exec(body);
+  let captured = false;
+  if (report) {
+    title = title.replace(/^(?:Search|Chat|Session|Feature settings|Backend settings) bug:\s*/, '');
+    body = /^\s*## What was the bug\?\r?\n([\s\S]*?)(?=\r?\n#{1,2} |(?![\s\S]))/
+      .exec(body.slice(report.index + report[0].length))?.[1] ?? '';
+    body = body.replace(/^ {4}/gm, '');
+    captured = true;
+  }
+  let fence = '';
+  const prose = body.split('\n').filter(line => {
+    const marker = /^\s*(`{3,}|~{3,})/.exec(line)?.[1];
+    if (marker && (!fence || marker[0] === fence[0] && marker.length >= fence.length)) {
+      fence = fence ? '' : marker;
+      captured = true;
+      return false;
+    }
+    if (fence || /^(?: {4}|\t|\s*>)/.test(line)) { captured = true; return false; }
+    return true;
+  }).join('\n');
+  return { text: `${title}\n${prose}`, captured };
+}
+
 export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boolean): TopicPlacement {
   const input = topicPlacementInputSchema.parse(raw);
   const topic = store.getDocument({ id: input.id, kind: 'Topic' });
@@ -68,7 +94,22 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   const forbidden = forbiddenParents(store, input.id);
   const currentParents = new Set(stringArray(topic.spec.parents));
   const currentWorkstreams = new Set(stringArray(topic.spec.workstreams));
-  const sourceHasContent = hasPlacementContent(`${topic.spec.title ?? ''}\n${topic.spec.body ?? ''}`);
+  const authored = new Map<string, ReturnType<typeof authoredPlacementText>>();
+  const authoredContent = (id: string) => {
+    let content = authored.get(id);
+    if (!content) {
+      const row = store.db.prepare(`SELECT s.title,
+        CASE WHEN r.kind = 'Topic' AND json_type(r.spec, '$.body') IS NOT 'text'
+          THEN '' ELSE substr(s.body, 1, ?) END AS body
+        FROM resources r JOIN document_search s ON s.rowid = r.rowid WHERE r.id = ?`).get(EMBEDDING_TEXT_LIMIT, id);
+      if (!row) throw new Error('Authored placement evidence is unavailable. Suggest placement again after indexing.');
+      content = authoredPlacementText(String(row.title), String(row.body));
+      authored.set(id, content);
+    }
+    return content;
+  };
+  const sourceContent = authoredContent(input.id);
+  const sourceHasContent = hasPlacementContent(sourceContent.text);
   type Candidate = Omit<TopicPlacementSuggestion, 'confidence' | 'parentConfidence' | 'workstreamConfidence'
     | 'parentRelationship' | 'workstreamRelationship'> & { limited: boolean };
   const suggestions: Candidate[] = [];
@@ -112,9 +153,12 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   }
   const evidenceId = (suggestion: Pick<Candidate, 'parent' | 'workstream'>) =>
     suggestion.parent?.id ?? suggestion.workstream.id;
-  const eligible = new Map(suggestions.map(suggestion => [evidenceId(suggestion), suggestion.similarity]));
-  const lexical = lexicalCandidates(store.db, new Set(eligible.keys()), { sourceId: input.id });
-  const ranks = hybridRanks(eligible, lexical);
+  const workstreamLexical = lexicalCandidates(store.db, new Set(suggestions
+    .filter(suggestion => !currentWorkstreams.has(suggestion.workstream.id))
+    .map(suggestion => suggestion.workstream.id)), { sourceId: input.id });
+  const workstreamRanks = hybridRanks(new Map([...workstreamEvidence]
+    .filter(([id]) => liveWorkstreams.has(id) && !currentWorkstreams.has(id))
+    .map(([id, document]) => [id, document.similarity])), workstreamLexical);
   const pairKey = (parent: string, workstream: string) => JSON.stringify([parent, workstream]);
   const pairs = new Set(suggestions.filter(s => s.parent).map(s => pairKey(s.parent!.id, s.workstream.id)));
   // Only usable authored examples consume structural retrieval slots; closed examples are not destinations.
@@ -126,10 +170,21 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   const neighborRanks = hybridRanks(new Map([...neighbors].filter(([id]) => neighborPairs.has(id))
     .map(([id, neighbor]) => [id, neighbor.similarity])), neighborLexical);
   const contentEvidence = (id: string, document: { title: string; similarity: number; limited: boolean; excerpt: string }, literal?: LexicalEvidence) => {
-    let excerpt = document.excerpt, passageScore = -1;
-    for (const passage of store.db.prepare('SELECT excerpt, vector FROM topic_embedding_passages WHERE topic_id = ?').iterate(id)) {
-      const score = similarity(source, vector(passage.vector));
-      if (score > passageScore) { passageScore = score; excerpt = String(passage.excerpt); }
+    const content = authoredContent(id);
+    const captured = sourceContent.captured || content.captured;
+    if (literal) {
+      const verify = store.db.prepare('SELECT wm_literal_evidence(?, ?, 1) AS evidence');
+      const inSource = JSON.parse(String(verify.get(sourceContent.text, JSON.stringify(literal.terms))?.evidence || 'null')) as LexicalEvidence | null;
+      literal = inSource
+        ? (JSON.parse(String(verify.get(content.text, JSON.stringify(inSource.terms))?.evidence || 'null')) as LexicalEvidence | null) ?? undefined
+        : undefined;
+    }
+    let excerpt = content.text.slice(0, 600), passageScore = -1;
+    if (!captured) {
+      for (const passage of store.db.prepare('SELECT excerpt, vector FROM topic_embedding_passages WHERE topic_id = ?').iterate(id)) {
+        const score = similarity(source, vector(passage.vector));
+        if (score > passageScore) { passageScore = score; excerpt = String(passage.excerpt); }
+      }
     }
     const semantic = matchConfidence(passageScore, document.similarity, false, document.limited);
     const meaningfulTerms = literal?.terms.filter(hasPlacementContent);
@@ -137,9 +192,12 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
     const exactReference = meaningfulTerms?.some(term => !/\s/u.test(term) && /\p{N}/u.test(term));
     const corroboratedLiteral = exactReference || sharedWords.size >= 2;
     if (literal && corroboratedLiteral) excerpt = literal.excerpt;
-    const confidence: MatchConfidence = !sourceHasContent || !hasPlacementContent(`${document.title}\n${excerpt}`)
+    const usable = sourceHasContent && hasPlacementContent(content.text)
+      && (corroboratedLiteral || !captured && document.similarity >= 0.35);
+    const confidence: MatchConfidence = !sourceHasContent || !hasPlacementContent(content.text)
       ? { level: 'low', reason: 'Only generic placement/template content is available; it does not establish relevant placement evidence.' }
       : meaningfulTerms && corroboratedLiteral ? lexicalConfidence({ terms: meaningfulTerms, excerpt })
+      : captured ? { level: 'low', reason: 'Captured diagnostics and quotations are not authored placement evidence. No corroborated authored match is available.' }
       : literal ? { level: semantic.level,
         reason: `${lexicalConfidence(literal).reason} `
           + (meaningfulTerms?.length
@@ -147,15 +205,16 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
             : 'Only generic placement/template terms matched; they do not raise confidence. ')
           + semantic.reason }
       : semantic;
-    return { excerpt, confidence };
+    return { excerpt, confidence, usable };
   };
   const support = new Map<string, { weight: number; examples: Array<{ id: string; title: string }>; strong: number; limited: boolean }>();
   let totalWeight = 0, organized = 0;
   for (const [id] of [...neighborRanks].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, HYBRID_CANDIDATE_LIMIT)) {
     const neighbor = neighbors.get(id)!;
     const destinations = neighborPairs.get(id)!;
-    const strong = neighbor.similarity >= 0.65
-      && contentEvidence(id, neighbor, neighborLexical.get(id)).confidence.level === 'high';
+    const verified = contentEvidence(id, neighbor, neighborLexical.get(id));
+    if (!verified.usable || verified.confidence.level !== 'high') continue;
+    const strong = neighbor.similarity >= 0.65;
     // Each authored example has one vote budget, divided across its eligible pairs.
     const weight = neighborLexical.has(id) ? 1 : neighbor.similarity;
     totalWeight += weight;
@@ -169,6 +228,18 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
       support.set(key, evidence);
     }
   }
+  // Similarity retrieves related topics, not a direction. A NEW parent needs a
+  // relevant example with an actual authored child -> parent/workstream edge.
+  const admissible = suggestions.filter(suggestion => suggestion.parent
+    ? currentParents.has(suggestion.parent.id) || support.has(pairKey(suggestion.parent.id, suggestion.workstream.id))
+    : workstreamRanks.has(suggestion.workstream.id)
+      && contentEvidence(suggestion.workstream.id, { ...suggestion, title: suggestion.workstream.title },
+        workstreamLexical.get(suggestion.workstream.id)).usable);
+  const eligible = new Map(admissible.map(suggestion => [evidenceId(suggestion), suggestion.similarity]));
+  const lexical = admissible.some(suggestion => suggestion.parent)
+    ? lexicalCandidates(store.db, new Set(eligible.keys()), { sourceId: input.id })
+    : new Map([...workstreamLexical].filter(([id]) => eligible.has(id)));
+  const ranks = hybridRanks(eligible, lexical);
   const maxDirectRank = Math.max(0, ...ranks.values());
   const structural = (suggestion: typeof suggestions[number]) =>
     suggestion.parent ? support.get(pairKey(suggestion.parent.id, suggestion.workstream.id)) : undefined;
@@ -178,7 +249,8 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
     // Agreement discounts conflicting or ambiguous votes; these are ranking units, not probabilities.
     return direct + (totalWeight ? weight * weight / totalWeight : 0);
   };
-  const ranked = suggestions.filter(suggestion => ranks.has(evidenceId(suggestion)) || structural(suggestion));
+  const ranked = admissible.filter(suggestion => ranks.has(evidenceId(suggestion)) || structural(suggestion)
+    || suggestion.parent && currentParents.has(suggestion.parent.id));
   ranked.sort((a, b) => placementRank(b) - placementRank(a)
     || Number(b.parent !== null) - Number(a.parent !== null)
     || (a.parent?.id ?? '').localeCompare(b.parent?.id ?? '') || a.workstream.id.localeCompare(b.workstream.id));
@@ -217,7 +289,7 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
       if (!direct) {
         const document = workstreamEvidence.get(workstreamId);
         if (!document) throw new Error('Workstream placement evidence is unavailable. Suggest placement again.');
-        direct = contentEvidence(workstreamId, document, lexical.get(workstreamId)).confidence;
+        direct = contentEvidence(workstreamId, document, workstreamLexical.get(workstreamId)).confidence;
         workstreamConfidences.set(workstreamId, direct);
       }
       workstreamConfidence = { ...direct,

@@ -240,7 +240,11 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             await wait('document.querySelector(".topic-placement").innerText.includes("waiting")');
             assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
             await evaluate('window.__placementTest.phase = "empty"; ' + button('Refresh') + '.click()');
-            await wait('document.body.innerText.includes("No sufficiently similar")');
+            await wait('document.body.innerText.includes("No new placement justified by authored evidence")');
+            assert.equal(await evaluate('document.body.innerText.includes("No parent recommended")'), true);
+            assert.equal(await evaluate('document.querySelector(".topic-placement .topic-link")'), null);
+            assert.equal(await evaluate('document.querySelector(".topic-placement .placement-confidence")'), null);
+            assert.equal(await evaluate(button('Apply') + '.disabled'), true);
             await evaluate('window.__placementTest.failSuggest = true; ' + button('Refresh') + '.click()');
             await wait('document.querySelector("[role=alert]")?.innerText.includes("service unavailable")');
             await evaluate('window.__placementTest.failSuggest = false; window.__placementTest.phase = "ready"; ' + button('Refresh') + '.click()');
@@ -284,8 +288,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('window.__placementTest.calls'), callsAfterApply);
             // Workstream-only fallback remains an explicit usable placement.
             await evaluate('window.__placementTest.phase = "fallback"; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("article")?.innerText.includes("No new parent")');
+            await wait('document.querySelector("article")?.innerText.includes("No parent recommended")');
             assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Low']);
+            assert.equal(await evaluate('document.querySelector(".topic-placement .topic-link")'), null);
+            assert.equal(await evaluate('document.querySelector(".placement-confidence").title'), 'Weak workstream content evidence; independent of parent membership.');
             assert.equal(await evaluate('[...document.querySelectorAll(".placement-confidence")].some(b=>b.getAttribute("aria-label").startsWith("Parent confidence:"))'), false);
             await evaluate(button('Apply') + '.click()');
             await wait('window.__placementTest.refreshes === 2');

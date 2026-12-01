@@ -825,14 +825,23 @@ evidence considers relevant destination content, authored neighborhood support,
 and the parent's membership. Membership of a proposed parent is conditional on
 that parent's relevance and capped at Medium, not independent confirmation;
 an existing authored parent's membership can also provide Medium evidence.
-Parent confidence is additionally capped by the existing
-authored parent/workstream recommendation confidence when that evidence is present,
+New Parent eligibility requires a relevant authored example with an actual
+child-to-parent edge and a workstream shared by that child and parent. Similarity,
+an exact title/ID reference, common workstream membership, or unrelated children
+do not establish this direction. A flat workstream can legitimately produce
+**No parent recommended**. If the workstream is already Current and no new
+relationship is justified, placement abstains rather than suggesting a no-op.
+An existing Current Parent can still justify a new Workstream through its authored
+membership, even when its text is not similar.
+Parent confidence is capped by the
+authored parent/workstream recommendation confidence,
 so a literal occurrence cannot promote weak structural support. Joint confidence
 uses the lower level of the relationships actually proposed; Current facts are
 excluded rather than assigned Low or High. These levels are not percentages or
 calibrated probabilities. Generic template words alone (such as "Search", "bug
 report" and "Acceptance Criteria") cannot provide High placement confidence;
-verified meaningful references and strong semantic matches remain usable.
+verified meaningful references and strong semantic matches remain usable for
+content relevance, but do not alone qualify a new Parent.
 This safeguard is placement-only: Search/Related occurrence and ranking semantics
 are unchanged. High lexical evidence verifies text occurrence, not meaning or
 correct placement.
@@ -854,8 +863,19 @@ closed or linked automatically. Self/descendant parents are excluded, and change
 source/candidate versions require fresh suggestions before applying. Disabled or
 pending embeddings are reported explicitly. **Bug Report** captures the placement
 snapshot so an incorrect recommendation can be reported without rerunning it.
-Placement uses the same general lexical/semantic fusion from the saved title or
-body, including lexical text beyond embedding coverage.
+Placement retrieves broadly with the same general lexical/semantic fusion from
+the saved title or body. Before using content as placement evidence it verifies
+it against a non-mutating authored-content projection, bounded to the first
+32,000 indexed body characters. Automatically captured bug reports contribute
+their title (without generated report prefixes) and **What was the bug?** complaint only, not Supporting evidence,
+Search results/activity, old suggestions, nested reports or other diagnostics.
+Ordinary fenced/indented code and block quotations are also excluded from this
+verification. Embedding similarity involving excluded captures cannot establish
+authored content relevance; a corroborated literal match in the retained authored
+text is required instead. Missing, truncated or uncorroborated evidence can cause
+abstention, not an invented hierarchy. Stored Markdown, global Search/Related
+searchability, retrieval scores and existing embeddings are unchanged; no
+reindexing or new model call is required.
 Similarity remains the actual cosine score; literal confidence is not approval
 to create a relationship. Parents must still be open, non-descendants and members
 of an open workstream; a matching unplaced topic remains searchable but is not
@@ -876,7 +896,10 @@ with usable authored destinations as examples of organization. Closed children
 can remain examples without being reopened; proposed parents and workstreams must
 still be open. Eligibility is checked before the structural neighborhood limit,
 so unorganized lookalikes cannot crowd out authored examples.
-A neighbor votes only for its existing
+A neighbor contributes placement support only with High authored-content evidence
+(a meaningful corroborated literal match or strong semantic evidence without
+excluded captures). Verification is bounded to the retrieved neighborhood;
+unverifiable examples are not votes. A qualifying neighbor votes only for its existing
 parents in workstreams shared by that neighbor and parent; unorganized duplicates
 do not invent a destination. Each example's vote is its source-to-neighbor cosine
 (or unit weight for verified lexical evidence), divided equally among its eligible
@@ -884,8 +907,10 @@ parent/workstream pairs. Pair support is multiplied by its share of all organize
 vote weight, so disagreement and multiple destinations dilute support. This is
 added to the direct hybrid rank normalized to the best direct candidate.
 Multiple strong agreeing examples can therefore recommend a container whose own
-text is less similar; direct and exact-reference matches remain eligible candidates.
-Lone, weak or conflicting examples remain Low structural evidence; at least two
+text is less similar; a new direct or exact-reference parent match without such
+authored graph evidence is ineligible. A single relevant authored example can
+provide directional evidence, never merely a child-count rule.
+Lone or conflicting qualifying examples remain Low structural evidence; at least two
 strong, relevant semantic examples with undivided agreement and complete coverage
 can reach Medium structural evidence, never a calibrated probability. This can
 support Workstream relevance but does not hide a weak proposed Parent in the joint
@@ -893,7 +918,7 @@ confidence. The existing supporting-evidence report names up
 to three examples and reports weighted support. Similarity and excerpt still
 describe the proposed parent (or direct workstream), not its supporting children.
 Relationships are read fresh on every suggestion, with no learned persisted state,
-additional model call, body hydration or re-embedding for the query. Existing
+additional model call, unbounded body hydration or re-embedding for the query. Existing
 eligibility, explicit additive Apply and version checks are unchanged.
 
 Enable local indexing with the **Embeddings** switch in **Settings > Features**.
