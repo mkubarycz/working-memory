@@ -1,6 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import type { AgentMessage, Topic } from '../shared/controlPlaneClient';
-import { agentMessageBubbleForTopic, agentMessageBubbleForTopics, buildAgentMessageVMs, toAgentMessageVM } from '../shared/viewModels/agentMessageVms';
+import { describe, expect, it, vi } from 'vitest';
+import { ControlPlaneClient, ControlPlaneClientError, type AgentMessage, type Topic } from '../shared/controlPlaneClient';
+import { agentMessageBubbleForTopic, agentMessageBubbleForTopics, agentMessageTopicIds, buildAgentMessageVMs, toAgentMessageVM } from '../shared/viewModels/agentMessageVms';
+import { loadWorkstreamViewModel } from '../shared/viewModels/workstreamViewModel';
 import { buildAgentMessagesPanel, buildTopicsPanel, buildWorkstreamTree } from '../shared/panelData';
 
 function message(extra: Partial<AgentMessage> = {}): AgentMessage {
@@ -15,6 +16,67 @@ function message(extra: Partial<AgentMessage> = {}): AgentMessage {
 }
 
 describe('canonical AgentMessage view models', () => {
+  it('keeps the first authored Topic and deduplicates topics and canonical Topic relations in order', () => {
+    expect(agentMessageTopicIds(message({
+      topics: ['z-first', 'a-second', 'z-first'],
+      relations: [{ kind: 'Workstream', id: 'ws' }, { kind: 'Topic', id: 'a-second' },
+        { kind: 'Topic', id: 'third' }, { kind: 'Topic', id: 'third' }],
+    }))).toEqual(['z-first', 'a-second', 'third']);
+  });
+
+  it('loads Workstream alert titles from all member metadata and deduplicated extra metadata, retaining unavailable primaries', async () => {
+    const client = new ControlPlaneClient({ resolveUrl: () => 'http://unused.invalid/mcp' });
+    const topic = (id: string, title: string, status: Topic['status'] = 'open'): Topic => ({
+      id, title, status, body: '', topicType: 'type', parents: [], workstreams: ['ws'], focusedWorkstreams: [],
+      created_at: 1, updated_at: 1, resourceVersion: 1,
+    });
+    vi.spyOn(client, 'wsRead').mockResolvedValue([{
+      id: 'ws', title: 'Workstream', status: 'progress', includeClosedTopics: false, closure: null,
+      position: 0, opened_at: 1, updated_at: 1, closed_at: null, resourceVersion: 1,
+    }]);
+    vi.spyOn(client, 'topicTypeRead').mockResolvedValue([]);
+    const read = vi.spyOn(client, 'topicRead').mockImplementation(async (input = {}) => {
+      expect(input).toHaveProperty('metadataOnly', true);
+      if (input.id === 'denied') throw new ControlPlaneClientError('Topic read permission denied');
+      if (input.id === 'missing') return [];
+      if (input.id === 'external') return [topic('external', 'External Topic')];
+      return [topic('closed', 'Closed Topic', 'closed'), topic('open', 'Open Topic')];
+    });
+    vi.spyOn(client, 'agentMessageRead').mockResolvedValue([
+      message({ id: 'many', topics: ['closed', 'external', 'closed'],
+        relations: [{ kind: 'Topic', id: 'external' }, { kind: 'Topic', id: 'open' }] }),
+      message({ id: 'relation-only', topics: [], relations: [{ kind: 'Topic', id: 'closed' }] }),
+      message({ id: 'missing-primary', topics: ['missing', 'external'], relations: [{ kind: 'Workstream', id: 'ws' }] }),
+      message({ id: 'denied-primary', topics: ['denied'], relations: [{ kind: 'Workstream', id: 'ws' }] }),
+      message({ id: 'wide', topics: [], relations: [{ kind: 'Workstream', id: 'ws' }] }),
+      message({ id: 'unrelated', topics: ['unrelated'] }),
+    ]);
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const vm = await loadWorkstreamViewModel(client, 'ws');
+      expect(vm?.topics.map(value => value.id)).toEqual(['open']);
+      const byId = new Map(vm?.agentMessages.map(value => [value.id, value]));
+      expect(byId.get('many')?.topicReferences).toEqual([
+        { id: 'closed', title: 'Closed Topic' }, { id: 'external', title: 'External Topic' }, { id: 'open', title: 'Open Topic' },
+      ]);
+      expect(byId.get('relation-only')?.topicReferences).toEqual([{ id: 'closed', title: 'Closed Topic' }]);
+      expect(byId.get('missing-primary')?.topicReferences).toEqual([
+        { id: 'missing', title: null, unavailableReason: 'Topic is missing or not readable.' },
+        { id: 'external', title: 'External Topic' },
+      ]);
+      expect(byId.get('denied-primary')?.topicReferences).toEqual([
+        { id: 'denied', title: null, unavailableReason: 'Topic read permission denied' },
+      ]);
+      expect(byId.get('wide')?.topicReferences).toEqual([]);
+      expect(byId.has('unrelated')).toBe(false);
+      expect(read.mock.calls.map(([input]) => input)).toEqual([
+        { workstream: 'ws', metadataOnly: true },
+        { id: 'external', metadataOnly: true }, { id: 'missing', metadataOnly: true }, { id: 'denied', metadataOnly: true },
+      ]);
+      expect(warning).toHaveBeenCalledOnce();
+    } finally { vi.restoreAllMocks(); await client.dispose(); }
+  });
+
   it('projects deadlines, orders open reminders by due time, and uses overdue display urgency without changing severity', () => {
     const messages = [
       message({ id: 'later', category: 'reminder', due_at: 200, attention: false }),

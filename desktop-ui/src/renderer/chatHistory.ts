@@ -43,6 +43,7 @@ export interface ChatRun {
   progress?: ToolProgress[];
   pendingConfirmation?: PendingConfirmation;
   unpersistedResult?: boolean;
+  persistenceError?: string;
 }
 
 export interface ToolDetail {
@@ -177,14 +178,19 @@ export function mergeHistoryRuns(current: ChatRun[], summaries: CommandJournalSu
     const live = merged.get(summary.id) ?? (optimisticKey ? merged.get(optimisticKey) : undefined);
     if (live?.journalId === summary.id
       && live.resourceVersion !== undefined
-      && summary.resourceVersion < live.resourceVersion) continue;
+      && (summary.resourceVersion < live.resourceVersion
+        || summary.resourceVersion === live.resourceVersion && summary.status !== live.status)) continue;
+    const activeSummary = summary.status === 'running' || summary.status === 'awaiting_confirmation';
+    const terminalLive = live && !['running', 'awaiting_confirmation', 'submitting'].includes(live.status);
+    if (activeSummary && (terminalLive || live?.unpersistedResult && summary.status !== live.status)) continue;
     if (optimisticKey) merged.delete(optimisticKey);
     merged.set(summary.id, live
       ? {
           ...live,
           ...persisted,
           progress: live.progress,
-          pendingConfirmation: live.pendingConfirmation,
+          pendingConfirmation: persisted.status === 'awaiting_confirmation' ? live.pendingConfirmation : undefined,
+          persistenceError: undefined,
         }
       : persisted);
   }
@@ -259,12 +265,14 @@ export function reconcileLiveRun(runs: ChatRun[], key: string, result: ChatResul
     ...current,
     key: result.journalId ?? current.key,
     journalId: result.journalId ?? current.journalId,
+    resourceVersion: result.resourceVersion ?? current.resourceVersion,
     status: result.status,
     assistantText: result.message,
     mutated: result.mutated ?? current.mutated,
     progress: result.progress,
     pendingConfirmation: result.pendingConfirmation,
-    unpersistedResult: true,
+    persistenceError: result.persistenceError,
+    unpersistedResult: result.resourceVersion === undefined || Boolean(result.persistenceError),
   };
   const withoutDuplicates = runs.filter((run, candidate) => candidate === index || (
     run.key !== key && (!replacement.journalId || run.journalId !== replacement.journalId)

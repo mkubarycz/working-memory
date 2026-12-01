@@ -317,11 +317,13 @@ export function openDocumentTab(
   }
   const previewIndex = state.tabs.findIndex((tab) => documentTabKey(tab) === state.previewKey);
   const boundary = state.tabs.filter(tab => state.pinnedKeys?.includes(documentTabKey(tab))).length;
+  const selectedIndex = state.tabs.findIndex(tab => documentTabKey(tab) === state.selectedKey);
+  const insertionIndex = Math.max(boundary, selectedIndex + 1);
   return selectedState(state, {
     ...state,
     tabs: preview && previewIndex >= 0
       ? state.tabs.map((tab, candidate) => candidate === previewIndex ? document : tab)
-      : [...state.tabs.slice(0, boundary), document, ...state.tabs.slice(boundary)],
+      : [...state.tabs.slice(0, insertionIndex), document, ...state.tabs.slice(insertionIndex)],
     selectedKey: key,
     previewKey: preview ? key : state.previewKey,
   });

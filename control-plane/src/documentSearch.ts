@@ -49,13 +49,15 @@ export function queryDocuments(
     ensureDocumentSearch(db);
   }
   refreshDocumentSearch(db);
-  const version = Number(db.prepare("SELECT value FROM store_meta WHERE key = 'resource_version'").get()?.value);
-  if (options.expectedVersion !== undefined && options.expectedVersion !== version) {
-    throw new Error('Documents changed while paging. Restart the query from offset 0.');
-  }
   const kinds = QUERY_KINDS.filter(kind => canReadKind(kind)
     && (!options.kind || kind === options.kind)
     && (!(options.workstream || options.parent || options.topicType) || kind === 'Topic'));
+  const version = kinds.reduce((total, kind) => total + Number(db.prepare(
+    'SELECT value FROM store_meta WHERE key = ?',
+  ).get(`document_query_version:${kind}`)?.value ?? 0), 0);
+  if (options.expectedVersion !== undefined && options.expectedVersion !== version) {
+    throw new Error('Documents changed while paging. Collect all identities before mutating; restart the query from offset 0.');
+  }
   if (!kinds.length) return { count: 0, total: 0, nextOffset: null, version, documents: [] };
   const where = ['deleted_at IS NULL', `kind IN (${kinds.map(() => '?').join(',')})`];
   const args: Array<string | number> = [...kinds];
@@ -176,6 +178,21 @@ export function ensureDocumentSearch(db: DatabaseSync): void {
       );
       CREATE VIRTUAL TABLE IF NOT EXISTS temp.document_search_vocabulary USING fts5vocab(main, document_search, row);
       CREATE TABLE IF NOT EXISTS document_search_dirty (row_id INTEGER PRIMARY KEY);
+      CREATE TRIGGER IF NOT EXISTS document_query_insert AFTER INSERT ON resources BEGIN
+        INSERT INTO store_meta(key, value) VALUES ('document_query_version:' || NEW.kind, 1)
+          ON CONFLICT(key) DO UPDATE SET value = value + 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS document_query_update AFTER UPDATE ON resources BEGIN
+        INSERT INTO store_meta(key, value) VALUES ('document_query_version:' || OLD.kind, 1)
+          ON CONFLICT(key) DO UPDATE SET value = value + 1;
+        INSERT INTO store_meta(key, value)
+          SELECT 'document_query_version:' || NEW.kind, 1 WHERE NEW.kind <> OLD.kind
+          ON CONFLICT(key) DO UPDATE SET value = value + 1;
+      END;
+      CREATE TRIGGER IF NOT EXISTS document_query_delete AFTER DELETE ON resources BEGIN
+        INSERT INTO store_meta(key, value) VALUES ('document_query_version:' || OLD.kind, 1)
+          ON CONFLICT(key) DO UPDATE SET value = value + 1;
+      END;
       DROP TRIGGER IF EXISTS document_search_insert;
       DROP TRIGGER IF EXISTS document_search_update;
       DROP TRIGGER IF EXISTS document_search_delete;

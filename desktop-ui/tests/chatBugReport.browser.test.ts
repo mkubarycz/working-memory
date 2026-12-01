@@ -50,7 +50,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         let cached = $state([]);
         const run = $derived(runs.at(-1));
         const reportSnapshot = $derived(reporting ? latestChatRun(reporting,mergeScopedHistory(runs,cached)) : null);
-        const test = window.__reportTest = {captures:[],preparations:[],sends:[],deliveries:[],hold:false,fail:false,discoveryUnavailable:false,surfaceVisible:true,surfaceMounted:false};
+        const test = window.__reportTest = {captures:[],preparations:[],sends:[],deliveries:[],recoveries:[],hold:false,fail:false,discoveryUnavailable:false,surfaceVisible:true,surfaceMounted:false};
         test.feedbackState='disconnected';test.connections=0;test.openSettings=()=>{showSettings=true;};
         test.reset=()=>{reporting=null;};
         test.remountSurface=async()=>{
@@ -76,6 +76,16 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           cached=[persisted];
           runs=reconcileLiveRun([summaryToChatRun(persisted)],persisted.id,{
             journalId:persisted.id,status:'failed',message:'Confirmation request failed: connection lost'});
+        };
+        test.stageSaveFailure=()=>{
+          test.stageLiveFailure();
+          const current=runs.at(-1);
+          runs=reconcileLiveRun(runs,current.key,{journalId:current.journalId,resourceVersion:5,
+            status:'failed',message:'Stopped after successful effects',mutated:true,persistenceError:'Final status save failed'});
+          runs=mergeHistoryRuns(runs,cached);
+        };
+        test.stageLegacyRun=()=>{
+          runs=[{...initial,journalId:'legacy-journal',resourceVersion:1}];cached=[];
         };
         window.workingMemory = {
           mountContainerAppSurface:async(_appId,id,bounds)=>{
@@ -123,6 +133,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         onOpen={noop} onInspect={noop} onResolve={noop} onFocus={noop} onViewed={noop}
         onSetAgentMessageStatus={noop} attachmentUrl={()=>''} assistantFallback={()=>'Running'}
         onRetry={noop} runBlocked={()=>true}
+        onRecover={async (value,action)=>{
+          test.recoveries.push({id:value.journalId,action});
+          if(test.recoveryCancel)return;
+          if(test.recoveryRefuse)throw new Error('This request is still tracked on this desktop');
+          runs=reconcileLiveRun(runs,value.key,{journalId:value.journalId,resourceVersion:9,
+            status:action==='interrupt'?'interrupted':'failed',message:'Saved final status',mutated:true});
+        }}
         onReportBug={value=>{reporting=value;}} />
       {/if}
       {#if reportSnapshot}
@@ -328,6 +345,28 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(retries[0].requestId,retries[1].requestId);
           await click('Done');
           await wait('!document.querySelector("dialog")');
+          await evaluate('window.__reportTest.stageSaveFailure()');
+          await wait('document.querySelector("[role=alert]")?.textContent.includes("Final status save failed")');
+          assert.equal(await evaluate('window.__reportTest.sourceStatus()'),'failed');
+          assert.equal(await evaluate(button('Retry')),undefined);
+          await click('Retry saving status');
+          await wait('window.__reportTest.recoveries.length===1');
+          await wait('!document.body.innerText.includes("Final status save failed")');
+          assert.deepEqual(await evaluate('window.__reportTest.recoveries[0]'),{id:'new-journal',action:'save'});
+          assert.equal(await evaluate('window.__reportTest.sourceStatus()'),'failed');
+          await evaluate('window.__reportTest.stageLegacyRun();window.__reportTest.recoveryCancel=true');
+          await click('Mark interrupted...');
+          await wait('window.__reportTest.recoveries.length===2');
+          assert.equal(await evaluate('window.__reportTest.sourceStatus()'),'running');
+          await evaluate('window.__reportTest.recoveryCancel=false;window.__reportTest.recoveryRefuse=true');
+          await click('Mark interrupted...');
+          await wait('document.querySelector("[role=alert]")?.textContent.includes("still tracked")');
+          assert.equal(await evaluate('window.__reportTest.sourceStatus()'),'running');
+          await evaluate('window.__reportTest.recoveryRefuse=false');
+          await click('Mark interrupted...');
+          await wait('window.__reportTest.sourceStatus()==="interrupted"');
+          assert.equal(await evaluate(button('Retry')),undefined);
+          assert.equal(await evaluate(button('Mark interrupted...')),undefined);
           await evaluate('window.__reportTest.openSettings()');
           await wait('document.querySelector("section")?.innerText.includes("first Feedback send connects")');
           assert.equal(await evaluate('window.__reportTest.connections'),0);

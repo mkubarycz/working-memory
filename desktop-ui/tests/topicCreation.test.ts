@@ -7,7 +7,7 @@ import { loadKinds } from '../../control-plane/src/kinds/loader';
 import { startServer } from '../../tests/authenticatedFixture';
 import { openStore } from '../../control-plane/src/store';
 import { loadActivePanelData, loadTopicViewModel } from '../src/main/resolver';
-import { moveTopicToNewWorkstream } from '../src/renderer/topicTransfer';
+import { transferTopicToNewWorkstream } from '../src/renderer/topicTransfer';
 
 function draft(): TopicCreateDraftVM {
   return {
@@ -134,9 +134,9 @@ describe('creating a workstream with its first topic', () => {
       });
       const move = {
         id: created.id, sourceWorkstream: value.workstream,
-        title: 'Release followup', targetWorkstream: '',
+        title: 'Release followup', targetWorkstream: '', move: true,
       };
-      await moveTopicToNewWorkstream(move, api, async (request) => { await client.topicTransfer(request); });
+      await transferTopicToNewWorkstream(move, api, async (request) => { await client.topicTransfer(request); });
       const moved = await client.topicRead({ workstream: move.targetWorkstream });
       expect(moved.map(({ title }) => title).sort()).toEqual(['Child topic', value.title].sort());
       expect(moved.every(({ status }) => status === 'open')).toBe(true);

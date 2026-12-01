@@ -20,7 +20,7 @@
     "compile:desktop": "npm run build --prefix desktop-ui",
     "container:build": "docker compose build control-plane",
     "container:logs": "docker compose logs -f control-plane",
-    "container:start": "docker compose up -d --build control-plane",
+    "container:start": "node --experimental-strip-types scripts/with-instance-maintenance.mjs -- docker compose up -d --build --wait control-plane",
     "container:stop": "docker compose stop control-plane",
     "watch": "tsc -p . -w",
     "test": "vitest run",

@@ -5,9 +5,15 @@ import {
   DESKTOP_MODEL_REQUEST_TIMEOUT_MS,
   DesktopChatAgent,
 } from '../src/main/desktopChatAgent';
-import type { CommandJournal, CommandJournalEntityRef } from '../../shared/controlPlaneClient';
+import type { CommandJournal, CommandJournalAppendInput, CommandJournalEntityRef, CommandJournalFinalizeInput } from '../../shared/controlPlaneClient';
 import { commandJournalSpec } from '../../control-plane/src/kinds/commandjournal';
 import { recordAgentMessageDecision } from '../src/main/agentMessageLifecycle';
+import { ControlPlaneClient, startServer } from '../../tests/authenticatedFixture';
+import { openStore } from '../../control-plane/src/store';
+import { loadKinds } from '../../control-plane/src/kinds/loader';
+import { mergeHistoryRuns, reconcileLiveRun, summaryToChatRun } from '../src/renderer/chatHistory';
+import { chatContextBusy } from '../src/renderer/scopedChat';
+import { recoverChatRun } from '../src/main/chatRecovery';
 
 const tools = [
   { name: 'ws-workstream-read', inputSchema: { type: 'object', properties: { id: { type: 'string' } } } },
@@ -47,7 +53,7 @@ function journalHarness(id = 'journal-1') {
     current = { ...current, ...input, resourceVersion: current.resourceVersion + 1 };
     return current;
   });
-  return { create, append, finalize, current: () => current };
+  return { create, append, finalize, read: vi.fn(async () => current ?? null), current: () => current };
 }
 
 function schemaValidatingJournalHarness() {
@@ -87,6 +93,187 @@ function deferred<T>() {
 }
 
 describe('DesktopChatAgent', () => {
+  it.each(['reconnect', 'finalize-outage', 'lost-append-response', 'newer-activity'] as const)(
+    'recovers pending confirmation persistence after sustained outage: %s',
+    async scenario => {
+      await loadKinds();
+      const store = openStore(':memory:');
+      const protectedTopic = store.createDocument({ kind: 'Topic', spec: { title: 'Never delete', body: 'Preserve authored text.' } });
+      const server = await startServer({ port: 0, store });
+      const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+      let unavailable = false;
+      const journal = {
+        read: vi.fn(async (id: string) => {
+          if (unavailable) throw new Error('Fixture network outage');
+          return client.commandJournalRead({ id });
+        }),
+        create: client.commandJournalCreate.bind(client),
+        append: vi.fn(async (input: CommandJournalAppendInput) => {
+          if (unavailable) throw new Error('Fixture network outage');
+          return client.commandJournalAppend(input);
+        }),
+        finalize: vi.fn(async (input: CommandJournalFinalizeInput) => {
+          if (unavailable) throw new Error('Fixture network outage');
+          return client.commandJournalFinalize(input);
+        }),
+      };
+      const callTool = vi.fn(client.callTool.bind(client));
+      const callModel = vi.fn();
+      const modelTurn = vi.fn(async () => ({
+        text: '', calls: [{ id: 'delete', name: 'ws-topic-delete', arguments: { id: protectedTopic.metadata.id } }],
+      }));
+      const agent = new DesktopChatAgent({ listTools: () => client.listTools(), callTool, callModel, journal });
+      try {
+        const pending = await agent.start({
+          mode: 'responses', url: 'https://example.test', model: 'test', headers: {},
+          message: 'Delete after confirmation', modelTurn,
+        });
+        unavailable = true;
+        const stopped = await agent.resolveConfirmation(pending.pendingConfirmation!.id, true);
+        expect(stopped).toMatchObject({ status: 'failed', persistenceError: expect.stringContaining('Fixture network outage') });
+        const awaiting = await client.commandJournalRead({ id: pending.journalId });
+        expect(awaiting?.status).toBe('awaiting_confirmation');
+        expect(agent.diagnostics(pending.journalId).activeRunsOnThisDesktop).toBe(0);
+        unavailable = false;
+        const concurrentEvent = () => client.commandJournalAppend({
+          id: pending.journalId, expectedResourceVersion: awaiting!.resourceVersion,
+          events: [{
+            id: 'concurrent-cancel', sequence: awaiting!.events.length + 1, timestamp: Date.now(),
+            type: 'confirmation_resolved', confirmationId: pending.pendingConfirmation!.id, callId: 'delete',
+            resolution: 'rejected',
+          }],
+        });
+        if (scenario === 'finalize-outage') {
+          journal.finalize.mockRejectedValueOnce(new Error('Fixture terminal save outage'));
+        } else if (scenario === 'lost-append-response') {
+          journal.append.mockImplementationOnce(async input => {
+            await client.commandJournalAppend(input);
+            throw new Error('Fixture cancellation response lost');
+          });
+        } else if (scenario === 'newer-activity') {
+          journal.append.mockImplementationOnce(async input => {
+            await concurrentEvent();
+            return client.commandJournalAppend(input);
+          });
+        }
+        const confirm = vi.fn();
+        const save = () => recoverChatRun({ id: pending.journalId, action: 'save' }, {
+          client, agent, confirm, ensureCurrent: () => {},
+        });
+        const retried = await save();
+        if (scenario === 'lost-append-response' || scenario === 'newer-activity') {
+          expect(retried?.persistenceError).toBeDefined();
+          const newer = await client.commandJournalRead({ id: pending.journalId });
+          expect(newer?.status).toBe('running');
+          const appendCalls = journal.append.mock.calls.length;
+          const finalizeCalls = journal.finalize.mock.calls.length;
+          expect(await save()).toMatchObject({ persistenceError: expect.stringContaining('changed after the last acknowledged write') });
+          expect(journal.append).toHaveBeenCalledTimes(appendCalls);
+          expect(journal.finalize).toHaveBeenCalledTimes(finalizeCalls);
+          expect(await client.commandJournalRead({ id: pending.journalId })).toEqual(newer);
+        } else {
+          if (scenario === 'finalize-outage') {
+            expect(retried?.persistenceError).toContain('Fixture terminal save outage');
+            expect((await client.commandJournalRead({ id: pending.journalId }))?.status).toBe('running');
+            expect(await save()).toMatchObject({ status: 'failed', persistenceError: undefined });
+          } else expect(retried).toMatchObject({ status: 'failed', persistenceError: undefined });
+          const saved = await client.commandJournalRead({ id: pending.journalId });
+          expect(saved).toMatchObject({
+            status: 'failed', request: awaiting!.request, completion: { finalAssistantText: stopped.message },
+            events: [...awaiting!.events, expect.objectContaining({
+              type: 'confirmation_resolved', confirmationId: pending.pendingConfirmation!.id, callId: 'delete',
+              resolution: 'cancelled',
+            })],
+          });
+          expect(saved?.events).toHaveLength(awaiting!.events.length + 1);
+        }
+        expect(confirm).not.toHaveBeenCalled();
+        expect(callTool).not.toHaveBeenCalled();
+        expect(callModel).not.toHaveBeenCalled();
+        expect(modelTurn).toHaveBeenCalledOnce();
+        expect(store.getDocument({ id: protectedTopic.metadata.id })).toEqual(protectedTopic);
+        await expect(agent.resolveConfirmation(pending.pendingConfirmation!.id, true)).rejects.toThrow('no longer exists');
+      } finally { await agent.reset(); await client.dispose(); await server.close(); store.close(); }
+    },
+  );
+
+  it('settles a failed confirmation write without executing the tool or retaining a suspended run', async () => {
+    const journal = schemaValidatingJournalHarness();
+    const callTool = vi.fn();
+    const agent = new DesktopChatAgent(options(vi.fn(), callTool, journal));
+    const pending = await agent.start({
+      mode: 'responses', url: 'https://example.test', model: 'test', headers: {}, message: 'Delete after confirmation',
+      modelTurn: async () => ({ text: '', calls: [{ id: 'delete', name: 'ws-topic-delete', arguments: { id: 'never-executed' } }] }),
+    });
+    journal.append.mockRejectedValueOnce(new Error('Confirmation resolution write failed'));
+    expect(await agent.resolveConfirmation(pending.pendingConfirmation!.id, true)).toMatchObject({
+      journalId: 'journal-1', status: 'failed', persistenceError: undefined,
+    });
+    expect(callTool).not.toHaveBeenCalled();
+    expect(journal.current()?.events).toContainEqual(expect.objectContaining({
+      type: 'confirmation_resolved', confirmationId: pending.pendingConfirmation!.id, resolution: 'cancelled',
+    }));
+    expect(agent.diagnostics('journal-1').activeRunsOnThisDesktop).toBe(0);
+    await expect(agent.resolveConfirmation(pending.pendingConfirmation!.id, true)).rejects.toThrow('no longer exists');
+  });
+
+  it('recovers terminal persistence over MCP without replaying successful Topic effects', async () => {
+    await loadKinds();
+    const store = openStore(':memory:');
+    store.createDocument({ kind: 'TopicType', spec: { label: 'Topic', icon: 'symbol-key' } });
+    const server = await startServer({ port: 0, store });
+    const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+    let unavailable = true;
+    const callTool = vi.fn(client.callTool.bind(client));
+    const modelTurn = vi.fn()
+      .mockResolvedValueOnce({ text: '', calls: [{ id: 'create', name: 'ws-topic-create', arguments: {
+        title: 'Already completed effect', body: 'Preserve this authored text.',
+      } }] })
+      .mockResolvedValueOnce({ text: 'Created the Topic.', calls: [] });
+    const agent = new DesktopChatAgent({
+      listTools: () => client.listTools(), callTool, callModel: vi.fn(),
+      journal: {
+        read: id => client.commandJournalRead({ id }),
+        create: input => client.commandJournalCreate(input),
+        append: input => client.commandJournalAppend(input),
+        finalize: input => {
+          if (unavailable) return Promise.reject(new Error('Fixture terminal persistence unavailable'));
+          return client.commandJournalFinalize(input);
+        },
+      },
+    });
+    try {
+      const result = await agent.start({
+        mode: 'responses', url: 'https://example.test', model: 'test', headers: {},
+        message: 'Create a Topic once', modelTurn,
+      });
+      expect(await callTool.mock.results[0].value).toMatchObject({ ok: true });
+      expect(result).toMatchObject({
+        status: 'succeeded', mutated: true, persistenceError: expect.stringContaining('Fixture terminal persistence unavailable'),
+      });
+      const page = await client.commandJournalRead();
+      expect(page.journals).toHaveLength(1);
+      expect(page.journals[0].status).toBe('running');
+      const local = reconcileLiveRun(page.journals.map(summaryToChatRun), result.journalId, result);
+      expect(chatContextBusy(mergeHistoryRuns(local, page.journals), undefined)).toBe(false);
+      unavailable = false;
+      const confirm = vi.fn();
+      expect(await recoverChatRun({ id: result.journalId, action: 'save' }, {
+        client, agent, confirm, ensureCurrent: () => {},
+      })).toMatchObject({
+        status: 'succeeded', mutated: true, persistenceError: undefined,
+      });
+      expect(confirm).not.toHaveBeenCalled();
+      const saved = await client.commandJournalRead({ id: result.journalId });
+      expect(saved).toMatchObject({ status: 'succeeded', completion: { mutated: true } });
+      expect(saved?.events.some(event => event.type === 'tool_result' && event.status === 'success')).toBe(true);
+      expect(store.listDocuments({ kind: 'Topic' }).filter(doc => doc.spec.title === 'Already completed effect'))
+        .toMatchObject([{ spec: { body: 'Preserve this authored text.' } }]);
+      expect(callTool).toHaveBeenCalledOnce();
+      expect(modelTurn).toHaveBeenCalledTimes(2);
+    } finally { await client.dispose(); await server.close(); store.close(); }
+  });
+
   it.each(['append', 'finalize'] as const)('counts a blocked journal %s as outstanding without changing the run', async stage => {
     const journal = journalHarness();
     const waiting = deferred<void>();
@@ -1146,7 +1333,7 @@ describe('DesktopChatAgent', () => {
     expect(callTool).not.toHaveBeenCalled();
   });
 
-  it('rejects to the IPC boundary when failed-run persistence is unavailable', async () => {
+  it('retains the journal identity and terminal outcome when persistence fails, then saves without replay', async () => {
     const journal = journalHarness();
     journal.append.mockRejectedValue(new Error('journal unavailable'));
     journal.finalize.mockRejectedValue(new Error('journal unavailable'));
@@ -1156,9 +1343,38 @@ describe('DesktopChatAgent', () => {
       journal,
     ));
 
-    await expect(agent.start({
+    const result = await agent.start({
       mode: 'responses', url: 'https://example.test', model: 'test', message: 'read', headers: {},
-    })).rejects.toThrow('Command journal append failed: journal unavailable');
+    });
+    expect(result).toMatchObject({
+      journalId: 'journal-1', status: 'failed', persistenceError: expect.stringContaining('journal unavailable'),
+    });
+    expect(journal.current()?.status).toBe('running');
+    expect(agent.diagnostics('journal-1').activeRunsOnThisDesktop).toBe(0);
+    journal.finalize.mockImplementation(async input => ({
+      ...journal.current()!, ...input, resourceVersion: 100,
+    }));
+    expect(await agent.retryTerminalPersistence('journal-1')).toMatchObject({
+      journalId: 'journal-1', status: 'failed', resourceVersion: 100, persistenceError: undefined,
+    });
+  });
+
+  it('reconciles an acknowledged-late terminal write instead of converting success to failure', async () => {
+    const journal = journalHarness();
+    const finalize = journal.finalize.getMockImplementation()!;
+    journal.finalize.mockImplementationOnce(async input => {
+      await finalize(input);
+      throw new Error('Response lost after commit');
+    });
+    const callModel = vi.fn(async () => ({ id: 'resp_1', output_text: 'Done.' }));
+    const result = await new DesktopChatAgent(options(callModel, undefined, journal)).start({
+      mode: 'responses', url: 'https://example.test', model: 'test', message: 'read', headers: {},
+    });
+    expect(result).toMatchObject({ status: 'succeeded', message: 'Done.', persistenceError: undefined });
+    expect(journal.finalize).toHaveBeenCalledOnce();
+    expect(journal.read).toHaveBeenCalledOnce();
+    expect(journal.current()?.status).toBe('succeeded');
+    expect(callModel).toHaveBeenCalledOnce();
   });
 
   it('redacts credential keys and embedded secret values from persisted text and payloads', async () => {

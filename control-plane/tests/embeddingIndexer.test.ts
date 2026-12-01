@@ -171,7 +171,7 @@ describe('container-owned embedding lifecycle', () => {
     ['d85dbeef-2abc-4a01-9def-abcdef012345', true],
     ['silver albatross', false], ['marmalade', false], ['20261411192068475308', false], ['undefined', false],
     [`${'X'.repeat(400)}-42`, false],
-  ] as const)('shares general lexical/semantic discovery for %s across authenticated Search, Related topics and placement', async (reference, longBody) => {
+  ] as const)('discovers %s across authenticated Search and Related topics without inventing a Parent for flat placement', async (reference, longBody) => {
     const { store } = fixture();
     const email = store.createDocument({ kind: 'Workstream', spec: { title: 'Email' } });
     const destination = store.createDocument({ kind: 'Workstream', spec: { title: 'test' } });
@@ -213,6 +213,7 @@ describe('container-owned embedding lifecycle', () => {
     const server = await startServer({ port: 0, store });
     const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
     try {
+      const authored = store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all();
       const search = await client.callTool('wm-semantic-search', { queries: [reference], literalQuery: reference, kinds: ['Topic'], limit: 5 });
       if (!search.ok) throw new Error(search.error);
       if (!isDocumentSearchResult(search.result)) throw new Error('Invalid search result');
@@ -233,12 +234,14 @@ describe('container-owned embedding lifecycle', () => {
       expect(relatedTopicsSchema.parse(related.result).results.find(hit => hit.id === artifact.metadata.id)?.evidence).not.toBe('keyword');
       expect(relatedTopicsSchema.parse(related.result).results.find(hit => hit.id === artifact.metadata.id)?.evidence).not.toBe('both');
       const placement = await client.topicSuggestPlacement(source.metadata.id);
-      expect(placement.suggestions.slice(0, 3).map(suggestion => suggestion.parent?.id)).toContain(exact.metadata.id);
-      expect(placement.suggestions.find(suggestion => suggestion.parent?.id === exact.metadata.id)).toMatchObject({
-        similarity: 0, workstream: { id: destination.metadata.id }, excerpt: expect.stringContaining(authoredReference),
-      });
-      expect(placement.suggestions.find(suggestion => suggestion.parent?.id === artifact.metadata.id)?.confidence.reason ?? '')
-        .not.toContain('Verified lexical evidence');
+      expect(placement).toMatchObject({ state: 'ready', sourceVersion: source.metadata.resourceVersion, limited: longBody });
+      expect(placement.suggestions).toEqual([expect.objectContaining({
+        parent: null, parentRelationship: null, parentConfidence: null,
+        workstream: expect.objectContaining({ id: destination.metadata.id }),
+        workstreamRelationship: 'proposed', workstreamConfidence: expect.objectContaining({ level: longBody ? 'medium' : 'high' }),
+        similarity: 1, excerpt: expect.stringContaining(String(destination.spec.title)), evidence: 'workstream-semantic',
+      })]);
+      expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(authored);
       expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
     } finally { await client.dispose(); await server.close(); }
   });
@@ -267,6 +270,7 @@ describe('container-owned embedding lifecycle', () => {
     const server = await startServer({ port: 0, store });
     const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
     try {
+      const authored = store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all();
       const search = await client.callTool('wm-semantic-search', { queries: ['Please review the weekly report 2026'], limit: 5 });
       expect(search).toMatchObject({ ok: true, result: { results: expect.arrayContaining([
         expect.objectContaining({ id: meaningful.metadata.id, similarity: 1 }),
@@ -275,11 +279,57 @@ describe('container-owned embedding lifecycle', () => {
       expect(search.result.results.every(hit => !hit.literalMatch)).toBe(true);
       const related = await client.callTool('wm-related-topics', { id: source.metadata.id });
       expect(related).toMatchObject({ ok: true, result: { results: [{ id: meaningful.metadata.id, similarity: 1, evidence: 'semantic' }] } });
-      expect((await client.topicSuggestPlacement(source.metadata.id)).suggestions[0].parent?.id).toBe(meaningful.metadata.id);
+      expect(await client.topicSuggestPlacement(source.metadata.id)).toMatchObject({ state: 'ready', suggestions: [] });
+      expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(authored);
     } finally { await client.dispose(); await server.close(); }
   });
 
-  it('bounds production hybrid ranking on 6500 topics with late distinctive text and 120 higher-BM25 near references', async () => {
+  it.each(['parent', 'workstream'] as const)('uses indexed authored child edges for a recommendation while keeping the existing %s Current', async current => {
+    const { store } = fixture();
+    const email = store.createDocument({ kind: 'Workstream', spec: { title: 'Email' } });
+    const destination = store.createDocument({ kind: 'Workstream', spec: { title: 'Investigations' } });
+    const parent = store.createDocument({ kind: 'Topic', spec: {
+      title: 'Investigation INC-2048', workstreams: [email.metadata.id, destination.metadata.id],
+    } });
+    const source = store.createDocument({ kind: 'Topic', spec: {
+      title: 'Follow-up INC-2048', workstreams: [current === 'workstream' ? destination.metadata.id : email.metadata.id],
+      ...(current === 'parent' ? { parents: [parent.metadata.id] } : {}),
+    } });
+    const examples = ['alpha', 'beta'].map(label => store.createDocument({ kind: 'Topic', spec: {
+      title: `Prior INC-2048 observation ${label}`, parents: [parent.metadata.id],
+      workstreams: [destination.metadata.id], status: 'closed',
+    } }));
+    for (;;) {
+      const work = nextEmbeddingWork(store.db).work;
+      if (!work) break;
+      submitEmbeddings(store.db, { id: work.id, sourceVersion: work.sourceVersion, contentHash: work.contentHash,
+        model: EMBEDDING_MODEL, vectors: work.passages.map(() => Array.from({ length: 384 },
+          (_, index) => Number(index === (work.id === source.metadata.id || examples.some(example => example.metadata.id === work.id) ? 0 : 1)))) });
+    }
+    const inference = await hostFixture();
+    new EmbeddingIndexer(store.db, () => true);
+    store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, ?)').run(JSON.stringify(inference.host));
+    const server = await startServer({ port: 0, store });
+    const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+    try {
+      const authored = store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all();
+      const placement = await client.topicSuggestPlacement(source.metadata.id);
+      const pair = placement.suggestions.find(suggestion => suggestion.workstream.id === destination.metadata.id);
+      expect(placement.state).toBe('ready');
+      expect(pair).toMatchObject({
+        parent: { id: parent.metadata.id }, workstream: { id: destination.metadata.id },
+        parentRelationship: current === 'parent' ? 'current' : 'proposed',
+        parentConfidence: current === 'parent' ? null : { level: 'medium' },
+        workstreamRelationship: current === 'workstream' ? 'current' : 'proposed',
+        workstreamConfidence: current === 'workstream' ? null : { level: 'medium' },
+        similarity: 0, excerpt: expect.stringContaining('INC-2048'), evidence: 'parent-membership',
+      });
+      for (const example of examples) expect(pair!.confidence.reason).toContain(example.metadata.id);
+      expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(authored);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it.each([false, true])('bounds production hybrid ranking on 6500 topics with late distinctive text and 120 higher-BM25 near references (authored hierarchy=%s)', async authoredHierarchy => {
     const store = openStore(':memory:');
     stores.push(store);
     new InstanceFeatureStore(store.db).write({ search: true });
@@ -287,23 +337,28 @@ describe('container-owned embedding lifecycle', () => {
     const boilerplate = Array.from({ length: 180 }, (_, index) => `common${index}`).join(' ');
     const reference = 'zeta-82';
     const source = store.createDocument({ kind: 'Topic', spec: {
-      title: 'Weekly journal', body: `${`${boilerplate}\n`.repeat(25)}\n${reference}`,
+      // Structural support needs fully covered source evidence; the flat case retains the over-limit source.
+      title: 'Weekly journal', body: `${`${boilerplate}\n`.repeat(authoredHierarchy ? 10 : 25)}\n${reference}`,
     } });
     const target = store.createDocument({ kind: 'Topic', spec: {
       title: 'Collected notes', body: `${`${boilerplate}\n`.repeat(25)}\n${reference}`, workstreams: [workstream.metadata.id],
     } });
     const meaningful = store.createDocument({ kind: 'Topic', spec: {
       title: 'Meaningful follow-up', body: 'An equivalent idea.', workstreams: [workstream.metadata.id],
+      ...(authoredHierarchy ? { parents: [target.metadata.id] } : {}),
     } });
     const documents = [workstream, source, target, meaningful];
     const nearIds = new Set<string>();
+    const candidateParents: string[] = [];
     for (let index = 0; index < 6497; index++) {
       const document = store.createDocument({ kind: 'Topic', spec: {
         title: index < 120 ? `${reference}-extra${index}` : `Corpus sample ${index}`,
         body: boilerplate, workstreams: [workstream.metadata.id],
+        ...(authoredHierarchy && index >= 240 && index < 360 ? { parents: [candidateParents[index - 240]] } : {}),
       } });
       documents.push(document);
       if (index < 120) nearIds.add(document.metadata.id);
+      if (index >= 120 && index < 240) candidateParents.push(document.metadata.id);
     }
     const unverified = store.db.prepare(`SELECT id FROM document_search WHERE document_search MATCH ? AND kind = 'Topic'
       ORDER BY bm25(document_search, 0, 0, 6, 1), id LIMIT 50`).all('"zeta-82"');
@@ -319,7 +374,7 @@ describe('container-owned embedding lifecycle', () => {
       else { values[0] = 0.8; values[1] = 0.6; }
       const bytes = Buffer.from(values.buffer);
       index.run(document.metadata.id, EMBEDDING_MODEL, document.metadata.resourceVersion, '0'.repeat(64), bytes,
-        Number([source.metadata.id, target.metadata.id].includes(document.metadata.id)));
+        Number(document.metadata.id === target.metadata.id || !authoredHierarchy && document.metadata.id === source.metadata.id));
       passage.run(document.metadata.id, String(document.spec.body ?? document.spec.title).slice(0, 600), bytes);
     }
     const plans = [
@@ -351,6 +406,7 @@ describe('container-owned embedding lifecycle', () => {
     const originalLexical = retrieval.lexicalCandidates;
     let disabledLexical = false;
     let lexicalMetrics = { totalMs: 0, getMs: 0, prepareMs: 0, queries: 0, vocabularyQueries: 0, frequencyQueries: 0 };
+    const lexicalProfiles: Array<typeof lexicalMetrics> = [];
     const lexical = vi.spyOn(retrieval, 'lexicalCandidates').mockImplementation((...args) => {
       lexicalMetrics = { totalMs: 0, getMs: 0, prepareMs: 0, queries: 0, vocabularyQueries: 0, frequencyQueries: 0 };
       if (disabledLexical) return new Map();
@@ -374,6 +430,7 @@ describe('container-owned embedding lifecycle', () => {
         const all = vi.spyOn(statement, 'all').mockImplementation((...parameters) => {
           const start = performance.now();
           lexicalMetrics.queries++;
+          if (sql.includes('document_search_vocabulary')) lexicalMetrics.vocabularyQueries++;
           if (sql.includes('count(*)') && sql.includes('wm_literal_evidence')) lexicalMetrics.frequencyQueries++;
           try {
             const rows = originalAll(...parameters);
@@ -417,6 +474,7 @@ describe('container-owned embedding lifecycle', () => {
         prepare.mockRestore();
         for (const cleanup of restore) cleanup();
         lexicalMetrics.totalMs = performance.now() - start;
+        lexicalProfiles.push({ ...lexicalMetrics });
       }
     });
     const profiles: Array<{ surface: string; mode: string; request: number; totalMs: number; lexical: typeof lexicalMetrics }> = [];
@@ -424,11 +482,13 @@ describe('container-owned embedding lifecycle', () => {
       profiles.push({ surface, mode, request, totalMs, lexical: { ...lexicalMetrics } });
     };
     try {
+      const authored = store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all();
       let start = performance.now();
       const search = await client.callTool('wm-semantic-search', { queries: [reference], kinds: ['Topic'], limit: 40 });
       timings.searchMs = performance.now() - start;
       record('search', 'hybrid', 0, timings.searchMs);
       if (!search.ok || !isDocumentSearchResult(search.result)) throw new Error('Invalid search result');
+      const searchResults = search.result.results;
       expect(search.result.results.slice(0, 3).map(hit => hit.id)).toContain(target.metadata.id);
       expect(search.result.results.find(hit => hit.id === target.metadata.id)).toMatchObject({ literalMatch: true, similarity: 0 });
       expect(search.result.results.filter(hit => nearIds.has(hit.id)).every(hit => !hit.literalMatch)).toBe(true);
@@ -443,32 +503,71 @@ describe('container-owned embedding lifecycle', () => {
       expect(hits.some(hit => hit.id === meaningful.metadata.id && hit.evidence === 'semantic')).toBe(true);
       expect(hits.filter(hit => nearIds.has(hit.id)).every(hit => hit.evidence === 'semantic')).toBe(true);
       start = performance.now();
+      const placementRankStart = ranking.mock.calls.length;
       const placement = await client.topicSuggestPlacement(source.metadata.id);
       timings.placementMs = performance.now() - start;
       record('placement', 'hybrid', 0, timings.placementMs);
-      expect(placement.suggestions[0]).toMatchObject({ parent: { id: target.metadata.id }, similarity: 0,
-        excerpt: expect.stringContaining(reference) });
-      for (const [, lexical] of ranking.mock.calls) expect(lexical.size).toBeLessThanOrEqual(50);
-      const sizes = ranking.mock.results.map(result => result.value.size);
-      expect(sizes.some(size => size > 50)).toBe(true);
-      expect(sizes.every(size => size <= 100)).toBe(true);
+      expect(placement.state).toBe('ready');
+      if (authoredHierarchy) {
+        expect(placement.suggestions[0]).toMatchObject({ parent: { id: target.metadata.id },
+          workstream: { id: workstream.metadata.id }, parentRelationship: 'proposed', workstreamRelationship: 'proposed',
+          similarity: 0, excerpt: expect.stringContaining('common0'), evidence: 'parent-membership',
+          parentConfidence: { reason: expect.stringContaining(meaningful.metadata.id) },
+        });
+        expect(placement.suggestions[0].excerpt).not.toContain(reference);
+        expect(placement.suggestions).toHaveLength(6);
+        expect(placement.suggestions.filter(suggestion => suggestion.parent).length).toBeGreaterThan(1);
+        const placementRanks = ranking.mock.calls.slice(placementRankStart);
+        expect(placementRanks.some(([semantic]) => semantic.size > 100)).toBe(true);
+        expect(placementRanks.some(([, lexical]) => lexical.has(target.metadata.id))).toBe(true);
+        expect(ranking.mock.results.slice(placementRankStart).some(result => result.value.size > 50)).toBe(true);
+      } else {
+        expect(placement.suggestions).toEqual([expect.objectContaining({
+          parent: null, parentRelationship: null, parentConfidence: null,
+          workstream: expect.objectContaining({ id: workstream.metadata.id }),
+          workstreamRelationship: 'proposed', similarity: expect.closeTo(0.8),
+          excerpt: workstream.spec.title, evidence: 'workstream-semantic',
+        })]);
+      }
       for (const mode of ['hybrid', 'lexical-disabled']) {
         disabledLexical = mode === 'lexical-disabled';
         for (let request = disabledLexical ? 0 : 1; request < 4; request++) {
           let start = performance.now();
           const search = await client.callTool('wm-semantic-search', { queries: [reference], kinds: ['Topic'], limit: 40 });
-          if (!search.ok) throw new Error(search.error);
+          if (!search.ok || !isDocumentSearchResult(search.result)) throw new Error('Invalid search result');
+          if (!disabledLexical) expect(search.result.results).toEqual(searchResults);
           record('search', mode, request, performance.now() - start);
           start = performance.now();
           const related = await client.callTool('wm-related-topics', { id: source.metadata.id, limit: 10 });
           if (!related.ok) throw new Error(related.error);
+          if (!disabledLexical) expect(relatedTopicsSchema.parse(related.result).results).toEqual(hits);
           record('related', mode, request, performance.now() - start);
           start = performance.now();
-          await client.topicSuggestPlacement(source.metadata.id);
+          const repeatedPlacement = await client.topicSuggestPlacement(source.metadata.id);
+          expect(repeatedPlacement.state).toBe('ready');
+          if (!disabledLexical) expect(repeatedPlacement.suggestions).toEqual(placement.suggestions);
+          expect(repeatedPlacement.suggestions.length).toBeGreaterThan(0);
+          for (const suggestion of repeatedPlacement.suggestions) {
+            if (suggestion.parent) {
+              expect(authoredHierarchy).toBe(true);
+              expect([target.metadata.id, ...candidateParents]).toContain(suggestion.parent.id);
+            }
+          }
           record('placement', mode, request, performance.now() - start);
         }
       }
-      process.stdout.write(`${JSON.stringify({ topics: 6500, nearReferences: 120, plans, profiles, fusedCandidateSizes: sizes })}\n`);
+      for (const [, lexical] of ranking.mock.calls) expect(lexical.size).toBeLessThanOrEqual(50);
+      const sizes = ranking.mock.results.map(result => result.value.size);
+      expect(sizes.some(size => size > 50)).toBe(true);
+      expect(sizes.every(size => size <= 100)).toBe(true);
+      expect(lexicalProfiles.some(profile => profile.queries === 7)).toBe(true);
+      for (const profile of lexicalProfiles) {
+        expect(profile.queries).toBeLessThanOrEqual(7);
+        expect(profile.vocabularyQueries).toBeLessThanOrEqual(2);
+        expect(profile.frequencyQueries).toBeLessThanOrEqual(1);
+      }
+      process.stdout.write(`${JSON.stringify({ topics: 6500, nearReferences: 120, authoredHierarchy, plans, profiles, fusedCandidateSizes: sizes })}\n`);
+      expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(authored);
       expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
     } finally { lexical.mockRestore(); ranking.mockRestore(); await client.dispose(); await server.close(); }
   }, 60000);

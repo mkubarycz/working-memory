@@ -20,9 +20,9 @@ export function registerWsTopicTransfer(server: McpServer, store: Store): void {
       title: 'Topic: Transfer',
       description:
         'Atomically copy or move a topic and all of its descendants between workstreams. ' +
-        'Copy keeps ordinary source membership; move removes it and clears source focus. ' +
-        'New assignments remove prior Backlog Workstream memberships (including Inbox) and their focus pins. ' +
-        'Omit sourceWorkstream to add a tree without removing ordinary memberships.',
+        'Copy keeps all prior memberships and focus pins, including Backlog Workstreams. ' +
+        'Move removes source membership and focus, and consumes prior Backlog Workstream memberships. ' +
+        'Omit sourceWorkstream to transfer the whole descendant tree without a source-membership filter.',
       inputSchema: wsTopicTransferInputSchema,
     },
     async ({ id, sourceWorkstream, targetWorkstream, move }) => {
@@ -77,6 +77,7 @@ export function registerWsTopicTransfer(server: McpServer, store: Store): void {
         if (JSON.stringify(spec) === JSON.stringify(existing.spec)) continue;
         batch.push({
           id: existing.metadata.id,
+          ...(!move ? { topicTransferMode: 'copy' as const } : {}),
           expectedResourceVersion: existing.metadata.resourceVersion,
           spec,
         });

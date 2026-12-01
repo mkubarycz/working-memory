@@ -465,7 +465,7 @@ export function createMcpServer(
 
   server.registerTool('wm-document-query', {
     title: 'Working Memory: Query Documents',
-    description: 'Read-only structured discovery and exact reads. Filter Topics by workstream membership or parent ID, lifecycle status, literal text or epoch-second update dates. Never interprets membership as a blocker/dependency. Returns readable non-Config documents, totals, nextOffset and a store version for consistent paging. Bodies are bounded; use id and nextBodyOffset to read more evidence. No SQL or code execution.',
+    description: 'Read-only structured discovery and exact reads. Filter Topics by workstream membership or parent ID, lifecycle status, literal text or epoch-second update dates. Never interprets membership as a blocker/dependency. Returns readable non-Config documents, totals, nextOffset and a version scoped to the readable queried kinds. Pass version as expectedVersion on subsequent pages with the same filters. Unrelated kinds do not invalidate paging; any write to a queried kind does. Collect all identities before mutating results; after a conflict restart at offset 0, never advance a stale offset. Bodies are bounded; use id and nextBodyOffset to read more evidence. No SQL or code execution.',
     inputSchema: documentQuerySchema,
     annotations: { readOnlyHint: true },
   }, async input => features.read().search
@@ -1163,7 +1163,8 @@ export async function startServer(opts: StartServerOptions = {}): Promise<Runnin
       return;
     }
     if (req.method === 'GET' && url.pathname === HEALTH_PATH) {
-      endJson(res, 200, { ok: true, version, bootId: diagnostics.bootId, startedAt, uptime: (Date.now() - startedAt) / 1000 });
+      endJson(res, 200, { ok: true, version, bootId: diagnostics.bootId, previousRun: diagnostics.previousRun,
+        startedAt, uptime: (Date.now() - startedAt) / 1000 });
       return;
     }
     const principal = access.authenticate(token);

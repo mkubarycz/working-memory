@@ -1,5 +1,10 @@
 import { z } from 'zod';
 
+export const previousRunSchema = z.object({ bootId: z.string().uuid(), clean: z.boolean() });
+export const backendHealthSchema = z.object({
+  ok: z.literal(true), bootId: z.string().uuid().optional(), previousRun: previousRunSchema.optional(),
+});
+
 export const toolQueueSettingsSchema = z.object({
   maxConcurrency: z.number().int().min(1).max(64),
   maxQueueSize: z.number().int().min(1).max(1000),
@@ -96,6 +101,7 @@ export const flowRuntimeLeasesSchema = z.object({
 export type FlowRuntimeLeases = z.infer<typeof flowRuntimeLeasesSchema>;
 export const diagnosticsSchema = z.object({
   bootId: z.string().uuid(), version: z.string(), startedAt: z.number(), observedAt: z.number(),
+  previousRun: previousRunSchema.optional(),
   runtime: z.object({
     heapUsedBytes: z.number(), heapLimitBytes: z.number(), rssBytes: z.number(),
     eventLoopMaxMs: z.number(), activeRequests: z.number().int(), activeSessions: z.number().int(),

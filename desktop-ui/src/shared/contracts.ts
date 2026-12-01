@@ -295,6 +295,8 @@ export interface PendingConfirmation {
 
 export interface ChatResult {
   journalId?: string;
+  resourceVersion?: number;
+  persistenceError?: string;
   message: string;
   status: CommandJournalStatus;
   mutated?: boolean;
@@ -575,6 +577,7 @@ export interface DesktopApi extends HostTaskDesktopApi, InstanceIdentityApi, Flo
   resolveChatConfirmation(id: string, confirmed: boolean, context?: ChatContext): Promise<ChatResult>;
   getChatHistory(input?: CommandJournalHistoryInput): Promise<CommandJournalHistoryPage>;
   getChatJournal(id: string): Promise<CommandJournal | null>;
+  recoverChatRun(id: string, action: 'save' | 'interrupt'): Promise<ChatResult | null>;
   openWorkstream(query: string): Promise<ChatResult>;
   openResource(kind: DesktopResourceKind, identifier: string): Promise<DocumentVM>;
   onOpenResource(listener: (kind: DesktopResourceKind, identifier: string) => void): () => void;

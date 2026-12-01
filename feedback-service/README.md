@@ -56,13 +56,17 @@ for an existing identity. Retained legacy pending records migrate on verified
 status/registration under the same ETag CAS, preserving hashes and quota counters.
 Existing connected clients and tokens remain compatible.
 
-The desktop does not re-register unknown/expired saved identities or automatically
-replace revoked credentials. Settings > Feedback > **Create new connection** is
-the explicit recovery action, generating a new id, proof and token without codes.
+Only preparation of a brand-new, unprepared report can automatically replace saved
+credentials when the service explicitly returns `expired`. The desktop protects
+and registers a fresh id, proof and token; it never re-registers the unknown old
+identity. Revoked credentials and other failures do not trigger replacement.
+Settings > Feedback > **Create new connection** remains an explicit recovery action.
 An unconfirmed new registration can retry identical credentials in that desktop
-process. After restart, an unknown enrollment requires explicit fresh connection.
-Uncertain reports never adopt the new identity: their original ciphertext, request
-ID and device claim remain bound.
+process, including a failed preparation retried with the same UI request ID.
+After restart, an unknown enrollment can recover only for a brand-new report.
+Prepared and uncertain reports never adopt the new identity: their original
+ciphertext, request ID and device claim remain bound. If the cached snapshot has
+been displaced, the desktop blocks reuse of that request rather than recapturing it.
 
 Revocation rejects retained credentials; it is not a permanent computer ban.
 Revoked records still expire after 30 days, and public enrollment permits new

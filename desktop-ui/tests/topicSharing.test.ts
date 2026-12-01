@@ -28,4 +28,36 @@ describe('encrypted feedback preparation', () => {
     await expect(sender.send('report', requestId)).rejects.toThrow('Connect this computer');
     expect(source).not.toHaveBeenCalled();
   });
+  it('does not let an older failed preparation clear a newer prepared snapshot', async () => {
+    let rejectOlder!: (error: Error) => void;
+    const configuration = { version: 1 as const, uploadUrl: 'https://example.test/reports', publicKey: '' };
+    const source = vi.fn(async () => ({ topic: { title: 'Bug', body: 'Evidence' }, sourceUrl: '', context }));
+    const sender = new FeedbackSender(source, vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject; }))
+      .mockResolvedValue(configuration));
+    const older = expect(sender.prepare('older', requestId)).rejects.toThrow('offline');
+    const newerRequestId = '652baf6c-3a8b-4814-b5d7-87d7da0dc948';
+    const prepared = await sender.prepare('newer', newerRequestId);
+    rejectOlder(new Error('offline'));
+    await older;
+    expect(await sender.prepare('newer', newerRequestId)).toEqual(prepared);
+    expect(source).toHaveBeenCalledTimes(1);
+  });
+  it('blocks recapture of a displaced in-flight request but permits retry after its preparation fails', async () => {
+    let rejectOlder!: (error: Error) => void;
+    const configuration = vi.fn()
+      .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOlder = reject; }))
+      .mockResolvedValue({ version: 1, uploadUrl: 'https://example.test/reports', publicKey: '' });
+    const source = vi.fn(async () => ({ topic: { title: 'Bug', body: 'Evidence' }, sourceUrl: '', context }));
+    const sender = new FeedbackSender(source, configuration);
+    const older = expect(sender.prepare('older', requestId)).rejects.toThrow('offline');
+    await sender.prepare('newer', '652baf6c-3a8b-4814-b5d7-87d7da0dc948');
+    try {
+      await expect(sender.prepare('older', requestId)).rejects.toThrow('original Feedback snapshot');
+      expect(configuration).toHaveBeenCalledTimes(2);
+    } finally { rejectOlder(new Error('offline')); await older; }
+    await sender.prepare('older', requestId);
+    expect(configuration).toHaveBeenCalledTimes(3);
+    expect(source).toHaveBeenCalledTimes(2);
+  });
 });

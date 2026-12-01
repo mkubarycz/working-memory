@@ -61,6 +61,7 @@ function journal() {
       current = { ...current, ...input, resourceVersion: current.resourceVersion + 1 };
       return current;
     }),
+    read: vi.fn(async () => current),
     current: () => current,
   };
 }

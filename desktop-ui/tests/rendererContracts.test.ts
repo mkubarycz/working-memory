@@ -134,17 +134,20 @@ describe('desktop tree icon contract', () => {
   it('keeps Active row actions in a context menu and renders focused topics as a pinned strip', () => {
     const styles = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/style.css'), 'utf8');
     const activeRail = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/ActiveRail.svelte'), 'utf8');
+    const rowMenu = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/RowContextMenu.svelte'), 'utf8');
 
     expect(activeRail).toContain('oncontextmenu=');
     expect(activeRail).toContain('class="active-row"');
     expect(activeRail).toContain('role="group"');
-    expect(activeRail).toContain('role="menu"');
-    expect(activeRail).toContain('tabindex="-1"');
-    expect(activeRail).toContain('role="menuitem"');
-    expect(activeRail).toContain("':scope > .active-context-menu-entry > button:not(:disabled)'");
-    expect(activeRail).toContain("event.key === 'Escape'");
-    expect(activeRail).toContain('aria-label="Move topic tree to workstream"');
-    expect(activeRail).toContain('moveTopicFromMenu(event, item, target.id)');
+    expect(activeRail).toContain('<RowContextMenu {menu}');
+    expect(activeRail).toContain('onTransfer={onTransferTopic}');
+    expect(rowMenu).toContain('role="menu"');
+    expect(rowMenu).toContain('tabindex="-1"');
+    expect(rowMenu).toContain('role="menuitem"');
+    expect(rowMenu).toContain("':scope > div > button:not(:disabled)'");
+    expect(rowMenu).toContain("event.key === 'Escape'");
+    expect(rowMenu).toContain('topic tree to workstream');
+    expect(rowMenu).toContain('select(item, target.id)');
     expect(activeRail).toContain('sourceWorkstream: workstream');
     expect(activeRail).not.toContain('class="active-actions"');
     expect(activeRail).not.toContain('class="active-icon-button focus-button"');
@@ -173,6 +176,7 @@ describe('desktop tree icon contract', () => {
     const app = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/App.svelte'), 'utf8');
     const activeRail = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/ActiveRail.svelte'), 'utf8');
     const workstreamView = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/documents/WorkstreamView.svelte'), 'utf8');
+    const rowActions = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/activeContextMenu.ts'), 'utf8');
     const topicCreateView = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/documents/TopicCreateView.svelte'), 'utf8');
     const topicView = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/documents/TopicView.svelte'), 'utf8');
     const styles = readFileSync(resolve(repoRoot, 'desktop-ui/src/renderer/style.css'), 'utf8');
@@ -184,7 +188,9 @@ describe('desktop tree icon contract', () => {
     expect(activeRail).toContain('class="active-header-button topic-backlog-button"');
     expect(activeRail).toContain('codicon-library');
     expect(activeRail).toContain('class="topic-backlog-badge"');
-    expect(workstreamView).toContain("label: 'Add Child...'");
+    expect(workstreamView).toContain('activeContextMenuItems(');
+    expect(workstreamView).toContain('<RowContextMenu {menu}');
+    expect(rowActions).toContain("title: 'Add Child...'");
     expect(workstreamView).toContain('aria-label="Add Topic..."');
     expect(app).toContain("activeDocument?.kind === 'topic-create'");
     expect(app).toMatch(
@@ -424,7 +430,7 @@ describe('desktop tree icon contract', () => {
     expect(documentHost).toContain('ContainerAppDetail');
     expect(documentHost).toContain("activeDocument?.kind === 'container-app'");
     expect(app).toContain('onclick={() => closeDocument(key)}');
-    expect(app).toContain('openDocumentTab(documentTabsState(), document)');
+    expect(app).toContain('openDocumentTab(documentTabsState(), document, preview)');
     expect(app).toContain('oncontextmenu={(event) => void openDocumentTabMenu(event, key)}');
     expect(app).toContain('<span>Close Others</span>');
     expect(app).toContain('<span>Close to the Right</span>');
@@ -459,8 +465,13 @@ describe('desktop tree icon contract', () => {
     expect(functionBody('createTopic')).toContain('await createTopicFromDraft(draft, window.workingMemory)');
     expect(functionBody('createTopic').indexOf('promoteDocument(draftKey)'))
       .toBeLessThan(functionBody('createTopic').indexOf('await createTopicFromDraft'));
-    for (const name of ['selectDocument', 'openResource', 'refreshOpenDocument', 'handleConversationScroll']) {
+    for (const name of ['selectDocument', 'refreshOpenDocument', 'handleConversationScroll']) {
       expect(functionBody(name)).not.toContain('promoteDocument(');
+    }
+    const resourceOpen = functionBody('openResource');
+    expect(resourceOpen).toContain('preview = true');
+    for (const promotion of resourceOpen.split('\n').filter(line => line.includes('promoteDocument('))) {
+      expect(promotion).toContain('if (!preview)');
     }
     expect(functionBody('openResource')).toContain('if (!isCurrent() || generation !== environmentGeneration) return;');
     expect(functionBody('openResource').indexOf('if (!isCurrent()'))

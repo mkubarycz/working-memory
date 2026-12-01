@@ -24,6 +24,8 @@
     onSetAgentMessageStatus: (id: string, status: AgentMessageVM['status']) => void;
     onRecordDecision?: import('./types').RecordAgentMessageDecision;
     onSnooze?: import('./types').SnoozeAgentMessage;
+    revealMessageId?: string;
+    onMessageRevealed?: (id: string) => void;
     attachmentBaseUrl?: string;
     onAttachImages?: (files: File[]) => Promise<AttachmentRef[]>;
     onOpenLink?: (href: string) => void;
@@ -50,6 +52,8 @@
     onSetAgentMessageStatus,
     onRecordDecision,
     onSnooze,
+    revealMessageId,
+    onMessageRevealed,
     attachmentBaseUrl = '',
     onAttachImages = async () => [],
     onOpenLink,
@@ -422,7 +426,8 @@
   </dialog>
 {/if}
 
-<AgentMessageCallouts agentMessages={topic.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl} />
+<AgentMessageCallouts agentMessages={topic.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl}
+  {revealMessageId} {onMessageRevealed} />
 
 <section class="body-section" aria-label="Topic body">
   <div class="tab-panel">

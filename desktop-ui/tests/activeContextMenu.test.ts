@@ -61,6 +61,10 @@ describe('Active rail context-menu projection', () => {
         topic: 'topic-one',
         targets: [{ id: 'target', title: 'Target' }],
       },
+      {
+        kind: 'copy', title: 'Copy to...', icon: 'copy', enabled: true, topic: 'topic-one',
+        targets: [{ id: 'target', title: 'Target' }],
+      },
     ]);
     expect(activeContextMenuItems([], {
       topic: 'topic-one',
@@ -94,7 +98,7 @@ describe('Active rail context-menu projection', () => {
       { command: 'workingMemory.topic.removeFromWorkstream', title: 'Remove from workstream' },
     ], { topic: 'topic-one', sourceWorkstream: '', focused: false, moveTargets: [] });
     expect(items.map(item => [item.kind, item.enabled])).toEqual([
-      ['create-child', false], ['focus', false], ['move', true], ['action', false],
+      ['create-child', false], ['focus', false], ['move', true], ['copy', true], ['action', false],
     ]);
   });
 
@@ -109,8 +113,19 @@ describe('Active rail context-menu projection', () => {
       { command: 'workingMemory.topic.removeFromWorkstream', title: 'Remove from workstream' },
     ], { topic: 'topic-one', focused: false, sourceWorkstream: 'source', moveTargets: [] });
     expect(items.map(({ title }) => title)).toEqual([
-      'Add Child...', 'Add to Focus', 'Move to...', 'Remove from workstream',
+      'Add Child...', 'Add to Focus', 'Move to...', 'Copy to...', 'Remove from workstream',
     ]);
+  });
+
+  it('deduplicates destinations and respects workstream editability for every mutation', () => {
+    const items = activeContextMenuItems([
+      { command: 'workingMemory.topic.removeFromWorkstream', title: 'Remove from workstream' },
+    ], {
+      topic: 'topic-one', sourceWorkstream: 'source', focused: false, editable: false,
+      moveTargets: [{ id: 'target', title: 'Target' }, { id: 'target', title: 'Target' }, { id: '', title: 'Invalid' }],
+    });
+    expect(items.every(item => !item.enabled)).toBe(true);
+    expect(items.find(item => item.kind === 'copy')).toMatchObject({ targets: [{ id: 'target', title: 'Target' }] });
   });
 
   it('projects Queue action proxies before the bridge and accepts a cloneable result', async () => {
@@ -157,6 +172,50 @@ describe('Active rail context-menu projection', () => {
     expect(() => structuredClone(invocation)).not.toThrow();
     expect(incoming).toEqual(returned);
     expect(() => structuredClone(incoming)).not.toThrow();
+  });
+
+  it('detaches a nested Backlog topic from its actual source through the typed API without losing other data', async () => {
+    await loadKinds();
+    const store = openStore(':memory:');
+    const server = await startServer({ port: 0, store });
+    const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+    try {
+      const source = await client.wsCreate({ title: 'Backlog source', pinned: true });
+      const other = await client.wsCreate({ title: 'Other membership' });
+      const type = await client.topicTypeCreate({ label: 'Topic', icon: 'symbol-key', description: 'General topic' });
+      const parent = await client.topicCreate({ title: 'Parent', topicType: type.id, workstreams: [source.id] });
+      const child = await client.topicCreate({
+        title: 'Child', topicType: type.id, body: '# Keep this Markdown', parents: [parent.id],
+        workstreams: [source.id, other.id], focusedWorkstreams: [source.id, other.id],
+      });
+      const document = await loadWorkstreamViewModel(client, source.id);
+      const node = document?.tree.flatMap(group => group.children).find(topic => topic.id === parent.id)?.children[0];
+      if (!node) throw new Error('Nested topic is missing from the workstream tree.');
+      const removal = activeContextMenuItems(node.actions, {
+        topic: node.id, sourceWorkstream: source.id, focused: true, moveTargets: [],
+      }).find(item => item.kind === 'action' && item.action.command === 'workingMemory.topic.removeFromWorkstream');
+      if (removal?.kind !== 'action') throw new Error('Removal action is missing.');
+      const updated = await invokeActiveAction(async (sourceWorkstream, command, args) => {
+        const action = resolveDesktopAction(command, args, sourceWorkstream);
+        if (action.kind !== 'topic' || action.operation !== 'detach') throw new Error('Unexpected removal action.');
+        await client.topicDetachWorkstream(action);
+        const result = await loadWorkstreamViewModel(client, sourceWorkstream);
+        if (!result) throw new Error('Source workstream is missing.');
+        return result;
+      }, source.id, reactiveProxy(removal.action));
+      expect(updated.kind === 'workstream' && updated.topics.map(topic => topic.id)).toEqual([parent.id]);
+      expect((await client.topicRead({ id: child.id }))[0]).toMatchObject({
+        id: child.id, title: child.title, body: child.body, status: child.status, topicType: child.topicType,
+        workstreams: [other.id], focusedWorkstreams: [other.id], parents: [parent.id],
+      });
+      expect((await loadActivePanelData(client)).pinnedWorkstreams?.find(item => item.id === source.id)?.children
+        .flatMap(group => group.children).flatMap(topic => [topic, ...(topic.children ?? [])])
+        .map(topic => topic.documentId)).not.toContain(child.id);
+    } finally {
+      await client.dispose();
+      await server.close();
+      store.close();
+    }
   });
 
   it('persists Close Workstream from the menu, archives only that workstream, and supports reopening', async () => {

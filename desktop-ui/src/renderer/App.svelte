@@ -215,7 +215,7 @@
   let reportingChatRun = $state<ChatRun | null>(null);
   const reportChatSnapshot = $derived(reportingChatRun
     ? latestChatRun(reportingChatRun, scopedConversationRuns) : null);
-  let movingToNewWorkstream = $state<TopicDragSource | null>(null);
+  let movingToNewWorkstream = $state<(TopicDragSource & { move: boolean }) | null>(null);
   let unreadEnvironment = $state<string | null>(null);
   let liveUpdateError = $state('');
   let historyInitialized = false;
@@ -248,6 +248,7 @@
   let documentTabDropTarget = $state<number | null>(null);
   const DOCUMENT_TAB_DRAG_TYPE = 'application/x-working-memory-tab';
   const documentOpens = createDocumentOpenGuard();
+  let topicMessageReveal = $state<{ topicId: string; messageId: string } | null>(null);
   const closedDuringRestore = new Set<string>();
 
   function documentTabsState(): DocumentTabsState {
@@ -259,6 +260,7 @@
   }
 
   function setDocumentTabs(next: DocumentTabsState): void {
+    if (next.selectedKey !== selectedDocumentKey) topicMessageReveal = null;
     documents = next.tabs;
     selectedDocumentKey = next.selectedKey;
     previewDocumentKey = next.previewKey ?? null;
@@ -1725,6 +1727,7 @@
     selectedDocumentKey = null;
     documentSelectionHistory = [];
     previewDocumentKey = null;
+    topicMessageReveal = null;
     documentOpens.invalidate();
     saveState = reset.saveState;
     documentError = reset.documentError;
@@ -1906,6 +1909,16 @@
         },
       })),
     );
+  }
+
+  async function recoverRun(run: ChatRun, action: 'save' | 'interrupt'): Promise<void> {
+    if (!run.journalId) throw new Error('This request has no command journal to recover.');
+    const generation = environmentGeneration;
+    const result = await window.workingMemory.recoverChatRun(run.journalId, action);
+    if (generation !== environmentGeneration || !result) return;
+    const current = chatRuns.some(candidate => candidate.journalId === run.journalId) ? chatRuns : [...chatRuns, run];
+    setChatRuns(reconcileLiveRun(current, run.key, result));
+    await refreshJournal(run.journalId);
   }
 
   function updateComposerDraft(value: string): void {
@@ -2145,7 +2158,19 @@
     documentError = key ? (documentSaveErrors[key] ?? '') : '';
   }
 
-  async function openResource(kind: DesktopResourceKind | 'host-task', identifier: string): Promise<void> {
+  function openWorkstreamAgentMessage(message: AgentMessageVM): void {
+    const firstTopic = message.topicReferences?.[0];
+    if (firstTopic && firstTopic.title !== null) {
+      void openResource('topic', firstTopic.id, { revealMessageId: message.id, preview: false });
+    } else {
+      void openResource('agent-message', message.id, { preview: false });
+    }
+  }
+
+  async function openResource(
+    kind: DesktopResourceKind | 'host-task', identifier: string,
+    { revealMessageId, preview = true }: { revealMessageId?: string; preview?: boolean } = {},
+  ): Promise<void> {
     if (kind === 'host-task') {
       const generation = environmentGeneration;
       try {
@@ -2157,24 +2182,42 @@
       return;
     }
     documentOpens.invalidate();
-    const existing = documents.find((document) => documentTabKey(document) === `${kind}:${identifier}`);
-    if (existing) {
-      selectDocument(documentTabKey(existing));
-      return;
-    }
     const isCurrent = documentOpens.capture();
     const generation = environmentGeneration;
     try {
-      const document = await window.workingMemory.openResource(kind, identifier);
-      if (!isCurrent() || generation !== environmentGeneration) return;
-      if (documents.some((tab) => documentTabKey(tab) === documentTabKey(document))) {
-        selectDocument(documentTabKey(document));
+      const existing = documents.find((document) => documentTabKey(document) === `${kind}:${identifier}`);
+      if (existing && (!revealMessageId || existing.kind === 'topic'
+        && existing.agentMessages.some(message => message.id === revealMessageId))) {
+        if (!preview) promoteDocument(documentTabKey(existing));
+        selectDocument(documentTabKey(existing));
+        if (revealMessageId) topicMessageReveal = { topicId: identifier, messageId: revealMessageId };
         return;
       }
-      const next = openDocumentTab(documentTabsState(), document);
+      const document = await window.workingMemory.openResource(kind, identifier);
+      if (!isCurrent() || generation !== environmentGeneration) return;
+      if (revealMessageId && (document.kind !== 'topic' || document.id !== identifier
+        || !document.agentMessages.some(message => message.id === revealMessageId))) {
+        throw new Error('The requested alert is no longer available on this Topic. Open its Agent Message from the Log.');
+      }
+      if (documents.some((tab) => documentTabKey(tab) === documentTabKey(document))) {
+        if (revealMessageId && document.kind === 'topic') {
+          // A cached Topic may predate the alert; refresh messages without replacing authored edits.
+          const cached = documents.find(tab => documentTabKey(tab) === documentTabKey(document));
+          if (cached?.kind === 'topic') {
+            documents = updateDocumentTab(documentTabsState(), documentTabKey(cached),
+              { ...cached, agentMessages: document.agentMessages }).tabs;
+          }
+        }
+        if (!preview) promoteDocument(documentTabKey(document));
+        selectDocument(documentTabKey(document));
+        if (revealMessageId) topicMessageReveal = { topicId: identifier, messageId: revealMessageId };
+        return;
+      }
+      const next = openDocumentTab(documentTabsState(), document, preview);
       setDocumentTabs(next);
       activateHeaderTab('log');
       restoreDocumentSaveStatus(next.selectedKey);
+      if (revealMessageId) topicMessageReveal = { topicId: identifier, messageId: revealMessageId };
     } catch (error) {
       if (!isCurrent() || generation !== environmentGeneration) return;
       documentError = error instanceof Error ? error.message : String(error);
@@ -2292,8 +2335,21 @@
 
   async function runActiveAction(workstream: string, action: PanelAction): Promise<void> {
     if (!workstream || action.enabled === false) return;
-    await mutateFromRail(workstream, () => invokeActiveAction(window.workingMemory.invokeAction, workstream, action));
+    await mutateFromRail(workstream, async () => {
+      if (action.command === 'workingMemory.topic.removeFromWorkstream') await documentSaves.flushAll();
+      const result = await invokeActiveAction(window.workingMemory.invokeAction, workstream, action);
+      if (action.command === 'workingMemory.topic.removeFromWorkstream') {
+        await Promise.all(documents.filter(document => document.kind === 'topic')
+          .map(document => refreshOpenDocument(documentTabKey(document))));
+      }
+      return result;
+    });
   }
+
+  const topicTransferTargets = $derived([
+    ...(activePanel?.items.flatMap(item => item.kind === 'workstream-section' ? item.workstreams : []) ?? []),
+    ...(activePanel?.pinnedWorkstreams ?? []),
+  ].flatMap(workstream => workstream.id ? [{ id: workstream.id, title: workstream.label }] : []));
 
   const activeTreeProps = $derived({
     activeTopicId: activeDocument?.kind === 'topic' ? activeDocument.id : null,
@@ -2320,7 +2376,7 @@
       void startTopicCreation(workstream, card?.label ?? workstream, parent);
     },
     onAddWorkstream: () => void startTopicCreation('', '', undefined, true),
-    onMoveToNewWorkstream: (source: TopicDragSource) => { movingToNewWorkstream = source; },
+    onMoveToNewWorkstream: (source: TopicDragSource, move: boolean) => { movingToNewWorkstream = { ...source, move }; },
     onOpenTopicBacklog: openTopicBacklog,
   });
 
@@ -2342,9 +2398,10 @@
       );
       transferred = true;
       const targets = topicTransferRefreshTargets(
-        documents,
+        [...documents, ...(pinnedWorkstreamDocument ? [pinnedWorkstreamDocument] : [])],
         request.sourceWorkstream,
         request.targetWorkstream,
+        activeDocument?.kind === 'topic-backlog' ? activePinnedCard?.id : undefined,
       );
       const refreshed = await Promise.allSettled(targets.map(async (target) => ({
         key: target.key,
@@ -2354,6 +2411,9 @@
       for (const result of refreshed) {
         if (result.status === 'fulfilled') {
           state = updateDocumentTab(state, result.value.key, result.value.document);
+          if (result.value.document.kind === 'workstream' && pinnedWorkstreamDocument?.id === result.value.document.id) {
+            pinnedWorkstreamDocument = result.value.document;
+          }
         }
       }
       setDocumentTabs(state);
@@ -2526,10 +2586,8 @@
     void mutate(() => window.workingMemory.togglePin(document.id!, topic));
   }
 
-  function invokeAction(command: string, args: unknown[]): void {
-    const document = activeDocument;
-    if (document?.kind !== 'workstream' || !document.id) return;
-    void mutate(() => window.workingMemory.invokeAction(document.id!, command, args));
+  function invokeAction(command: string, args: unknown[], workstream: string): void {
+    void runActiveAction(workstream, { command, title: command, args });
   }
 
   function openRoute(route: string): void {
@@ -3230,6 +3288,7 @@
             {saveState}
             onSave={saveWorkstream.bind(null, activeDocument)}
             onOpenTopic={(id) => void openResource('topic', id)}
+            onOpenAgentMessage={openWorkstreamAgentMessage}
             onAddTopic={(parent) => {
               const workstream = activeDocument as WorkstreamVM;
               if (workstream.id) void startTopicCreation(workstream.id, workstream.title, parent);
@@ -3242,6 +3301,8 @@
             attachmentBaseUrl={selectedAttachmentBaseUrl()}
             bind:activeDrag={activeTreeDrag}
             onTransferTopic={transferActiveTopic}
+            transferTargets={topicTransferTargets}
+            onMoveToNewWorkstream={activeTreeProps.onMoveToNewWorkstream}
             onReparentTopic={activeTreeProps.onReparentTopic}
           />
         {:else if activeDocument?.kind === 'topic-create'}
@@ -3266,12 +3327,11 @@
               unreadResponses,
               onSave: patch => saveWorkstream(pinnedWorkstreamDocument, patch),
               onOpenTopic: id => void openResource('topic', id),
+              onOpenAgentMessage: openWorkstreamAgentMessage,
               onAddTopic: parent => {
                 if (pinnedWorkstreamDocument) void startTopicCreation(pinnedWorkstreamDocument.id, pinnedWorkstreamDocument.title, parent);
               },
-              onInvoke: (command, args) => {
-                if (pinnedWorkstreamDocument) void runActiveAction(pinnedWorkstreamDocument.id, { command, title: command, args });
-              },
+              onInvoke: invokeAction,
               onTogglePin: id => {
                 if (pinnedWorkstreamDocument) toggleActiveFocus(pinnedWorkstreamDocument.id, id);
               },
@@ -3280,6 +3340,8 @@
               onSnooze: snoozeAgentMessage,
               attachmentBaseUrl: selectedAttachmentBaseUrl(),
               onTransferTopic: transferActiveTopic,
+              transferTargets: topicTransferTargets,
+              onMoveToNewWorkstream: activeTreeProps.onMoveToNewWorkstream,
               onReparentTopic: activeTreeProps.onReparentTopic,
             }}
           />
@@ -3294,6 +3356,10 @@
             onBeforePlacementApply={id => promoteDocument(`topic:${id}`)}
             {unreadResponses}
             topic={activeDocument}
+            revealMessageId={topicMessageReveal?.topicId === activeDocument.id ? topicMessageReveal.messageId : undefined}
+            onMessageRevealed={id => {
+              if (topicMessageReveal?.messageId === id && topicMessageReveal.topicId === activeDocument?.id) topicMessageReveal = null;
+            }}
             {saveState}
             onSaveTopic={saveTopic.bind(null, activeDocument)}
             onOpenTopic={(id) => void openResource('topic', id)}
@@ -3343,6 +3409,7 @@
         onViewed={markResponseViewed}
         onFocus={(run) => void focusChatRun(run)}
         onRetry={(run) => void retryRun(run)}
+        onRecover={recoverRun}
         onReportBug={(run) => { reportingChatRun = run; }}
         {runBlocked}
         onInspect={(tool) => void openToolDetail(tool)}
@@ -3494,9 +3561,10 @@
     {#if movingToNewWorkstream}
       <MoveToNewWorkstreamDialog
         source={movingToNewWorkstream}
+        move={movingToNewWorkstream.move}
         beforeMove={() => documentSaves.flushAll()}
         onMove={async (request) => {
-          if (!await transferActiveTopic(request)) throw new Error(activeError || 'The topic could not be moved.');
+          if (!await transferActiveTopic(request)) throw new Error(activeError || 'The topic could not be transferred.');
         }}
         onClose={() => { movingToNewWorkstream = null; }}
       />
@@ -3659,6 +3727,7 @@
         onViewed={markResponseViewed}
         onFocus={(run) => void focusChatRun(run)}
         onRetry={(run) => void retryRun(run)}
+        onRecover={recoverRun}
         onReportBug={(run) => { reportingChatRun = run; }}
         {runBlocked}
         onInspect={(tool) => void openToolDetail(tool)}

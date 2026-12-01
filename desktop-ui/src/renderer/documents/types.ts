@@ -115,6 +115,7 @@ export interface AgentMessageVM {
   severity: 'info' | 'warning' | 'error';
   attention: boolean;
   topics: string[];
+  topicReferences?: import('../../../../shared/viewModels/agentMessageVms').AgentMessageTopicReference[];
   relations: { kind: string; id: string }[];
   /** Recorded communication only; never an execution grant or action payload. */
   decision?: {

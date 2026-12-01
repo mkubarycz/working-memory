@@ -46,7 +46,7 @@ import { SessionBugReports, sessionBugReportInputSchema } from './sessionBugRepo
 import { createSearchBugReport } from './searchBugReport';
 import { createFeatureBugReport } from './featureBugReport';
 import { BackendBugReports } from './backendBugReport';
-import { InstanceMonitor, deliverIncident, formatIncidentToolQueue, type MonitorProbe } from './instanceMonitor';
+import { InstanceMonitor, deliverIncident, formatIncidentToolQueue, probeInstanceHealth, type MonitorProbe } from './instanceMonitor';
 import { recoverHeap } from './heapRecovery';
 import { z } from 'zod';
 import { toolQueueSettingsUpdateSchema } from '../../../control-plane/src/diagnosticContract';
@@ -85,6 +85,7 @@ import {
 import { DockerContainerService } from './dockerContainerService';
 import type { ContainerRecoveryPreview } from './containerRecovery';
 import { createGracefulShutdown } from './gracefulShutdown';
+import { recoverChatRun } from './chatRecovery';
 import {
   readWindowBounds,
   resolveWindowBounds,
@@ -525,6 +526,7 @@ const chatAgent = new DesktopChatAgent({
   callTool: (name, args) => controlPlane().callTool(name, args),
   callModel: requestModel,
   journal: {
+    read: id => controlPlane().commandJournalRead({ id }),
     create: (input) => controlPlane().commandJournalCreate(input),
     append: (input) => controlPlane().commandJournalAppend(input),
     finalize: (input) => controlPlane().commandJournalFinalize(input),
@@ -535,6 +537,7 @@ const chatAgent = new DesktopChatAgent({
       listTools: () => availableChatTools(client),
       callTool: (name, args) => client.callTool(name, args),
       journal: {
+        read: id => client.commandJournalRead({ id }),
         create: (input) => client.commandJournalCreate(input),
         append: (input) => client.commandJournalAppend(input),
         finalize: (input) => client.commandJournalFinalize(input),
@@ -834,6 +837,8 @@ async function presentAgentResult(result: DesktopAgentResult, context?: ChatCont
   }
   return {
     journalId: result.journalId,
+    resourceVersion: result.resourceVersion,
+    persistenceError: result.persistenceError,
     message: result.message,
     status: result.status,
     mutated: result.mutated,
@@ -1151,21 +1156,13 @@ function registerIpc(): void {
         dockerEvidence = 'Docker state could not be inspected; no container crash cause is inferred.';
       }
     }
-    let bootId: string | null;
-    try {
-      const response = await fetch(`${new URL(target.mcpUrl).origin}/health`, { redirect: 'error', signal: AbortSignal.timeout(5000) });
-      if (!response.ok) return { healthy: false, bootId: null, diagnostics: null, evidence: `Health returned HTTP ${response.status}.\n${dockerEvidence}` };
-      const health = z.object({ ok: z.literal(true), bootId: z.string().uuid().optional() }).parse(await response.json());
-      bootId = health.bootId ?? dockerStart;
-    } catch (error) {
-      const timeout = error instanceof Error && ['TimeoutError', 'AbortError'].includes(error.name);
-      return { healthy: false, bootId: null, diagnostics: null, evidence: timeout
-        ? `Health probe exceeded its 5-second deadline.\n${dockerEvidence}` : `Health endpoint could not be reached or did not return a valid Working Memory response.\n${dockerEvidence}` };
-    }
-    try { return { healthy: true, bootId, diagnostics: await identity.diagnostics(target.mcpUrl), evidence: dockerEvidence }; }
+    const health = await probeInstanceHealth(target.mcpUrl, dockerStart);
+    const evidence = `${health.evidence}\n${dockerEvidence}`;
+    if (!health.healthy) return { ...health, evidence };
+    try { return { ...health, diagnostics: await identity.diagnostics(target.mcpUrl), evidence }; }
     catch (error) {
       // Sign-in or an older diagnostics API is not a service outage.
-      return { healthy: true, bootId, diagnostics: null, evidence: error instanceof Error ? error.message : String(error) };
+      return { ...health, evidence: `${evidence}\n${error instanceof Error ? error.message : String(error)}` };
     }
   };
   try {
@@ -1702,6 +1699,19 @@ function registerIpc(): void {
   });
   ipcMain.handle('chat:history', (_event, input: CommandJournalHistoryInput = {}) =>
     controlPlane().commandJournalRead(input));
+  ipcMain.handle('chat:recover', async (event, input: unknown) => {
+    assertHostTaskSender(event, mainWindow, rendererUrl);
+    const generation = containerEnvironmentGeneration;
+    const client = controlPlane();
+    const owner = BrowserWindow.fromWebContents(event.sender);
+    return recoverChatRun(input, {
+      client, agent: chatAgent,
+      ensureCurrent: () => {
+        if (generation !== containerEnvironmentGeneration) throw new Error('The selected environment changed. Reopen this request in its original environment.');
+      },
+      confirm: options => owner ? dialog.showMessageBox(owner, options) : dialog.showMessageBox(options),
+    });
+  });
   ipcMain.handle('chat:journal', (_event, id: string) => {
     if (!id.trim()) throw new Error('A command journal id is required.');
     return controlPlane().commandJournalRead({ id });
@@ -2310,9 +2320,9 @@ if (!ownsSingleInstanceLock) {
         topic, sourceUrl, fetcher: client.fetch.bind(client),
         context: { desktop: { version: desktopVersion(), build: __WM_BUILD_TIMESTAMP__ }, backend: { version: result.version } },
       };
-    }, () => {
+    }, operation => {
       if (!publicFeedbackConfig) throw new Error('Feedback is not initialized.');
-      return publicFeedbackConfig.read();
+      return operation === 'prepare' ? publicFeedbackConfig.readForNewReport() : publicFeedbackConfig.read();
     });
     try {
       const storedConfig = await readStoredConfig(configFile);

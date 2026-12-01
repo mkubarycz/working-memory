@@ -69,11 +69,11 @@ describe('document tabs', () => {
     state = openDocumentTab(state, settingsDocument());
     state = openDocumentTab(state, topic('replacement'));
     expect(state.tabs.map(documentTabKey)).toEqual([
-      'topic:second', 'topic:first', 'settings:desktop-settings', 'topic:replacement',
+      'topic:second', 'topic:first', 'topic:replacement', 'settings:desktop-settings',
     ]);
     state = setDocumentTabPinned(state, 'topic:second', false);
     expect(state.tabs.map(documentTabKey)).toEqual([
-      'topic:first', 'topic:second', 'settings:desktop-settings', 'topic:replacement',
+      'topic:first', 'topic:second', 'topic:replacement', 'settings:desktop-settings',
     ]);
     expect(state.previewKey).toBe('topic:replacement');
     state = closeDocumentTab(state, 'topic:replacement');
@@ -283,14 +283,14 @@ describe('document tabs', () => {
     state = openDocumentTab(state, containerAppDocument({ id: 'app', displayName: 'App' }));
     expect(state.previewKey).toBe('topic:preview');
     expect(state.tabs.map(documentTabKey)).toEqual([
-      'container-app:app', 'settings:desktop-settings', 'topic-backlog:open-topic-backlog', 'topic:preview',
+      'topic:preview', 'topic-backlog:open-topic-backlog', 'settings:desktop-settings', 'container-app:app',
     ]);
     expect(parseDocumentTabs(serializeDocumentTabs(state))).toEqual({
       version: 1,
       tabs: [
-        { kind: 'container-app', identifier: 'app' },
-        { kind: 'settings', identifier: 'desktop-settings' },
         { kind: 'topic-backlog', identifier: 'open-topic-backlog' },
+        { kind: 'settings', identifier: 'desktop-settings' },
+        { kind: 'container-app', identifier: 'app' },
       ],
       selectedKey: 'container-app:app',
     });
@@ -320,7 +320,7 @@ describe('document tabs', () => {
     state = openDocumentTab(state, topic('preview'));
     state = openDocumentTab(state, first, false);
     expect(state.tabs.map(documentTabKey)).toEqual([
-      'topic:preview', 'host-task-create:new-host-task', 'host-task:second-task', 'host-task:first-task',
+      'host-task:first-task', 'host-task:second-task', 'host-task-create:new-host-task', 'topic:preview',
     ]);
     expect(state.selectedKey).toBe('host-task:first-task');
     expect(documentTabIcon(first)).toBe('checklist');
@@ -329,9 +329,9 @@ describe('document tabs', () => {
     expect(parseDocumentTabs(serializeDocumentTabs(state))).toEqual({
       version: 1,
       tabs: [
-        { kind: 'host-task-create', identifier: 'new-host-task' },
-        { kind: 'host-task', identifier: 'second-task' },
         { kind: 'host-task', identifier: 'first-task' },
+        { kind: 'host-task', identifier: 'second-task' },
+        { kind: 'host-task-create', identifier: 'new-host-task' },
       ],
       selectedKey: 'host-task:first-task',
     });
@@ -370,13 +370,37 @@ describe('document tabs', () => {
       .toBe('server-environment');
   });
 
-  it('inserts new documents on the left and selects an existing tab without duplication', () => {
+  it.each([
+    ['topic:first', ['topic:first', 'topic:new', 'topic:second', 'topic:third']],
+    ['topic:second', ['topic:first', 'topic:second', 'topic:new', 'topic:third']],
+    ['topic:third', ['topic:first', 'topic:second', 'topic:third', 'topic:new']],
+  ])('inserts a fresh document immediately to the right of %s', (selectedKey, expected) => {
+    const state = { tabs: [topic('first'), topic('second'), topic('third')], selectedKey };
+    const next = openDocumentTab(state, topic('new'));
+    expect(next.tabs.map(documentTabKey)).toEqual(expected);
+    expect(next.selectedKey).toBe('topic:new');
+    expect(next.previewKey).toBe('topic:new');
+  });
+
+  it.each(['topic:first', 'topic:second'])('inserts after the whole pinned group when %s is selected', selectedKey => {
+    const state = {
+      tabs: [topic('first'), topic('second'), topic('ordinary')],
+      selectedKey, pinnedKeys: ['topic:first', 'topic:second'],
+    };
+    const next = openDocumentTab(state, topic('new'), false);
+    expect(next.tabs.map(documentTabKey)).toEqual(['topic:first', 'topic:second', 'topic:new', 'topic:ordinary']);
+    expect(next.pinnedKeys).toEqual(state.pinnedKeys);
+    expect(next.selectedKey).toBe('topic:new');
+  });
+
+  it('selects an existing tab without duplication or relocation', () => {
     let state = openDocumentTab({ tabs: [], selectedKey: null }, topic('first'), false);
     state = openDocumentTab(state, topic('second'));
     state = openDocumentTab(state, topic('first', 'First refreshed'));
-    expect(state.tabs.map(documentTabKey)).toEqual(['topic:second', 'topic:first']);
-    expect(state.tabs[1]?.title).toBe('First refreshed');
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:first', 'topic:second']);
+    expect(state.tabs[0]?.title).toBe('First refreshed');
     expect(state.selectedKey).toBe('topic:first');
+    expect(state.previewKey).toBe('topic:second');
   });
 
   it('uses one stable virtual tab identity for a registered container app', () => {
@@ -424,7 +448,7 @@ describe('document tabs', () => {
     state = openDocumentTab(state, topic('first'), false);
     state = openDocumentTab(state, settings);
 
-    expect(state.tabs.map(documentTabKey)).toEqual(['topic:first', 'settings:desktop-settings']);
+    expect(state.tabs.map(documentTabKey)).toEqual(['settings:desktop-settings', 'topic:first']);
     expect(state.selectedKey).toBe('settings:desktop-settings');
     state = openDocumentTab(state, topic('first'));
     expect(state.selectedKey).toBe('topic:first');
@@ -435,7 +459,7 @@ describe('document tabs', () => {
     let state = openDocumentTab({ tabs: [], selectedKey: null }, topic('first'), false);
     state = openDocumentTab(state, topic('second'));
     state = replaceSelectedTab(state, topic('second', 'Second saved'));
-    expect(state.tabs.map((tab) => tab.title)).toEqual(['Second saved', 'first']);
+    expect(state.tabs.map((tab) => tab.title)).toEqual(['first', 'Second saved']);
     state = closeDocumentTab(state, 'topic:second');
     expect(state.selectedKey).toBe('topic:first');
     expect(closeDocumentTab(state, 'missing')).toBe(state);
@@ -445,7 +469,7 @@ describe('document tabs', () => {
     let state = openDocumentTab({ tabs: [], selectedKey: null }, topic('first'), false);
     state = openDocumentTab(state, topic('second'));
     state = updateDocumentTab(state, 'topic:first', topic('first', 'First saved'));
-    expect(state.tabs[1]?.title).toBe('First saved');
+    expect(state.tabs[0]?.title).toBe('First saved');
     expect(state.selectedKey).toBe('topic:second');
   });
 
@@ -562,7 +586,7 @@ describe('document tabs', () => {
     state = openDocumentTab(state, topic('preview'));
     state = openDocumentTab(state, topic('other-kept'), false);
     state = openDocumentTab(state, topic('next'));
-    expect(state.tabs.map(documentTabKey)).toEqual(['topic:other-kept', 'topic:next', 'topic:kept']);
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:kept', 'topic:next', 'topic:other-kept']);
     expect(state.previewKey).toBe('topic:next');
     expect(state.selectedKey).toBe('topic:next');
   });
@@ -571,7 +595,7 @@ describe('document tabs', () => {
     let state = openDocumentTab({ tabs: [], selectedKey: null }, topic('kept'), false);
     state = openDocumentTab(state, topic('preview'));
     state = openDocumentTab(state, topic('kept'));
-    expect(state.tabs.map(documentTabKey)).toEqual(['topic:preview', 'topic:kept']);
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:kept', 'topic:preview']);
     expect(state.previewKey).toBe('topic:preview');
     expect(state.selectedKey).toBe('topic:kept');
   });
@@ -586,7 +610,7 @@ describe('document tabs', () => {
     expect(state.previewKey).toBeNull();
     expect(promoteDocumentTab(state, 'topic:first')).toBe(state);
     state = openDocumentTab(state, topic('second'));
-    expect(state.tabs.map(documentTabKey)).toEqual(['topic:second', 'topic:first']);
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:first', 'topic:second']);
   });
 
   it('refreshes previews without promoting and follows identity changes', () => {
@@ -637,7 +661,7 @@ describe('document tabs', () => {
     });
     const restored = { tabs: persisted.tabs.map((tab) => topic(tab.identifier)), selectedKey: persisted.selectedKey };
     expect(openDocumentTab(restored, topic('new')).tabs.map(documentTabKey))
-      .toEqual(['topic:new', 'topic:kept']);
+      .toEqual(['topic:kept', 'topic:new']);
     expect(parseDocumentTabs(serializeDocumentTabs(openDocumentTab(
       { tabs: [], selectedKey: null }, topic('only-preview'),
     )))).toEqual({ version: 1, tabs: [], selectedKey: null });
@@ -661,7 +685,7 @@ describe('document tabs', () => {
     handlers.get('beforeinput')!(new Event('beforeinput'));
     expect(state.previewKey).toBeNull();
     state = openDocumentTab(state, topic('next'));
-    expect(state.tabs.map(documentTabKey)).toEqual(['topic:next', 'topic:draft']);
+    expect(state.tabs.map(documentTabKey)).toEqual(['topic:draft', 'topic:next']);
     action.destroy();
     expect(node.removeEventListener).toHaveBeenCalledTimes(3);
   });

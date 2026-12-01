@@ -14,6 +14,7 @@ import {
   toolDetail,
   toolMode,
 } from '../src/renderer/chatHistory';
+import { chatContextBusy, mergeScopedHistory } from '../src/renderer/scopedChat';
 
 function summary(overrides: Partial<CommandJournalSummary> = {}): CommandJournalSummary {
   return {
@@ -32,6 +33,42 @@ function summary(overrides: Partial<CommandJournalSummary> = {}): CommandJournal
 }
 
 describe('chat history presentation', () => {
+  it.each([mergeHistoryRuns, refreshLatestRuns, mergeScopedHistory])(
+    'hydrates equal-version journal metadata after a live terminal result',
+    merge => {
+      const live = createLiveRun('local-result', 'Show roadmap', { kind: 'Workstream', id: 'roadmap-id' }, 10);
+      const completed = reconcileLiveRun([live], live.key, {
+        journalId: 'journal-1', resourceVersion: 4, status: 'succeeded', message: 'Here it is.', mutated: false,
+      });
+      expect(completed[0].tools).toEqual([]);
+      const persisted = summary({ resourceVersion: 4, completedAt: 30 });
+      const [hydrated] = merge(completed, [persisted]);
+      expect(hydrated.completedAt).toBe(30);
+      expect(hydrated.entityRefs).toEqual(persisted.entityRefs);
+      expect(hydrated.tools).toHaveLength(1);
+      expect(hydrated.tools[0].toolName).toBe('ws-topic-read');
+      expect(hydrated.status).toBe('succeeded');
+    },
+  );
+  it.each([mergeHistoryRuns, refreshLatestRuns, mergeScopedHistory])(
+    'does not resurrect a locally terminal request through a stale history entry',
+    merge => {
+      const persisted = summary({ status: 'running', completion: undefined, resourceVersion: 20 });
+      const local = reconcileLiveRun([summaryToChatRun(persisted)], persisted.id, {
+        journalId: persisted.id, status: 'failed', message: 'Save failed; effects may already exist.', mutated: true,
+        persistenceError: 'Journal unavailable',
+      });
+      const stale = merge(local, [{ ...persisted, resourceVersion: 21 }]);
+      expect(stale[0]).toMatchObject({
+        status: 'failed', mutated: true, unpersistedResult: true, persistenceError: 'Journal unavailable',
+      });
+      expect(chatContextBusy(stale, chatContextForScope(persisted.primaryScope))).toBe(false);
+      expect(isRetryableRun(stale[0])).toBe(false);
+      const saved = merge(stale, [summary({ resourceVersion: 22, status: 'failed' })]);
+      expect(saved[0]).toMatchObject({ status: 'failed', unpersistedResult: false });
+      expect(saved[0].persistenceError).toBeUndefined();
+    },
+  );
   it('keeps the merge/reconciliation association when a quick identical retry is nearer the older journal', () => {
     const previous = summaryToChatRun(summary({ id: 'previous', startedAt: 10000, status: 'failed' }));
     const selected = createLiveRun('retry-key', previous.userText, previous.scope, 12000);
@@ -87,7 +124,7 @@ describe('chat history presentation', () => {
     const running = summary({ id: 'running', startedAt: 30, status: 'running', completion: undefined });
     const refreshed = refreshLatestRuns(
       mergeHistoryRuns([local], [old, running]),
-      [summary({ id: 'running', startedAt: 30, status: 'succeeded' }), summary({ id: 'external', startedAt: 35 })],
+      [summary({ id: 'running', startedAt: 30, resourceVersion: 2, status: 'succeeded' }), summary({ id: 'external', startedAt: 35 })],
     );
     expect(refreshed.map((run) => [run.key, run.status])).toEqual([
       ['old', 'succeeded'], ['running', 'succeeded'], ['external', 'succeeded'], ['local-1', 'submitting'],

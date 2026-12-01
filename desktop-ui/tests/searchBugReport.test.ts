@@ -48,6 +48,9 @@ it('persists query, scope, complete displayed result evidence and timings throug
     parent: { id: 'parent', title: 'Suggested parent', resourceVersion: 5 },
     workstream: { id: 'workstream', title: 'Suggested workstream', resourceVersion: 7 },
     similarity: 0.8, confidence: { level: 'high' as const, reason: 'Shared case reference' },
+    parentConfidence: { level: 'high' as const, reason: 'Shared parent case reference' },
+    workstreamConfidence: { level: 'low' as const, reason: 'Weak workstream content evidence' },
+    parentRelationship: 'proposed' as const, workstreamRelationship: 'proposed' as const,
     excerpt: 'Matching authored evidence PRIVATE_MODEL_KEY https://inbox.blob.core.windows.net/reports?sp=c&sig=123456789012&se=2099',
     evidence: 'parent-membership' as const,
   };
@@ -57,7 +60,8 @@ it('persists query, scope, complete displayed result evidence and timings throug
       { state: 'ready', sourceVersion: 3, limited: false, suggestions: [selected] }, selected, '', false),
   }, { ...options, client });
   expect(placementReport.body).toContain('## Supporting evidence');
-  for (const text of ['Suggested parent', 'Suggested workstream', 'Shared case reference', 'Matching authored evidence']) {
+  for (const text of ['Suggested parent', 'Suggested workstream', 'Shared case reference', 'Matching authored evidence',
+    'Parent confidence: high', 'Workstream confidence: low', 'Weak workstream content evidence']) {
     expect(placementReport.body).toContain(text);
   }
   expect(placementReport.body).not.toContain('PRIVATE_MODEL_KEY');

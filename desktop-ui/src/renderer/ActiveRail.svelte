@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import RowContextMenu from './RowContextMenu.svelte';
   import BrainMark from './BrainMark.svelte';
   import UnreadBadge from './UnreadBadge.svelte';
   import { unreadResponseCount, type UnreadResponse } from './chatUnread';
@@ -19,6 +19,7 @@
     topicIdFromOpenUri,
     type ActiveContextMenuItem,
     type ActiveMoveTarget,
+    type RowContextMenu as RowMenu,
   } from './activeContextMenu';
   import {
     resizeActiveSections,
@@ -59,7 +60,7 @@
     onReparentTopic: (id: string, parent: string | null) => void;
     onAddTopic: (workstream: string, parent?: { id: string; title: string }) => void;
     onAddWorkstream: () => void;
-    onMoveToNewWorkstream: (source: TopicDragSource) => void;
+    onMoveToNewWorkstream: (source: TopicDragSource, move: boolean) => void;
     onOpenTopicBacklog: () => void;
     onDiscoverEnvironments: () => Promise<void>;
     onSwitchEnvironment: (mcpUrl: string) => Promise<void>;
@@ -83,14 +84,7 @@
     onDiscoverEnvironments, onSwitchEnvironment, onManageInstances,
   }: Props = $props();
   let seeded = $state(false);
-  let menu = $state<{
-    x: number;
-    y: number;
-    workstream: string;
-    items: ActiveContextMenuItem[];
-    submenuToLeft: boolean;
-  } | null>(null);
-  let menuElement = $state<HTMLDivElement | null>(null);
+  let menu = $state<RowMenu | null>(null);
   let sectionsElement = $state<HTMLDivElement | null>(null);
   let sectionHeights = $state<ActiveSectionHeights | null>(null);
   let environmentMenuOpen = $state(false);
@@ -190,7 +184,7 @@
     if (mcpUrl !== selectedEnvironment?.mcpUrl) await onSwitchEnvironment(mcpUrl);
   }
 
-  async function openMenu(event: MouseEvent, workstream: string, items: ActiveContextMenuItem[]): Promise<void> {
+  function openMenu(event: MouseEvent, workstream: string, items: ActiveContextMenuItem[]): void {
     event.preventDefault();
     event.stopPropagation();
     if (items.length === 0) return;
@@ -200,33 +194,12 @@
       y: event.clientY || targetRect.top + targetRect.height,
       workstream,
       items,
-      submenuToLeft: false,
     };
-    await tick();
-    if (!menu || !menuElement) return;
-    const menuRect = menuElement.getBoundingClientRect();
-    const submenuRects = [...menuElement.querySelectorAll<HTMLElement>('.active-context-submenu')]
-      .map((submenu) => submenu.getBoundingClientRect());
-    const submenuWidth = Math.max(0, ...submenuRects.map((rect) => rect.width));
-    const contentHeight = Math.max(menuRect.height, ...submenuRects.map((rect) => rect.height));
-    const x = Math.max(4, Math.min(menu.x, window.innerWidth - menuRect.width - 4));
-    menu = {
-      ...menu,
-      x,
-      y: Math.max(4, Math.min(menu.y, window.innerHeight - contentHeight - 4)),
-      submenuToLeft: submenuWidth > 0 && x + menuRect.width + submenuWidth + 8 > window.innerWidth,
-    };
-    menuElement.querySelector<HTMLButtonElement>(
-      ':scope > .active-context-menu-entry > button:not(:disabled)',
-    )?.focus();
   }
 
-  function runMenuItem(event: MouseEvent, item: ActiveContextMenuItem): void {
-    event.stopPropagation();
-    const workstream = menu?.workstream ?? '';
+  function runMenuItem(workstream: string, item: ActiveContextMenuItem): void {
     if (!item.enabled) return;
-    if (item.kind === 'move') return;
-    menu = null;
+    if (item.kind === 'move' || item.kind === 'copy') return;
     if (item.kind === 'create-child') {
       const topic = findTopic(workstream, item.topic);
       onAddTopic(workstream, { id: item.topic, title: topic?.label ?? item.topic });
@@ -263,85 +236,6 @@
       ]);
     }
     return undefined;
-  }
-
-  function moveTopicFromMenu(
-    event: MouseEvent,
-    item: Extract<ActiveContextMenuItem, { kind: 'move' }>,
-    targetWorkstream: string,
-  ): void {
-    event.stopPropagation();
-    const sourceWorkstream = menu?.workstream ?? '';
-    const request = planTopicTransfer(
-      { id: item.topic, sourceWorkstream },
-      targetWorkstream,
-      true,
-    );
-    if (!request) return;
-    menu = null;
-    onTransferTopic(request);
-  }
-
-  function moveToNewWorkstreamFromMenu(event: MouseEvent, topic: string): void {
-    event.stopPropagation();
-    const sourceWorkstream = menu?.workstream;
-    if (sourceWorkstream === undefined || !topic) return;
-    menu = null;
-    onMoveToNewWorkstream({ id: topic, sourceWorkstream });
-  }
-
-  function openMoveSubmenu(event: KeyboardEvent): void {
-    if (event.key !== 'ArrowRight') return;
-    event.preventDefault();
-    event.stopPropagation();
-    (event.currentTarget as HTMLElement)
-      .closest('.active-context-menu-entry')
-      ?.querySelector<HTMLButtonElement>('.active-context-submenu button:not(:disabled)')
-      ?.focus();
-  }
-
-  function navigateMoveSubmenu(event: KeyboardEvent): void {
-    const submenu = (event.currentTarget as HTMLElement).closest('.active-context-submenu');
-    if (!submenu) return;
-    if (event.key === 'ArrowLeft') {
-      event.preventDefault();
-      event.stopPropagation();
-      submenu.closest('.active-context-menu-entry')
-        ?.querySelector<HTMLButtonElement>(':scope > button')
-        ?.focus();
-      return;
-    }
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    const items = [...submenu.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
-    if (items.length === 0) return;
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === 'Home' ? 0
-      : event.key === 'End' ? items.length - 1
-        : event.key === 'ArrowDown' ? (current + 1) % items.length
-          : (current - 1 + items.length) % items.length;
-    items[next]?.focus();
-  }
-
-  function navigateMenu(event: KeyboardEvent): void {
-    if (event.key === 'Escape') {
-      event.preventDefault();
-      menu = null;
-      return;
-    }
-    if (!menuElement || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
-    event.preventDefault();
-    const items = [...menuElement.querySelectorAll<HTMLButtonElement>(
-      ':scope > .active-context-menu-entry > button:not(:disabled)',
-    )];
-    if (items.length === 0) return;
-    const current = items.indexOf(document.activeElement as HTMLButtonElement);
-    const next = event.key === 'Home' ? 0
-      : event.key === 'End' ? items.length - 1
-        : event.key === 'ArrowDown' ? (current + 1) % items.length
-          : (current - 1 + items.length) % items.length;
-    items[next]?.focus();
   }
 
   function measuredSectionHeights(): ActiveSectionHeights | null {
@@ -970,65 +864,17 @@
 {/if}
 
 {#if menu}
-  <div
-    bind:this={menuElement}
-    class="active-context-menu"
-    class:backlog-context-menu={backlog !== undefined}
-    role="menu"
-    aria-label="Row actions"
-    tabindex="-1"
-    style="left: {menu.x}px; top: {menu.y}px;"
-    onclick={(event) => event.stopPropagation()}
-    onkeydown={navigateMenu}
-  >
-    {#each menu.items as item}
-      <div class="active-context-menu-entry">
-        <button
-          role="menuitem"
-          aria-haspopup={item.kind === 'move' ? 'menu' : undefined}
-          disabled={!item.enabled}
-          onclick={(event) => runMenuItem(event, item)}
-          onkeydown={item.kind === 'move' ? openMoveSubmenu : undefined}
-        >
-          <span aria-hidden="true" class="codicon codicon-{item.icon}"></span>
-          <span>{item.title}</span>
-          {#if item.kind === 'move'}
-            <span aria-hidden="true" class="codicon codicon-chevron-right active-context-submenu-arrow"></span>
-          {/if}
-
-        </button>
-        {#if item.kind === 'move' && item.enabled}
-          <div
-            class="active-context-submenu"
-            class:submenu-left={menu.submenuToLeft}
-            role="menu"
-            aria-label="Move topic tree to workstream"
-            tabindex="-1"
-            onkeydown={navigateMoveSubmenu}
-          >
-            <button role="menuitem" onclick={(event) => moveToNewWorkstreamFromMenu(event, item.topic)}>
-              <span aria-hidden="true" class="codicon codicon-add"></span>
-              <span>New Workstream...</span>
-            </button>
-            {#each item.targets as target (target.id)}
-              <button
-                role="menuitem"
-                onclick={(event) => moveTopicFromMenu(event, item, target.id)}
-              >
-                <span aria-hidden="true" class="codicon codicon-briefcase"></span>
-                <span>{target.title}</span>
-              </button>
-            {/each}
-          </div>
-        {/if}
-      </div>
-    {/each}
-  </div>
+  {#key menu}
+    {@const context = menu}
+    <RowContextMenu {menu} light={backlog !== undefined}
+      onSelect={item => runMenuItem(context.workstream, item)}
+      onTransfer={onTransferTopic} onNewWorkstream={onMoveToNewWorkstream}
+      onClose={() => { menu = null; }} />
+  {/key}
 {/if}
 
 <style>
-  .backlog-tree-surface,
-  .backlog-context-menu {
+  .backlog-tree-surface {
     --desktop-active-fg: #292629;
     --desktop-active-muted: #6c666b;
     --desktop-active-hover: #f1e8ed;
@@ -1041,12 +887,6 @@
 
   .backlog-tree-surface {
     container-type: inline-size;
-  }
-
-  .backlog-context-menu {
-    padding: 6px;
-    border-radius: 6px;
-    box-shadow: 0 8px 24px rgba(41, 38, 41, .15);
   }
 
   .backlog-section {

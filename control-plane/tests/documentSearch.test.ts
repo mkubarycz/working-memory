@@ -242,7 +242,57 @@ describe('indexed document search', () => {
       expect(await client.callTool('wm-document-query', { workstream: 'release' })).toMatchObject({
         ok: true, result: { total: 1, documents: [{ id: doc.metadata.id }] },
       });
+
       expect(await client.callTool('wm-document-query', { kind: 'Config' })).toMatchObject({ ok: false });
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('keeps MCP Topic paging stable across journal writes but rejects relevant mutations', async () => {
+    const store = fixture();
+    new InstanceFeatureStore(store.db).write({ search: true });
+    const topics = Array.from({ length: 3 }, (_, i) => store.createDocument({
+      kind: 'Topic', spec: { title: `Page ${i}`, body: 'Keep authored text', workstreams: ['release'] },
+    }));
+    const server = await startServer({ port: 0, store });
+    const client = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+    const page = async (input: Record<string, unknown> = {}) => {
+      const result = await client.callTool('wm-document-query', {
+        kind: 'Topic', workstream: 'release', order: 'title', limit: 1, ...input,
+      });
+      if (!result.ok) throw new Error(result.error);
+      return result.result as { version: number; nextOffset: number; documents: Array<{ id: string }> };
+    };
+    try {
+      const first = await page();
+      const journal = await client.commandJournalCreate({
+        startedAt: 1, provider: { endpoint: 'https://example.test', mode: 'responses', model: 'test' },
+        request: { userText: 'Read Topics' }, primaryScope: { kind: 'DesktopChat', id: 'desktop-chat' },
+      });
+      const appended = await client.commandJournalAppend({
+        id: journal.id, expectedResourceVersion: journal.resourceVersion,
+        events: [{ id: 'error-1', sequence: 1, timestamp: 2, type: 'run_error', stage: 'test', message: 'Fixture log' }],
+      });
+      await client.commandJournalFinalize({
+        id: journal.id, expectedResourceVersion: appended.resourceVersion, status: 'succeeded', completedAt: 3,
+        completion: { finalAssistantText: 'Fixture complete', stopReason: 'completed', mutated: false },
+      });
+      const second = await page({ offset: first.nextOffset, expectedVersion: first.version });
+      expect(second.version).toBe(first.version);
+      expect(second.documents[0].id).not.toBe(first.documents[0].id);
+      for (const change of ['body', 'membership', 'delete', 'restore', 'hard-delete'] as const) {
+        const before = await page();
+        const current = store.getDocument({ id: topics[2].metadata.id });
+        if (change === 'body' || change === 'membership') {
+          if (!current) throw new Error('Fixture topic was not found.');
+          store.updateDocument({
+            id: current.metadata.id, expectedResourceVersion: current.metadata.resourceVersion,
+            spec: { ...current.spec, ...(change === 'body' ? { body: 'Real edit' } : { workstreams: [] }) },
+          });
+        } else if (change === 'delete') store.deleteDocument({ id: topics[2].metadata.id });
+        else if (change === 'restore') store.restoreDocument({ id: topics[2].metadata.id });
+        else store.db.prepare('DELETE FROM resources WHERE id = ?').run(topics[2].metadata.id);
+        await expect(page({ offset: before.nextOffset, expectedVersion: before.version })).rejects.toThrow('Documents changed');
+      }
     } finally { await client.dispose(); await server.close(); }
   });
 

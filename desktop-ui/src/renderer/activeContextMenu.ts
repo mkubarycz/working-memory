@@ -30,9 +30,9 @@ export type ActiveContextMenuItem =
       action: PanelAction;
     }
   | {
-      kind: 'move';
-      title: 'Move to...';
-      icon: 'arrow-swap';
+      kind: 'move' | 'copy';
+      title: 'Move to...' | 'Copy to...';
+      icon: 'arrow-swap' | 'copy';
       enabled: boolean;
       topic: string;
       targets: ActiveMoveTarget[];
@@ -54,6 +54,7 @@ export function activeContextMenuItems(
     focused: boolean;
     sourceWorkstream: string;
     moveTargets: ActiveMoveTarget[];
+    editable?: boolean;
   },
 ): ActiveContextMenuItem[] {
   const items: ActiveContextMenuItem[] = [];
@@ -62,22 +63,31 @@ export function activeContextMenuItems(
       kind: 'create-child',
       title: 'Add Child...',
       icon: 'add',
-      enabled: Boolean(topic.topic) && Boolean(topic.sourceWorkstream),
+      enabled: topic.editable !== false && Boolean(topic.topic) && Boolean(topic.sourceWorkstream),
       topic: topic.topic,
     });
     items.push({
       kind: 'focus',
       title: topic.focused ? 'Remove from Focus' : 'Add to Focus',
       icon: topic.focused ? 'pinned' : 'pin',
-      enabled: Boolean(topic.topic) && Boolean(topic.sourceWorkstream),
+      enabled: topic.editable !== false && Boolean(topic.topic) && Boolean(topic.sourceWorkstream),
       topic: topic.topic,
     });
-    const targets = topic.moveTargets.filter((target) => target.id !== topic.sourceWorkstream);
+    const targets = topic.moveTargets.filter((target, index, all) =>
+      target.id && target.id !== topic.sourceWorkstream && all.findIndex(item => item.id === target.id) === index);
     items.push({
       kind: 'move',
       title: 'Move to...',
       icon: 'arrow-swap',
-      enabled: Boolean(topic.topic),
+      enabled: topic.editable !== false && Boolean(topic.topic),
+      topic: topic.topic,
+      targets,
+    });
+    items.push({
+      kind: 'copy',
+      title: 'Copy to...',
+      icon: 'copy',
+      enabled: topic.editable !== false && Boolean(topic.topic),
       topic: topic.topic,
       targets,
     });
@@ -87,9 +97,17 @@ export function activeContextMenuItems(
     title: action.title,
     icon: action.icon || 'arrow-swap',
     enabled: action.enabled !== false
+      && topic?.editable !== false
       && !(topic && !topic.sourceWorkstream && action.command === 'workingMemory.topic.removeFromWorkstream'),
     action,
   })));
+}
+
+export interface RowContextMenu {
+  x: number;
+  y: number;
+  workstream: string;
+  items: ActiveContextMenuItem[];
 }
 
 export function invokeActiveAction(

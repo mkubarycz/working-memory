@@ -26,7 +26,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       import Placement from '/src/renderer/documents/TopicPlacement.svelte';
       import TopicView from '/src/renderer/documents/TopicView.svelte';
       const state = $state({
-        phase: 'ready', applied: [], refreshes: 0, calls: 0, autoLoad: true, saved: true,
+        phase: 'ready', applied: [], refreshes: 0, calls: 0, autoLoad: true, saved: true, legacy: false,
+        parentLevel: 'high', workstreamLevel: 'low', parentRelationship: 'proposed', workstreamRelationship: 'proposed', workstreamTitle: 'WM 2.2',
         id: 'topic', version: 3, environment: 'first', editable: true,
         pause: true, releases: [], failSuggest: false, failApply: false, opened: [], responseVersion: null,
         fullView: false, draft: false, search: true, saves: [], parents: [], children: [], reports: [], status: 'open', shared: []
@@ -39,13 +40,19 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             sourceVersion: state.responseVersion ?? state.version, limited: false,
             suggestions: state.phase === 'ready' || state.phase === 'fallback' ? [{
               parent: state.phase === 'fallback' ? null : {id: 'parent', title: 'Recommended parent', resourceVersion: 5},
-              workstream: {id: 'ws', title: 'Recommended workstream', resourceVersion: 7},
+              workstream: {id: 'ws', title: state.workstreamTitle, resourceVersion: 7},
               similarity: 0.1, confidence: {level: 'medium', reason: 'Authored neighborhood support: 2 of 2 similar organized topics. Not a probability.'},
+              parentConfidence: state.legacy || state.phase === 'fallback' || state.parentRelationship === 'current' ? null : {level: state.parentLevel, reason: 'Parent supporting passage and document evidence; not a probability.'},
+              workstreamConfidence: state.legacy || state.workstreamRelationship === 'current' ? null : {level: state.workstreamLevel, reason: 'Weak workstream content evidence; independent of parent membership.'},
+              parentRelationship: state.legacy || state.phase === 'fallback' ? null : state.parentRelationship,
+              workstreamRelationship: state.legacy ? null : state.workstreamRelationship,
               excerpt: 'Matched authored content', evidence: 'parent-membership'
             }, {
               parent: {id: 'second', title: 'Lower-ranked parent', resourceVersion: 8},
               workstream: {id: 'second-ws', title: 'Lower-ranked workstream', resourceVersion: 9},
               similarity: 0.7, confidence: {level: 'medium', reason: 'Less similar'},
+              parentConfidence: {level: 'medium', reason: 'Moderate parent evidence'},
+              workstreamConfidence: {level: 'low', reason: 'Weak workstream evidence'},
               excerpt: 'Second excerpt', evidence: 'parent-membership'
             }] : [] };
           if (state.pause) {
@@ -153,6 +160,65 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('!!document.querySelector(".ws-chip .codicon-briefcase")'), true);
             assert.equal(await evaluate('document.querySelector("article details")'), null);
             assert.deepEqual(await evaluate('[...document.querySelectorAll(".relation-label")].map(label=>label.textContent.trim())'), ['Parent', 'Workstream']);
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['High', 'Low']);
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.title)'), [
+              'Parent supporting passage and document evidence; not a probability.', 'Weak workstream content evidence; independent of parent membership.'
+            ]);
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.getAttribute("aria-label"))'), [
+              'Parent confidence: High. Parent supporting passage and document evidence; not a probability.',
+              'Workstream confidence: Low. Weak workstream content evidence; independent of parent membership.'
+            ]);
+            const alignedConfidence = '(() => { const badges=[...document.querySelectorAll(".placement-confidence")]; return badges.length===2 && Math.abs(badges[0].getBoundingClientRect().left-badges[1].getBoundingClientRect().left)<=1 && Math.abs(badges[0].querySelector(".confidence-level").getBoundingClientRect().left-badges[1].querySelector(".confidence-level").getBoundingClientRect().left)<=1; })()';
+            assert.equal(await evaluate(alignedConfidence), true);
+            const confidenceArrows = '[...document.querySelectorAll(".placement-confidence")].map(b => { const icon=b.querySelector(".codicon"); if(!icon)return null; const r=icon.getBoundingClientRect(); return { codepoint:getComputedStyle(icon,"::before").content.codePointAt(1), visible:icon.checkVisibility() && r.width>0 && r.height>0 && document.fonts.check("16px codicon"), hidden:icon.getAttribute("aria-hidden") }; })';
+            const highLowArrows = [
+              {codepoint:0xeaa1,visible:true,hidden:'true'}, {codepoint:0xea9a,visible:true,hidden:'true'}
+            ];
+            assert.deepEqual(await evaluate(confidenceArrows), highLowArrows);
+            const assertAlignedArrows = async () => {
+              const bounds = await evaluate('[...document.querySelectorAll(".placement-confidence .codicon")].map(icon=>{const {left,right}=icon.getBoundingClientRect();return {left,right,center:(left+right)/2};})');
+              assert.equal(bounds.length, 2);
+              for (const edge of ['left', 'right', 'center']) assert.ok(Math.abs(bounds[0][edge]-bounds[1][edge])<=1, edge + ': ' + JSON.stringify(bounds));
+            };
+            await assertAlignedArrows();
+            const assertAlignedResources = async () => {
+              const bounds = await evaluate('[[".topic-link .codicon",".ws-chip .codicon"],[".topic-title",".ws-chip-title"]].map(selectors=>selectors.map(s=>document.querySelector(".topic-placement "+s).getBoundingClientRect().left))');
+              for (const [index, pair] of bounds.entries()) assert.ok(Math.abs(pair[0]-pair[1])<=1, (index===0 ? 'Resource icons: ' : 'Resource titles: ') + JSON.stringify(bounds));
+            };
+            await assertAlignedResources();
+            const confidenceWeights = '[...document.querySelectorAll(".confidence-level")].map(b=>Number(getComputedStyle(b).fontWeight))';
+            const [highWeight, lowWeight] = await evaluate(confidenceWeights);
+            assert.ok(highWeight>lowWeight);
+            const visibleConfidence = '[...document.querySelectorAll(".placement-confidence")].every(b => { const r=b.getBoundingClientRect(), row=b.closest(".placement-relation").getBoundingClientRect(); return b.checkVisibility() && r.width>0 && row.width>0 && row.height>0 && r.left>=row.left && r.right<=row.right; })';
+            const assertCurrentRelationships = async () => {
+              for (const width of [1100, 600]) {
+                window.setBounds({width});
+                await wait(width === 600 ? 'window.innerWidth < 720' : 'window.innerWidth >= 720');
+                await evaluate('window.__placementTest.workstreamRelationship = "current"; ' + button('Refresh') + '.click()');
+                await wait('document.querySelectorAll(".placement-confidence")[1]?.textContent.trim() === "Current"');
+                assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['High', 'Current']);
+                assert.deepEqual(await evaluate(confidenceArrows), [highLowArrows[0], null]);
+                assert.deepEqual(await evaluate(confidenceWeights), [highWeight, lowWeight]);
+                assert.equal(await evaluate('document.querySelectorAll(".placement-confidence")[1].getAttribute("aria-label")'), 'Workstream relationship: Current. This workstream relationship is already authored. It is not an uncertain recommendation.');
+                assert.equal(await evaluate(alignedConfidence), true);
+                assert.equal(await evaluate(visibleConfidence), true);
+                await assertAlignedResources();
+                await evaluate('window.__placementTest.workstreamRelationship = "proposed"; window.__placementTest.parentRelationship = "current"; window.__placementTest.workstreamLevel = "medium"; ' + button('Refresh') + '.click()');
+                await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "Current"');
+                assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Current', 'Medium']);
+                assert.deepEqual(await evaluate(confidenceArrows), [null, null]);
+                assert.deepEqual(await evaluate(confidenceWeights), [lowWeight, lowWeight]);
+                assert.equal(await evaluate('document.querySelector(".placement-confidence").getAttribute("aria-label").startsWith("Parent relationship: Current.")'), true);
+                assert.equal(await evaluate(alignedConfidence), true);
+                assert.equal(await evaluate(visibleConfidence), true);
+                await assertAlignedResources();
+                await evaluate('window.__placementTest.parentRelationship = "proposed"; window.__placementTest.workstreamLevel = "low"; ' + button('Refresh') + '.click()');
+                await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "High"');
+              }
+              window.setBounds({width: 1100});
+              await wait('window.innerWidth >= 720');
+            };
+            assert.equal(await evaluate(visibleConfidence), true);
             assert.equal(await evaluate('document.body.innerText.includes("Matched authored content")'), false);
             const iconOnlyActions = '(() => { const icons={"Refresh":"refresh","Apply":"check","Bug Report":"bug","Suggest parent / workstream":"type-hierarchy","Close placement suggestions":"close"}; return [...document.querySelectorAll(".placement-action-button,.popup-action-button")].every(button => { const icon=button.querySelector(".codicon"); return button.textContent.trim()==="" && button.title!=="" && icon?.classList.contains("codicon-"+icons[button.getAttribute("aria-label")]) && icon.getAttribute("aria-hidden")==="true" && button.getBoundingClientRect().width===30 && button.getBoundingClientRect().height===30 && getComputedStyle(icon,"::before").content!=="none"; }); })()';
             assert.deepEqual(await evaluate('[...document.querySelectorAll(".popup-actions button")].map(b=>b.getAttribute("aria-label"))'), ['Refresh', 'Apply', 'Bug Report']);
@@ -174,7 +240,11 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             await wait('document.querySelector(".topic-placement").innerText.includes("waiting")');
             assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
             await evaluate('window.__placementTest.phase = "empty"; ' + button('Refresh') + '.click()');
-            await wait('document.body.innerText.includes("No sufficiently similar")');
+            await wait('document.body.innerText.includes("No new placement justified by authored evidence")');
+            assert.equal(await evaluate('document.body.innerText.includes("No parent recommended")'), true);
+            assert.equal(await evaluate('document.querySelector(".topic-placement .topic-link")'), null);
+            assert.equal(await evaluate('document.querySelector(".topic-placement .placement-confidence")'), null);
+            assert.equal(await evaluate(button('Apply') + '.disabled'), true);
             await evaluate('window.__placementTest.failSuggest = true; ' + button('Refresh') + '.click()');
             await wait('document.querySelector("[role=alert]")?.innerText.includes("service unavailable")');
             await evaluate('window.__placementTest.failSuggest = false; window.__placementTest.phase = "ready"; ' + button('Refresh') + '.click()');
@@ -206,7 +276,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             await wait('window.__placementTest.reports.length === 1 && document.querySelector("dialog [role=status]")');
             assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Matched authored content")'));
             assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Authored neighborhood support: 2 of 2")'));
-            assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Similarity: 0.10")'));
+            assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Parent similarity: 0.10")'));
             assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Evidence: parent belongs to this workstream.")'));
             await evaluate('document.querySelector("dialog").dispatchEvent(new Event("cancel", {cancelable: true}))');
             await wait('!document.querySelector("dialog")');
@@ -218,10 +288,31 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('window.__placementTest.calls'), callsAfterApply);
             // Workstream-only fallback remains an explicit usable placement.
             await evaluate('window.__placementTest.phase = "fallback"; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("article")?.innerText.includes("No new parent")');
+            await wait('document.querySelector("article")?.innerText.includes("No parent recommended")');
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Low']);
+            assert.equal(await evaluate('document.querySelector(".topic-placement .topic-link")'), null);
+            assert.equal(await evaluate('document.querySelector(".placement-confidence").title'), 'Weak workstream content evidence; independent of parent membership.');
+            assert.equal(await evaluate('[...document.querySelectorAll(".placement-confidence")].some(b=>b.getAttribute("aria-label").startsWith("Parent confidence:"))'), false);
             await evaluate(button('Apply') + '.click()');
             await wait('window.__placementTest.refreshes === 2');
             assert.equal(await evaluate('window.__placementTest.applied.at(-1).parent'), null);
+            await evaluate('window.__placementTest.legacy = true; window.__placementTest.phase = "ready"; ' + button('Refresh') + '.click()');
+            await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "Unavailable"');
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Unavailable', 'Unavailable']);
+            assert.equal(await evaluate('document.querySelector(".placement-confidence").title.includes("Update the backend and refresh placement")'), true);
+            assert.deepEqual(await evaluate(confidenceArrows), [null, null]);
+            assert.deepEqual(await evaluate(confidenceWeights), [lowWeight, lowWeight]);
+            await evaluate('window.__placementTest.legacy = false; window.__placementTest.parentLevel = "medium"; window.__placementTest.workstreamTitle = "A much longer workstream title ".repeat(12); ' + button('Refresh') + '.click()');
+            await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "Medium"');
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Medium', 'Low']);
+            assert.equal(await evaluate('document.querySelector(".placement-confidence").getAttribute("aria-label").startsWith("Parent confidence: Medium.")'), true);
+            assert.equal(await evaluate(alignedConfidence), true);
+            await assertAlignedResources();
+            assert.deepEqual(await evaluate(confidenceArrows), [null, {codepoint:0xea9a,visible:true,hidden:'true'}]);
+            const [mediumWeight] = await evaluate(confidenceWeights);
+            assert.equal(mediumWeight, lowWeight);
+            assert.ok(highWeight>mediumWeight);
+            await evaluate('window.__placementTest.parentLevel = "high"');
             // A saved-source revision, environment or topic change invalidates pending responses.
             for (const change of ['version++', 'environment = "second"', 'id = "other-topic"']) {
               await evaluate('window.__placementTest.phase = "ready"; window.__placementTest.pause = true; ' + button('Refresh') + '.click()');
@@ -268,12 +359,21 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('document.querySelector(".topic-placement").parentElement.classList.contains("header-grid")'), true);
             assert.equal(await evaluate('document.querySelector(".family")'), null);
             assert.equal(await evaluate('Math.abs(document.querySelector(".attrs").getBoundingClientRect().width - document.querySelector(".topic-placement").getBoundingClientRect().width) <= 1'), true);
+            assert.equal(await evaluate(alignedConfidence), true);
+            await assertAlignedArrows();
+            await assertAlignedResources();
             assert.equal(await evaluate('(()=>{const section=document.querySelector(".topic-placement");return Math.abs(document.querySelector(".popup-actions").getBoundingClientRect().right - (section.getBoundingClientRect().right - parseFloat(getComputedStyle(section).paddingRight))) <= 1;})()'), true);
             window.setBounds({width: 600});
             await wait('window.innerWidth < 720');
             assert.equal(await evaluate('document.querySelector(".topic-placement").getBoundingClientRect().top >= document.querySelector(".attrs").getBoundingClientRect().bottom'), true);
+            assert.equal(await evaluate(visibleConfidence), true);
+            assert.equal(await evaluate(alignedConfidence), true);
+            assert.deepEqual(await evaluate(confidenceArrows), highLowArrows);
+            await assertAlignedArrows();
+            await assertAlignedResources();
             window.setBounds({width: 1100});
             await wait('window.innerWidth >= 720');
+            await assertCurrentRelationships();
             await evaluate(button('Bug Report') + '.click()');
             await wait('document.querySelector("dialog:modal .supporting-evidence")');
             assert.equal(await evaluate('document.querySelector("dialog:modal .warning").innerText.includes("no local-network fallback")'), true);
@@ -307,10 +407,16 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('document.querySelectorAll(".topic-placement").length'), 1);
             assert.equal(await evaluate('window.__placementTest.calls'), beforeFamily + 1);
             assert.equal(await evaluate(button('Apply') + '.disabled'), true);
+            await assertAlignedResources();
             window.setBounds({width: 600});
             await wait('window.innerWidth < 720');
             assert.equal(await evaluate('getComputedStyle(document.querySelector(".placement-dialog")).backgroundColor === getComputedStyle(document.querySelector(".placement-dialog .topic-placement")).backgroundColor'), true);
             assert.equal(await evaluate('document.querySelector(".placement-dialog").getBoundingClientRect().width <= window.innerWidth'), true);
+            assert.equal(await evaluate(visibleConfidence), true);
+            assert.equal(await evaluate(alignedConfidence), true);
+            assert.deepEqual(await evaluate(confidenceArrows), highLowArrows);
+            await assertAlignedArrows();
+            await assertAlignedResources();
             window.setBounds({width: 1100});
             await wait('window.innerWidth >= 720');
             await evaluate(button('Bug Report') + '.click()');
@@ -348,6 +454,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('document.body.innerText.includes("Stored source")'), true);
             await evaluate(button('Suggest parent / workstream') + '.click()');
             await wait('document.querySelector(".placement-dialog article")');
+            await assertCurrentRelationships();
             await evaluate('window.__placementTest.parents=[]');
             await wait('!document.querySelector(".placement-dialog") && document.querySelector(".topic-placement")');
             await evaluate('window.__placementTest.parents=[{id:"existing",title:"Existing parent",agentMessageCount:0}]');

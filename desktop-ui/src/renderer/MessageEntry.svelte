@@ -18,6 +18,7 @@
     onFocus: (run: ChatRun) => void;
     onRetry: (run: ChatRun) => void;
     onReportBug: (run: ChatRun) => void;
+    onRecover?: (run: ChatRun, action: 'save' | 'interrupt') => Promise<void>;
     runBlocked: (run: ChatRun) => boolean;
     onInspect: (tool: ChatToolRow) => void;
     onOpen: (target: ChatTarget) => void;
@@ -48,8 +49,19 @@
     row, expanded = $bindable(true), latest = false, showScope = true, showInLog = false,
     attachRunIds = false, humanName, documents = [], unreadResponses, onViewed, onFocus, onRetry, onReportBug, runBlocked,
     onInspect, onOpen, attachmentUrl, attachmentBaseUrl = '', assistantFallback, onResolve,
-    onSetAgentMessageStatus, onRecordDecision, onSnooze,
+    onSetAgentMessageStatus, onRecordDecision, onSnooze, onRecover,
   }: MessageEntryProps = $props();
+
+  let recovering = $state(false);
+  let recoveryError = $state('');
+  async function recover(action: 'save' | 'interrupt'): Promise<void> {
+    if (!run || !onRecover || recovering) return;
+    recovering = true;
+    recoveryError = '';
+    try { await onRecover(run, action); }
+    catch (error) { recoveryError = error instanceof Error ? error.message : String(error); }
+    finally { recovering = false; }
+  }
 
   const run = $derived(row.kind === 'run' ? row.run : undefined);
   const message = $derived(row.kind === 'agent-message' ? row.message : undefined);
@@ -145,7 +157,18 @@
         </section>
         <div class="run-actions">
           <button class="report-bug-link" onclick={() => onReportBug(run)}>Bug Report</button>
+          {#if onRecover && run.journalId && run.persistenceError}
+            <button disabled={recovering} onclick={() => void recover('save')}>
+              {recovering ? 'Saving status...' : 'Retry saving status'}
+            </button>
+          {:else if onRecover && run.journalId && (run.status === 'running' || run.status === 'awaiting_confirmation' && !run.pendingConfirmation)}
+            <button disabled={recovering} onclick={() => void recover('interrupt')}>
+              {recovering ? 'Checking recovery...' : 'Mark interrupted...'}
+            </button>
+          {/if}
         </div>
+        {#if run.persistenceError}<p role="alert">{run.persistenceError}</p>{/if}
+        {#if recoveryError}<p role="alert">{recoveryError}</p>{/if}
         {#if isRetryableRun(run)}
           <div class="run-actions">
             <button class="retry-button" disabled={runBlocked(run)} onclick={() => onRetry(run)}>Retry</button>
