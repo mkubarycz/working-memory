@@ -194,7 +194,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1400, height: 900, enableLargerThanScreen: true,
-            webPreferences: { backgroundThrottling: false, ...(${catalogMode !== null || alertContext} ? {offscreen:true} : {}) } });
+            webPreferences: { backgroundThrottling: false, offscreen: true } });
           window.webContents.on('console-message', event => console.error(event.message));
           const evaluate = code => window.webContents.executeJavaScript(code);
           const delay = ms => new Promise(resolve => setTimeout(resolve, ms));

@@ -291,7 +291,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           const closing = await sampleToggle();
           const animationMetrics = [opening, closing].map(samples => ({
             start:samples[0].height, end:samples.at(-1).height, max:Math.max(...samples.map(sample => sample.height)),
-            maxStep:Math.max(...samples.slice(1).map((sample,index) => Math.abs(sample.height-samples[index].height))),
+            // Normalize dropped rAF intervals on loaded CI to a nominal 60 Hz frame.
+            maxStep:Math.max(...samples.slice(1).map((sample,index) => Math.abs(sample.height-samples[index].height)
+              * Math.min(1, (1000 / 60) / Math.max(1, sample.time-samples[index].time)))),
             samples:samples.length,
           }));
           console.log('alert animation metrics: ' + JSON.stringify(animationMetrics));

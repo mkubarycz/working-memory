@@ -34,6 +34,23 @@ function summary(overrides: Partial<CommandJournalSummary> = {}): CommandJournal
 
 describe('chat history presentation', () => {
   it.each([mergeHistoryRuns, refreshLatestRuns, mergeScopedHistory])(
+    'hydrates equal-version journal metadata after a live terminal result',
+    merge => {
+      const live = createLiveRun('local-result', 'Show roadmap', { kind: 'Workstream', id: 'roadmap-id' }, 10);
+      const completed = reconcileLiveRun([live], live.key, {
+        journalId: 'journal-1', resourceVersion: 4, status: 'succeeded', message: 'Here it is.', mutated: false,
+      });
+      expect(completed[0].tools).toEqual([]);
+      const persisted = summary({ resourceVersion: 4, completedAt: 30 });
+      const [hydrated] = merge(completed, [persisted]);
+      expect(hydrated.completedAt).toBe(30);
+      expect(hydrated.entityRefs).toEqual(persisted.entityRefs);
+      expect(hydrated.tools).toHaveLength(1);
+      expect(hydrated.tools[0].toolName).toBe('ws-topic-read');
+      expect(hydrated.status).toBe('succeeded');
+    },
+  );
+  it.each([mergeHistoryRuns, refreshLatestRuns, mergeScopedHistory])(
     'does not resurrect a locally terminal request through a stale history entry',
     merge => {
       const persisted = summary({ status: 'running', completion: undefined, resourceVersion: 20 });

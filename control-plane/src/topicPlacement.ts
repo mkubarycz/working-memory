@@ -40,10 +40,11 @@ function hasBacklogMembership(store: Store, topic: DocumentEnvelope): boolean {
 const placementBoilerplate = new Set(('a an and are as at be been being bug bugs by can criteria description do does '
   + 'expected actual behavior behaviour for from in is it its issue issues new not of on or report reports reproduce '
   + 'reproduction result results search should steps summary task that the this title to topic using was were with acceptance').split(' '));
-function hasPlacementContent(text: string): boolean {
+function placementContentWords(text: string): string[] {
   return (text.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [])
-    .some(term => /\p{L}/u.test(term) ? !placementBoilerplate.has(term) : term.length >= 3);
+    .filter(term => /\p{L}/u.test(term) ? !placementBoilerplate.has(term) : term.length >= 3);
 }
+const hasPlacementContent = (text: string) => placementContentWords(text).length > 0;
 
 export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boolean): TopicPlacement {
   const input = topicPlacementInputSchema.parse(raw);
@@ -132,12 +133,19 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
     }
     const semantic = matchConfidence(passageScore, document.similarity, false, document.limited);
     const meaningfulTerms = literal?.terms.filter(hasPlacementContent);
-    if (literal && meaningfulTerms?.length) excerpt = literal.excerpt;
+    const sharedWords = new Set(meaningfulTerms?.flatMap(placementContentWords));
+    const exactReference = meaningfulTerms?.some(term => !/\s/u.test(term) && /\p{N}/u.test(term));
+    const corroboratedLiteral = exactReference || sharedWords.size >= 2;
+    if (literal && corroboratedLiteral) excerpt = literal.excerpt;
     const confidence: MatchConfidence = !sourceHasContent || !hasPlacementContent(`${document.title}\n${excerpt}`)
       ? { level: 'low', reason: 'Only generic placement/template content is available; it does not establish relevant placement evidence.' }
-      : meaningfulTerms?.length ? lexicalConfidence({ terms: meaningfulTerms, excerpt })
+      : meaningfulTerms && corroboratedLiteral ? lexicalConfidence({ terms: meaningfulTerms, excerpt })
       : literal ? { level: semantic.level,
-        reason: `${lexicalConfidence(literal).reason} Only generic placement/template terms matched; they do not raise confidence. ${semantic.reason}` }
+        reason: `${lexicalConfidence(literal).reason} `
+          + (meaningfulTerms?.length
+            ? 'Lexical placement evidence requires corroboration: one ordinary shared word cannot establish High confidence. '
+            : 'Only generic placement/template terms matched; they do not raise confidence. ')
+          + semantic.reason }
       : semantic;
     return { excerpt, confidence };
   };

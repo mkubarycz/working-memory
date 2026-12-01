@@ -278,6 +278,61 @@ describe('topic placement production MCP/client entry points', () => {
     } finally { await client.dispose(); await server.close(); }
   });
 
+  describe.each(['parent', 'workstream'] as const)('isolated-word %s evidence', relation => {
+    it.each([
+      ['despite', 0.573333742, 'medium'],
+      ['although', 0.573333742, 'medium'],
+      ['renderer renderer', 0.573333742, 'medium'],
+      ['otherwise', 0.4, 'low'],
+      ['despite', 0.8, 'high'],
+    ] as const)('requires corroboration for %s at cosine %s', async (shared, cosine, level) => {
+      const { server, client } = await setup();
+      try {
+        const ws = store.createDocument({ kind: 'Workstream', spec: { title: relation === 'parent' ? 'Helios' : `Quartz ${shared}` } });
+        const parent = relation === 'parent' ? store.createDocument({ kind: 'Topic', spec: {
+          title: `Quartz ${shared}`, workstreams: [ws.metadata.id],
+        } }) : null;
+        const source = store.createDocument({ kind: 'Topic', spec: {
+          title: `Nimbus ${shared}`, workstreams: parent ? [ws.metadata.id] : [],
+        } });
+        store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+        indexSimilarities(new Map([[source.metadata.id, 1], [(parent ?? ws).metadata.id, cosine]]));
+        const before = store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all();
+        const response = await client.callTool('wm-topic-suggest-placement', { id: source.metadata.id, limit: 1 });
+        if (!response.ok) throw new Error(response.error);
+        const result = topicPlacementSchema.parse(response.result);
+        expect(result).toMatchObject({ state: 'ready', suggestions: [{
+          similarity: expect.closeTo(cosine), confidence: { level },
+          parent: parent ? { id: parent.metadata.id } : null,
+          parentConfidence: parent ? { level } : null,
+          workstreamRelationship: parent ? 'current' : 'proposed',
+          workstreamConfidence: parent ? null : { level },
+        }] });
+        if (level !== 'high') expect(result.suggestions[0].confidence.reason).toContain('requires corroboration');
+        expect(store.db.prepare('SELECT id, spec, resource_version FROM resources ORDER BY id').all()).toEqual(before);
+      } finally { await client.dispose(); await server.close(); }
+    });
+  });
+
+  it.each(['INC-2048', '20261510592741803614', 'renderer.ts', 'cursor selection'])(
+    'retains corroborated literal evidence %s even with negative cosine', async shared => {
+      const { server, client } = await setup();
+      try {
+        const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Helios' } });
+        const parent = store.createDocument({ kind: 'Topic', spec: { title: `Quartz ${shared}`, workstreams: [ws.metadata.id] } });
+        const source = store.createDocument({ kind: 'Topic', spec: { title: `Nimbus ${shared}`, workstreams: [ws.metadata.id] } });
+        store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+        indexSimilarities(new Map([[source.metadata.id, 1], [parent.metadata.id, -0.05]]));
+        const result = await client.topicSuggestPlacement(source.metadata.id);
+        expect(result.suggestions[0]).toMatchObject({
+          parent: { id: parent.metadata.id }, parentConfidence: { level: 'high' },
+          workstreamRelationship: 'current', workstreamConfidence: null,
+          confidence: { level: 'high', reason: expect.stringContaining('Verified lexical evidence') },
+          similarity: expect.closeTo(-0.05), excerpt: expect.stringContaining(shared),
+        });
+      } finally { await client.dispose(); await server.close(); }
+    });
+
   it('retains a meaningful exact-reference parent but does not copy its High confidence to a sparse new workstream or the joint decision', async () => {
     const { server, client } = await setup();
     try {
