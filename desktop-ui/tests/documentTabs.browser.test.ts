@@ -190,12 +190,16 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { once } = require('node:events');
         const { toResourceDocumentViewModel } = require(${JSON.stringify(resolver)});
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+        app.on('window-all-closed', () => {});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1400, height: 900, enableLargerThanScreen: true,
             webPreferences: { backgroundThrottling: false, offscreen: true } });
           window.webContents.on('console-message', event => console.error(event.message));
+          const contents = window.webContents;
+          try {
           const evaluate = code => window.webContents.executeJavaScript(code);
           const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
           async function wait(code) {
@@ -426,7 +430,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await assertExpanded('specific-alert');
             assert.equal(await evaluate('[...document.querySelectorAll(".document-tab-label")].filter(tab=>tab.textContent.startsWith("Z first")).length'),1);
             console.log('tabs-browser: Workstream first Topic context, specific visible alert reveal, tab reuse, fallback, action isolation, stale navigation and Backlog navigation passed');
-            window.destroy();app.exit(0);return;
+            return;
           }
           if (${catalogMode !== null}) {
             await wait('innerWidth===1400 && innerHeight===900');
@@ -499,7 +503,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             assert.equal(await evaluate('window.__tabsTest.operations.filter(op=>op.action=== '+JSON.stringify(mode==='flows'?'flow-create':'runner-create')+').length'),1);
             assert.deepEqual(await evaluate('window.__tabsTest.platform.connections'),before.connections);
             console.log('tabs-browser: '+mode+' Add waits for initial snapshot, preserves failure, recovers and selects the new native editor');
-            window.destroy();app.exit(0);return;
+            return;
           }
           assert.equal(await selected(), 'second');
           assert.equal(await evaluate('document.querySelector(".document-tab-select").draggable'), true);
@@ -1056,13 +1060,23 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           assert.equal(await evaluate('window.__tabsTest.platform.runners.length'),1);
           assert.equal(await evaluate('window.__tabsTest.platform.connections.length'),2);
           console.log('tabs-browser: top-header icon-only Flow deletion preserves cancellation/refusal, closes the tab and refreshes the catalog');
-          window.destroy();
-          app.exit(0);
-        }).catch(error => { console.error(error); app.exit(1); });
+          } finally {
+            // Keep the native view alive until WebContents closes; destroy()+exit()
+            // can collect it mid-destruction (electron/electron#50688).
+            const closed = once(window, 'closed');
+            const destroyed = once(contents, 'destroyed');
+            window.close();
+            await Promise.all([closed, destroyed]);
+            assert.equal(contents.isDestroyed(), true);
+            assert.equal(window.isDestroyed(), true);
+            console.log('tabs-browser: native window and WebContents closed before exit');
+          }
+        }).then(() => app.exit(0)).catch(error => { console.error(error); app.exit(1); });
       `);
       const { stdout, stderr } = await promisify(execFile)(executable, [script], {
         timeout: 60_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
+      expect(stdout, stderr).toContain('tabs-browser: native window and WebContents closed before exit');
       if (alertContext) {
         expect(stdout, stderr).toContain('tabs-browser: Workstream first Topic context, specific visible alert reveal, tab reuse, fallback, action isolation, stale navigation and Backlog navigation passed');
         return;

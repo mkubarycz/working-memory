@@ -430,7 +430,7 @@ describe('desktop tree icon contract', () => {
     expect(documentHost).toContain('ContainerAppDetail');
     expect(documentHost).toContain("activeDocument?.kind === 'container-app'");
     expect(app).toContain('onclick={() => closeDocument(key)}');
-    expect(app).toContain('openDocumentTab(documentTabsState(), document)');
+    expect(app).toContain('openDocumentTab(documentTabsState(), document, preview)');
     expect(app).toContain('oncontextmenu={(event) => void openDocumentTabMenu(event, key)}');
     expect(app).toContain('<span>Close Others</span>');
     expect(app).toContain('<span>Close to the Right</span>');
@@ -465,8 +465,13 @@ describe('desktop tree icon contract', () => {
     expect(functionBody('createTopic')).toContain('await createTopicFromDraft(draft, window.workingMemory)');
     expect(functionBody('createTopic').indexOf('promoteDocument(draftKey)'))
       .toBeLessThan(functionBody('createTopic').indexOf('await createTopicFromDraft'));
-    for (const name of ['selectDocument', 'openResource', 'refreshOpenDocument', 'handleConversationScroll']) {
+    for (const name of ['selectDocument', 'refreshOpenDocument', 'handleConversationScroll']) {
       expect(functionBody(name)).not.toContain('promoteDocument(');
+    }
+    const resourceOpen = functionBody('openResource');
+    expect(resourceOpen).toContain('preview = true');
+    for (const promotion of resourceOpen.split('\n').filter(line => line.includes('promoteDocument('))) {
+      expect(promotion).toContain('if (!preview)');
     }
     expect(functionBody('openResource')).toContain('if (!isCurrent() || generation !== environmentGeneration) return;');
     expect(functionBody('openResource').indexOf('if (!isCurrent()'))
