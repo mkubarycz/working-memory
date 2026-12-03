@@ -21,6 +21,15 @@ const md = new MarkdownIt({
 
 export const unescapeMarkdown = md.utils.unescapeAll;
 
+/** Reuse the safe parser for a bounded text preview, without resolving attachments. */
+export function markdownPreviewText(source: string): string {
+  const text = (tokens: ReturnType<typeof md.parse>): string => tokens.map(token => token.children
+    ? text(token.children)
+    : ['text', 'code_inline', 'code_block', 'fence', 'image'].includes(token.type) ? token.content
+      : token.type === 'softbreak' || token.type === 'hardbreak' || token.block ? ' ' : '').join('');
+  return text(md.parse(source.slice(0, 4000), {})).replace(/\s+/g, ' ').trim().slice(0, 300);
+}
+
 const defaultImageRenderer = md.renderer.rules.image;
 
 export function imageOpenButton(source: string): string {

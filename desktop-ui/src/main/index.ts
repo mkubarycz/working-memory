@@ -1070,6 +1070,13 @@ function registerIpc(): void {
     if (typeof id !== 'string' || !id || id.length > 256) throw new Error('Choose a saved topic.');
     return embeddings().placement(id);
   });
+  ipcMain.handle('topic:refresh-placement-card', (event, id: unknown, version: unknown, choice?: import('../../../control-plane/src/agentMessageCardContract').PlacementCardChoice) => {
+    assertHostTaskSender(event, mainWindow, rendererUrl);
+    if (typeof id !== 'string' || !id || id.length > 256 || !Number.isSafeInteger(version) || Number(version) < 0) {
+      throw new Error('Choose a saved Topic and its current version.');
+    }
+    return embeddings().refreshPlacementCard(id, Number(version), choice);
+  });
   ipcMain.handle('topic:apply-placement', (event, input: import('../../../control-plane/src/topicPlacementContract').TopicPlacementApply) => {
     assertHostTaskSender(event, mainWindow, rendererUrl);
     return embeddings().applyPlacement(input);

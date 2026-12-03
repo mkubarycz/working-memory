@@ -157,8 +157,12 @@ export async function loadWorkstreamViewModel(
     topicIds: topics.map(topic => topic.id),
     workstreamIds: [workstream.id],
   }, now);
+  const topicReference = (topic: TopicMetadata): AgentMessageTopicReference => ({
+    id: topic.id, title: topic.title, topicType: topic.topicType,
+    icon: typeMap.get(topic.topicType)?.icon ?? null,
+  });
   const topicReferences = new Map<string, AgentMessageTopicReference>(
-    topics.map(topic => [topic.id, { id: topic.id, title: topic.title }]),
+    topics.map(topic => [topic.id, topicReference(topic)]),
   );
   const additionalIds = [...new Set(scopedMessages.flatMap(agentMessageTopicIds))]
     .filter(topicId => !topicReferences.has(topicId));
@@ -168,7 +172,7 @@ export async function loadWorkstreamViewModel(
       try {
         const [topic] = await client.topicRead({ id: topicId, metadataOnly: true });
         topicReferences.set(topicId, topic
-          ? { id: topicId, title: topic.title }
+          ? topicReference(topic)
           : { id: topicId, title: null, unavailableReason: 'Topic is missing or not readable.' });
       } catch (error) {
         // The client runtime imports Node transports; keep this shared read model browser-safe.

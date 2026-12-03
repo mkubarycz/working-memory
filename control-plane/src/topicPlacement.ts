@@ -321,7 +321,7 @@ export function suggestTopicPlacement(store: Store, raw: unknown, enabled: boole
   return { ...result, state: 'ready', suggestions: selected };
 }
 
-export function applyTopicPlacement(store: Store, raw: unknown): DocumentEnvelope {
+export function prepareTopicPlacement(store: Store, raw: unknown) {
   const input = topicPlacementApplySchema.parse(raw);
   const topic = store.getDocument({ id: input.id, kind: 'Topic' });
   if (!topic) throw new Error('That topic is no longer available.');
@@ -344,6 +344,11 @@ export function applyTopicPlacement(store: Store, raw: unknown): DocumentEnvelop
   const workstreams = stringArray(topic.spec.workstreams);
   if (!workstreams.includes(workstream.metadata.id)) workstreams.push(workstream.metadata.id);
   const spec = validateSpec('Topic', { ...topic.spec, parents, workstreams });
+  return { input, topic, spec };
+}
+
+export function applyTopicPlacement(store: Store, raw: unknown): DocumentEnvelope {
+  const { input, topic, spec } = prepareTopicPlacement(store, raw);
   if (JSON.stringify(spec) === JSON.stringify(topic.spec)) return topic;
   return store.updateDocument({ id: input.id, expectedResourceVersion: input.expectedResourceVersion, spec });
 }

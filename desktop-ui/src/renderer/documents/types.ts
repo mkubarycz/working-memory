@@ -108,9 +108,11 @@ export interface AgentMessageVM {
   title: string;
   description: string;
   recommendedAction: string;
-  /** Acknowledgement and resolution do not authorize a tool or topic change. */
-  status: 'open' | 'acknowledged' | 'resolved';
+  /** Closing a message never authorizes a tool or Topic change. */
+  status: 'open' | 'resolved';
   category: 'request' | 'approval' | 'error' | 'completion' | 'reminder';
+  card?: import('../../../../control-plane/src/agentMessageCardContract').AgentMessageCard;
+  resourceVersion?: number;
   dueAt?: number;
   severity: 'info' | 'warning' | 'error';
   attention: boolean;

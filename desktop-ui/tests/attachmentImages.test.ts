@@ -1,4 +1,5 @@
 import { markdown } from '@codemirror/lang-markdown';
+import { Table } from '@lezer/markdown';
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { describe, expect, it, vi } from 'vitest';
@@ -84,6 +85,17 @@ describe('hybrid Markdown images', () => {
     });
 
     expect(ranges).toEqual([[0, source.length]]);
+  });
+
+  it('leaves table images to the table preview rather than adding overlapping block widgets', () => {
+    const source = '| Image | Note |\n| --- | --- |\n| ![screen](wm-attachment:643b0c71-938c-4339-810c-15df424a19cf) | Ready |';
+    const images = attachmentImagePreview('http://127.0.0.1:7717');
+    const state = EditorState.create({
+      doc: source,
+      extensions: [markdown({ extensions: [Table] }), livePreviewActivated, images],
+    });
+    expect(state.field(images).size).toBe(0);
+    expect(state.doc.toString()).toBe(source);
   });
 
   it('remeasures the editor after an image finishes loading', () => {

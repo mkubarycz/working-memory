@@ -16,6 +16,12 @@ export interface NewWorkstreamTransferDraft extends TopicDragSource {
   move: boolean;
 }
 
+export function newWorkstreamTitleForTopic(title: string): string {
+  const suffix = ' Workstream';
+  const prefix = title.slice(0, 120 - suffix.length).replace(/[\uD800-\uDBFF]$/, '');
+  return prefix + suffix;
+}
+
 export async function transferTopicToNewWorkstream(
   draft: NewWorkstreamTransferDraft,
   api: Pick<DesktopApi, 'createWorkstream'>,

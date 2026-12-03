@@ -119,16 +119,16 @@ describe('alertBubbleForTopic', () => {
   });
 
   describe('canonical message history is independent of legacy Alert display windows', () => {
-    test('retains acknowledged and resolved history indefinitely and preserves epoch seconds', () => {
+    test('retains closed history indefinitely and preserves epoch seconds', () => {
       const message: AgentMessage = {
         agent_id: 'agent-1', agent_name: 'Review Agent',
         ...alert({ updated_at: 10, created_at: 1 }),
         status: 'resolved', category: 'approval', severity: 'info', attention: false, relations: [],
       };
       const history = buildAgentMessageVMs([
-        message, { ...message, id: 'acknowledged', status: 'acknowledged' },
+        message, { ...message, id: 'newer-closed', status: 'resolved', updated_at: 20 },
       ], ['t1'], NOW);
-      expect(history.map((item) => item.id)).toEqual(['acknowledged', 'a1']);
+      expect(history.map((item) => item.id)).toEqual(['newer-closed', 'a1']);
       expect(history[1]).toMatchObject({ createdAt: 1, updatedAt: 10, status: 'resolved', dimmed: true });
     });
   });

@@ -1,549 +1,319 @@
-import { expect, it } from 'vitest';
+import { it } from 'vitest';
 import { createServer } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { tmpdir } from 'node:os';
 
-it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'expands alert cards in place while preserving deadlines, statuses, approval decisions and Snooze',
-  async () => {
+const scenarios = [
+  { id: 'transport', name: 'keeps magnification and native wheel, drag and keyboard transport smooth through interrupted gestures' },
+  { id: 'inline', name: 'expands first, middle and last cards inline through repeated Right navigation and responsive resizing' },
+  { id: 'structure', name: 'preserves expansion, focus and selectable authored content through removal and reorder' },
+  { id: 'actions', name: 'keeps grouped selection, Snooze, decisions, closed history and reduced-motion navigation accessible' },
+] as const;
+type NativeScenario = typeof scenarios[number]['id'];
+
+async function runNativeScenario(scenario: NativeScenario): Promise<void> {
     const executable: unknown = createRequire(import.meta.url)('electron');
-    if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
-    const directory = await mkdtemp(join(tmpdir(), 'working-memory-reminders-browser-'));
-    const fixture = `
-      <script>
-        import RecentMessages from '/src/renderer/RecentMessages.svelte';
-        import AgentMessageCallouts from '/src/renderer/documents/AgentMessageCallouts.svelte';
-        import '/src/renderer/style.css';
-        const initialMessage = {
-          id: 'reminder-1', agentId: 'agent-1', agentName: 'Reminder Agent',
-          title: 'Review X, Y, Z: the full alert title remains readable when expanded instead of being clipped to a compact preview',
-          description: '**Authored reminder**\\n\\nRead the entire alert in this card, without a second box below the carousel. [Topic](working-memory://open/topic/fixture-topic) and [documentation](https://example.com/docs) stay usable.\\n\\n![Fixture attachment](wm-attachment:11111111-1111-1111-1111-111111111111)',
-          recommendedAction: 'Review X, Y, Z.\\n\\n**Check the details**, then decide whether to acknowledge or resolve this alert.',
-          category: 'reminder', severity: 'info', status: 'open', attention: false,
-          dueAt: Math.floor(Date.now() / 1000) + 2, createdAt: 1, updatedAt: 1, topics: ['selected'], relations: [],
-        };
-        let message = $state(initialMessage);
-        const ordinary = { ...initialMessage, id: 'ordinary-1', category: 'completion',
-          dueAt: undefined, agentName: 'Other Agent', title: 'Ordinary history', createdAt: 2 };
-        const extraMessages = ['completion', 'approval', 'error', 'request'].map(category => ({
-          ...initialMessage, id: 'message-' + category, title: 'Message ' + category,
-          category, description: 'Details for ' + category, dueAt: undefined,
-          attention: category === 'error', severity: category === 'error' ? 'error' : 'info',
-          createdAt: Math.floor(Date.now() / 1000) - 180,
-        }));
-        let moreMessages = $state(extraMessages);
-        let otherScope = $state(false);
-        const conversation = { key: 'conversation-1', journalId: 'conversation-1',
-          status: 'succeeded', startedAt: Date.now(), userText: 'Conversation history',
-          assistantText: 'Still visible', scope: {kind: 'Topic', id: 'selected'},
-          entityRefs: [], attachments: [], tools: [] };
-        const testState = window.__reminderTest = { calls: [], statusCalls: [], links: [], fail: false };
-        testState.setDeadline = dueAt => { message = { ...message, dueAt }; };
-        testState.clearDecision = () => { moreMessages = moreMessages.map(value => ({ ...value, decision: undefined })); };
-        testState.removeMessage = id => { moreMessages = moreMessages.filter(value => value.id !== id); };
-        testState.restoreMessages = () => { moreMessages = extraMessages; };
-        testState.showOtherScope = () => { otherScope = true; };
-        testState.setLongText = enabled => { message = { ...message,
-          title: enabled ? initialMessage.title.repeat(4) : initialMessage.title,
-          description: enabled ? initialMessage.description + '\\n\\n' +
-            Array.from({length: 12}, (_, index) => 'Long paragraph ' + index + ': ' +
-              'Full text must wrap naturally and remain selectable in a narrow document. '.repeat(5)).join('\\n\\n') +
-            '\\n\\nEnd of the complete alert.' : initialMessage.description,
-        }; };
-        testState.setLongParagraph = () => { message = { ...message,
-          description: 'One long paragraph must expand naturally without a blank overshoot or a sudden height jump. '.repeat(45),
-        }; };
-        const noop = () => {};
-        async function snooze(id, dueAt) {
-          testState.calls.push({ id, dueAt });
-          if (testState.hold) await new Promise(resolve => { testState.release = resolve; });
-          if (testState.fail) throw new Error('Snooze failed');
-          message = { ...message, dueAt, status: 'open', attention: false };
-        }
-        function setStatus(id, status) {
-          testState.statusCalls.push({id, status});
-          if (id === message.id) message = { ...message, status, attention: false };
-          else moreMessages = moreMessages.map(value => value.id === id ? { ...value, status, attention: false } : value);
-        }
-        async function recordDecision(id, outcome, decidedBy) {
-          moreMessages = moreMessages.map(value => value.id === id
-            ? { ...value, decision: {outcome, decided_by: decidedBy} } : value);
-        }
-      </script>
-      <svelte:document onclick={event => {
-        const link = event.target.closest('a');
-        if (link) { event.preventDefault(); testState.links.push(link.href); }
-      }} />
-      <div class="document-reminders">
-        <AgentMessageCallouts agentMessages={[message, ...moreMessages]} onSetAgentMessageStatus={setStatus}
-          onRecordDecision={recordDecision} onSnooze={snooze} attachmentBaseUrl={window.location.origin + '/selected-environment'} />
-      </div>
-      {#if otherScope}
-        <AgentMessageCallouts agentMessages={[message]} onSetAgentMessageStatus={setStatus} />
+    if (typeof executable !== 'string') throw new Error('Electron is unavailable.');
+    const directory = await mkdtemp(join(tmpdir(), 'working-memory-card-actions-'));
+    const fixture = `<script>
+      import AgentMessageCallouts from '/src/renderer/documents/AgentMessageCallouts.svelte';
+      import AgentMessageCard from '/src/renderer/documents/AgentMessageCard.svelte';
+      import '/src/renderer/style.css';
+      document.addEventListener('emblaInit',event=>{
+        window.__transportMoving=false;
+        event.detail.on('scroll',()=>{window.__transportMoving=true;});
+        for(const name of ['settle','reInit'])event.detail.on(name,()=>{window.__transportMoving=false;});
+      },true);
+      const state=$state({
+        message:{id:'reminder',agentId:'agent',agentName:'Reminder Agent',title:'Review X, Y, Z',
+          description:'**Authored reminder** with [documentation](https://example.com).',recommendedAction:'Review the evidence.',
+          category:'reminder',dueAt:Math.floor(Date.now()/1000)+2,status:'open',severity:'info',attention:false,
+          topics:['topic'],relations:[],createdAt:1,updatedAt:1},
+        approval:{id:'approval',agentId:'agent',agentName:'Review Agent',title:'Record a communication decision',
+          description:'An approval is not execution authority.',recommendedAction:'Review',category:'approval',status:'open',
+          severity:'info',attention:false,topics:['topic'],relations:[],createdAt:1,updatedAt:1},
+        extras:Array.from({length:5},(_,i)=>({id:'extra-'+i,agentId:'agent',agentName:'Other Agent',
+          title:'Ordinary message '+i,description:'Useful ordinary preview '+i,recommendedAction:'',category:'completion',
+          status:'open',severity:'info',attention:false,topics:['topic'],relations:[],createdAt:1,updatedAt:1})),
+        snoozes:[],statuses:[],decisions:[],fail:false,hold:false,release:null
+      });window.__actions=state;
+      const status=(id,value)=>{state.statuses.push({id,status:value});(id==='reminder'?state.message:state.approval).status=value;};
+      async function snooze(id,dueAt){
+        state.snoozes.push({id,dueAt});if(state.hold)await new Promise(r=>state.release=r);
+        if(state.fail)throw new Error('Snooze failed');state.message.dueAt=dueAt;state.message.status='open';
+      }
+      async function decide(id,outcome,decidedBy){
+        state.decisions.push({id,outcome,decidedBy});state.approval.decision={outcome,decided_by:decidedBy,reason:'Communication only'};
+      }
+    </script>
+    <main>
+      <AgentMessageCallouts agentMessages={[state.message,state.approval,...state.extras]} onSetAgentMessageStatus={status}
+        onSnooze={snooze} onRecordDecision={decide}/>
+      {#if state.message.status==='resolved'}
+        <section class="history" aria-label="Message history"><AgentMessageCard message={state.message} onSetStatus={status}/></section>
       {/if}
-      <RecentMessages runs={[conversation]} agentMessages={[message, ...moreMessages, ordinary]} humanName="Human" expanded
-        context={{kind: 'topic', routeKind: 'topic', identifier: 'selected', title: 'Selected'}}
-        onReload={noop}
-        unreadResponses={[]} onViewed={noop} onFocus={noop} onRetry={noop} runBlocked={() => false}
-        onInspect={noop} onOpen={noop} attachmentUrl={() => ''} assistantFallback={() => ''}
-        onResolve={noop} onSetAgentMessageStatus={setStatus} onSnooze={snooze} />
-      <style>
-        :global(body) { overflow: auto; }
-        .document-reminders { max-width: 900px; margin: 12px auto; padding: 0 8px; }
-      </style>
-    `;
+    </main>
+    <div style="height:1000px" aria-hidden="true"></div>
+    <style>:global(body){overflow:auto;}main{max-width:900px;margin:12px auto;padding:0 8px;}</style>`;
     const server = await createServer({
-      configFile: false, root: fileURLToPath(new URL('..', import.meta.url)),
-      cacheDir: join(directory, 'vite-cache'), optimizeDeps: { include: ['svelte', 'markdown-it', 'chrono-node'] },
-      plugins: [{
-        name: 'reminders-browser-fixture',
-        resolveId: id => ['/reminders-fixture.svelte', '/reminders-fixture.js'].includes(id) ? `\0${id.slice(1)}` : undefined,
-        load: id => id === '\0reminders-fixture.svelte' ? fixture
-          : id === '\0reminders-fixture.js' ? 'import {mount} from "svelte"; import Fixture from "/reminders-fixture.svelte"; mount(Fixture, {target: document.querySelector("main")});'
-          : undefined,
-        configureServer(server) {
-          server.middlewares.use((req, res, next) => {
-            if (req.url === '/selected-environment/attachments/11111111-1111-1111-1111-111111111111') {
-              res.setHeader('content-type', 'image/svg+xml');
-              res.end('<svg xmlns="http://www.w3.org/2000/svg" width="160" height="32"><rect width="160" height="32" fill="#eee9ec"/><text x="8" y="21" font-size="12">Fixture attachment</text></svg>');
-              return;
-            }
-            if (req.url !== '/reminders-test.html') { next(); return; }
-            res.setHeader('content-type', 'text/html');
-            res.end('<!doctype html><html><body><main></main><script type="module" src="/reminders-fixture.js"></script></body></html>');
-          });
-        },
-      }, svelte()],
-      server: { host: '127.0.0.1', port: 0 }, appType: 'custom',
+      configFile: false, root: process.cwd(), logLevel: 'error', cacheDir: join(directory, 'cache'),
+      optimizeDeps: { include: ['svelte','markdown-it','chrono-node','zod'] },
+      plugins: [svelte(), {
+        name: 'card-actions-fixture',
+        resolveId: id => ['/actions.svelte','/actions.js'].includes(id) ? '\0'+id : undefined,
+        load: id => id === '\0/actions.svelte' ? fixture : id === '\0/actions.js'
+          ? 'import{mount}from"svelte";import View from"/actions.svelte";mount(View,{target:document.getElementById("app")});' : undefined,
+        configureServer(vite) { vite.middlewares.use((req,res,next)=>{
+          if(req.url!=='/actions'){next();return;}res.setHeader('content-type','text/html');
+          res.end('<div id="app"></div><script type="module" src="/actions.js"></script>');
+        }); },
+      }], server: { host: '127.0.0.1', port: 0 }, appType: 'custom',
     });
     try {
       await server.listen();
+      await server.transformRequest('/actions.svelte');
       const address = server.httpServer?.address();
-      if (!address || typeof address === 'string') throw new Error('Reminder fixture did not bind a TCP port.');
-      const script = join(directory, 'reminders-test.cjs');
+      if (!address || typeof address === 'string') throw new Error('Fixture did not bind.');
+      const script = join(directory, 'actions.cjs');
       await writeFile(script, `
-        const { app, BrowserWindow } = require('electron');
-        const assert = require('node:assert/strict');
-        app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
-        app.whenReady().then(async () => {
-          const window = new BrowserWindow({ show: false, width: 1000, height: 800, useContentSize: true,
-            webPreferences: {offscreen: true, backgroundThrottling: false} });
-          window.webContents.on('console-message', event => { if (event.level === 'error') console.error(event.message); });
-          const evaluate = async code => {
-            try { return await window.webContents.executeJavaScript(code); }
-            catch (error) { throw new Error('Renderer evaluation failed: ' + code, {cause: error}); }
-          };
-          const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
-          async function wait(code) {
-            const until = Date.now() + 7000;
-            while (Date.now() < until) {
-              if (await evaluate(code)) return;
-              await delay(20);
+        const{app,BrowserWindow}=require('electron');const assert=require('node:assert/strict');const{once}=require('node:events');
+        const scenario=${JSON.stringify(scenario)};
+        app.setPath('userData',${JSON.stringify(join(directory,'profile'))});
+        app.whenReady().then(async()=>{
+          const window=new BrowserWindow({show:false,width:1000,height:800,useContentSize:true,webPreferences:{offscreen:true,backgroundThrottling:false}});
+          window.webContents.on('console-message',event=>{if(event.level==='error')console.error(event.message);});
+          const bounded=async(label,operation)=>{let timer;try{return await Promise.race([new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Timed out: '+label)),7000);}),operation()]);}finally{clearTimeout(timer);}};
+          const evaluate=code=>bounded('Evaluation: '+code,()=>window.webContents.executeJavaScript(code));
+          const command=(name,parameters)=>bounded('CDP '+name+' '+JSON.stringify(parameters),()=>window.webContents.debugger.sendCommand(name,parameters));
+          const delay=ms=>new Promise(r=>setTimeout(r,ms));
+          const wait=async code=>{const end=Date.now()+7000;while(Date.now()<end){if(await evaluate(code))return;await delay(20);}throw new Error('Timed out: '+code+'\\n'+await evaluate('document.body.innerText'));};
+          const card=id=>'document.querySelector(\\'.agent-message[data-agent-message-id="'+id+'"]\\')';
+          const frames=()=>evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+          const key=async name=>{const keys={Escape:['Escape','Escape',27,''],Space:[' ','Space',32,' '],
+            ArrowRight:['ArrowRight','ArrowRight',39,''],ArrowLeft:['ArrowLeft','ArrowLeft',37,''],Home:['Home','Home',36,''],End:['End','End',35,'']};const k=keys[name];
+            for(const type of ['keyDown','keyUp'])await command('Input.dispatchKeyEvent',{type,key:k[0],code:k[1],windowsVirtualKeyCode:k[2],...(type==='keyDown'?{text:k[3]}:{})});await frames();};
+          const click=label=>evaluate('(()=>{const e=[...document.querySelectorAll("button")].find(b=>(b.getAttribute("aria-label")||b.textContent.trim())==='+JSON.stringify(label)+');e.focus();e.click();})()');
+          async function menu(id){
+            await evaluate(card(id)+'.querySelector("summary").click()');
+            await wait(card(id)+'.querySelector(".menu-items").matches(":popover-open")');
+          }
+          const viewport='document.querySelector(".agent-message-viewport")';
+          const tile=id=>'document.querySelector(\\'.agent-message-tile[data-message-id="'+id+'"]\\')';
+          const firstLeft=()=>evaluate('document.querySelector(".agent-message-tile").getBoundingClientRect().left');
+          const resting=()=>wait('!window.__transportMoving&&new Promise(resolve=>{const a=[];const sample=()=>{a.push(document.querySelector(".agent-message-tile").getBoundingClientRect().left);if(a.length<8)requestAnimationFrame(sample);else resolve(Math.max(...a)-Math.min(...a)<.5);};sample();})');
+          const carouselKey=async name=>{await evaluate(viewport+'.focus()');await key(name);};
+          async function magnified(){
+            await wait('document.querySelector(".magnified")?.dataset.messageId===document.querySelector(".is-snapped")?.dataset.messageId');
+            await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+            const layout=await evaluate('(()=>{const tiles=[...document.querySelectorAll(".agent-message-tile")],active=tiles.find(e=>e.classList.contains("is-snapped"));return tiles.map(e=>({id:e.dataset.messageId,width:e.getBoundingClientRect().width,active:e===active}));})()');
+            assert.equal(layout.filter(e=>Math.abs(e.width-420)<1).length,1,JSON.stringify(layout));
+            assert.ok(layout.every(e=>Math.abs(e.width-(e.active?420:240))<1),JSON.stringify(layout));
+            return layout.find(e=>e.active).id;
+          }
+          async function motion(action){
+            await evaluate('window.__motion=new Promise(resolve=>{const a=[],start=performance.now();const sample=()=>{const t=performance.now();a.push({t,x:document.querySelector(".agent-message-tile").getBoundingClientRect().left,active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")});const tail=a.slice(-10),stable=tail.length===10&&Math.max(...tail.map(s=>s.x))-Math.min(...tail.map(s=>s.x))<1,ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");if(t-start<5000&&(t-start<300||!stable||!ready))requestAnimationFrame(sample);else resolve(a);};sample();});void 0');
+            await action();
+            const samples=await evaluate('window.__motion');
+            const speed=Math.max(...samples.slice(1).map((s,i)=>Math.max(0,Math.abs(s.x-samples[i].x)-12)/Math.max(1,s.t-samples[i].t)));
+            assert.ok(speed<6,'Native input must not turn a width change into a positional jump: '+JSON.stringify({speed,samples}));
+            const tail=samples.slice(-10);
+            assert.ok(Math.max(...tail.map(s=>s.x))-Math.min(...tail.map(s=>s.x))<1,'Transport must settle without flapping');
+            assert.equal(new Set(tail.map(s=>s.active)).size,1,'Native selection must remain stable after settling');
+            console.log('Embla native motion: '+JSON.stringify({maxNormalizedStep:speed,settledLeft:tail.at(-1).x,active:tail.at(-1).active}));
+          }
+          async function visit(id){
+            await wait('document.getAnimations().every(a=>a.playState==="finished")');
+            await wait(viewport+'.getAttribute("aria-busy")==="false"');
+            await carouselKey('Home');await resting();
+            for(let i=0;i<8;i++){
+              const inside=await evaluate('(()=>{const r='+tile(id)+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return r.left>=v.left-1&&r.right<=v.right+1;})()');
+              if(inside){await resting();return;}
+              await key('ArrowRight');await resting();
             }
-            throw new Error('Timed out: ' + code + '\\n' + await evaluate('document.body.innerText'));
+            throw new Error('Carousel could not reveal '+id+': '+await evaluate('JSON.stringify({left:document.querySelector(".agent-message-tile").getBoundingClientRect().left,viewport:'+viewport+'.getBoundingClientRect().toJSON(),scrollLeft:'+viewport+'.scrollLeft,focused:document.activeElement?.outerHTML,expanded:document.querySelector(".expanded")?.dataset.messageId})'));
           }
-          const card = 'document.querySelector(\\'.agent-message-slider article[data-agent-message-id="reminder-1"]\\')';
-          const tile = 'document.querySelector(\\'.agent-message-slider article[data-agent-message-id="reminder-1"]\\')';
-          const click = label => evaluate('Array.from(' + card + '.querySelectorAll("button")).find(button => button.textContent.trim() === ' + JSON.stringify(label) + ').click()');
-          const clickPreview = label => evaluate(tile + '.querySelector(' + JSON.stringify('[aria-label="' + label + '"]') + ').click()');
-          const dialog = 'document.querySelector("dialog[open]")';
-          const clickDialog = label => evaluate('Array.from(' + dialog + '.querySelectorAll("button")).find(button => (button.getAttribute("aria-label") || button.textContent.trim()) === ' + JSON.stringify(label) + ').click()');
-          const enterCustom = value => evaluate('(() => { const input = ' + dialog + '.querySelector("input"); input.value = ' + JSON.stringify(value) + '; input.dispatchEvent(new Event("input", {bubbles:true})); })()');
-          const escape = async () => {
-            await key('Escape');
-            await delay(50);
-          };
-          const key = async keyCode => {
-            const keys = {Return: ['Enter', 'Enter', 13, '\\r'], Space: [' ', 'Space', 32, ' '], Escape: ['Escape', 'Escape', 27, '']};
-            const [key, code, windowsVirtualKeyCode, text] = keys[keyCode];
-            for (const type of ['keyDown', 'keyUp']) {
-              await window.webContents.debugger.sendCommand('Input.dispatchKeyEvent', {type, key, code, windowsVirtualKeyCode,
-                ...(type === 'keyDown' ? {text} : {})});
+          async function mouseDrag(point,dx,dy=0){
+            await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y});
+            await command('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x,y:point.y,button:'left',buttons:1,clickCount:1});
+            for(let i=1;i<=12;i++){
+              await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x+dx*i/12,y:point.y+dy*i/12,button:'left',buttons:1});
+              await delay(12);
             }
-            await delay(30);
-          };
-          const settled = async () => {
-            await wait('document.getAnimations().every(animation => animation.playState === "finished")');
-            await delay(50);
-          };
-          const geometryOf = target => evaluate('(() => { const r = ' + target + '.getBoundingClientRect(); return {width:r.width, height:r.height, left:r.left, right:r.right, top:r.top, bottom:r.bottom}; })()');
-          const assertHeaderActions = async target => {
-            const geometry = await evaluate('(() => { const card = ' + target + '; const header = card.querySelector("header"); const controls = header.querySelector(".header-controls"); const title = header.querySelector(".message-title"); const rect = element => { const r = element.getBoundingClientRect(); return {left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height}; }; return {card:rect(card),header:rect(header),controls:rect(controls),title:rect(title),titleClipped:!card.classList.contains("compact") && title.scrollHeight > title.clientHeight,buttons:[...controls.querySelectorAll("button")].map(rect),outsideStatus:[...card.querySelectorAll("[aria-label=Acknowledge], [aria-label=Resolve], [aria-label=Reopen]")].some(button => !header.contains(button)),minimizeCount:card.querySelectorAll("[aria-label=\\'Minimize alert\\']").length,outsideMinimize:[...card.querySelectorAll("[aria-label=\\'Minimize alert\\']")].some(button => !header.contains(button))}; })()');
-            assert.equal(geometry.outsideStatus, false, 'Lifecycle actions belong in the header');
-            assert.equal(geometry.outsideMinimize, false, 'There must be no footer minimize');
-            assert.ok(geometry.minimizeCount <= 1);
-            assert.ok(Math.abs(geometry.controls.right - geometry.card.right + 11) < 2,
-              'Header controls align with the upper-right content edge: ' + JSON.stringify(geometry));
-            assert.ok(Math.abs(geometry.controls.top - geometry.card.top - 11) < 2);
-            assert.ok(geometry.title.width >= Math.min(140, geometry.header.width) && geometry.title.height > 0,
-              'The title must remain readable instead of being squeezed beside the toolbar: ' + JSON.stringify(geometry));
-            assert.equal(geometry.titleClipped, false);
-            assert.ok(geometry.title.left >= geometry.header.left && geometry.title.right <= geometry.header.right + 1);
-            assert.ok(geometry.title.top >= geometry.controls.bottom - 1 || geometry.title.right <= geometry.controls.left,
-              'Title and header controls must not overlap');
-            for (const [index, button] of geometry.buttons.entries()) {
-              assert.ok(button.width >= 30 && button.left >= geometry.header.left && button.right <= geometry.header.right + 1);
-              assert.ok(Math.abs(button.top - geometry.controls.top) < 1 && button.bottom <= geometry.header.bottom + 1,
-                'Lifecycle and expand/minimize buttons share one aligned header row: ' + JSON.stringify(geometry));
-              if (index) assert.ok(geometry.buttons[index - 1].right <= button.left);
+            await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x+dx,y:point.y+dy,button:'left',buttons:0,clickCount:1});
+          }
+          async function toggle(id){
+            const point=await evaluate('(()=>{const e='+card(id)+'.querySelector(".message-title"),r=e.getBoundingClientRect();const x=r.left+r.width/2,y=r.top+Math.min(10,r.height/2);return{x,y,hit:e.contains(document.elementFromPoint(x,y))};})()');
+            assert.ok(point.hit,'Native click must hit a visible title');
+            await command('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x,y:point.y,button:'left',buttons:1,clickCount:1});
+            await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x,y:point.y,button:'left',buttons:0,clickCount:1});
+          }
+          try{
+            await window.loadURL('http://127.0.0.1:${address.port}/actions');
+            window.webContents.debugger.attach('1.3');
+            await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+            await wait(card('reminder'));
+            await wait(viewport+'.getAttribute("aria-busy")==="false"');
+            assert.equal(await magnified(),'reminder');
+            const compactGeometry=await evaluate('[...document.querySelectorAll(".agent-message-tile")].map(e=>({id:e.dataset.messageId,width:e.getBoundingClientRect().width,height:e.getBoundingClientRect().height,byline:!!e.querySelector(".message-from")}))');
+            console.log('Embla compact geometry: '+JSON.stringify(compactGeometry));
+            assert.ok(compactGeometry.every(e=>e.height<=112.5+.5&&!e.byline));
+            assert.ok(Math.max(...compactGeometry.map(e=>e.height))-Math.min(...compactGeometry.map(e=>e.height))<1);
+            assert.ok(await evaluate('[...document.querySelectorAll(".agent-message footer")].every(f=>!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim())'));
+            if(scenario==='transport'){
+            const initial=await firstLeft();
+            await carouselKey('ArrowRight');await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));
+            await resting();assert.equal(await evaluate(viewport+'.scrollLeft'),0,'Embla transport uses transforms, not native horizontal scrolling');
+            await carouselKey('ArrowLeft');await wait('Math.abs(document.querySelector(".agent-message-tile").getBoundingClientRect().left-'+initial+')<1');
+            await carouselKey('End');await resting();
+            assert.equal(await magnified(),'extra-4');
+            assert.ok(await evaluate('(()=>{const r='+tile('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'));
+            await carouselKey('Home');await resting();
+            const wheelPoint=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
+            await motion(async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
+            await magnified();
+            await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
+            const beforeVertical=await firstLeft();
+            await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:0,deltaY:180});
+            await wait('scrollY>0');await resting();
+            assert.ok(Math.abs((await firstLeft())-beforeVertical)<1,'Vertical wheel remains page scrolling');
+            await evaluate('scrollTo(0,0)');await carouselKey('Home');await resting();
+            await magnified();await carouselKey('ArrowRight');
+            await wait('[...document.querySelectorAll(".agent-message-tile")].some(e=>e.getAnimations().some(a=>a.playState==="running"))');
+            const interrupted=await evaluate('document.querySelector(".is-snapped").dataset.messageId');
+            await motion(async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
+            assert.notEqual(await magnified(),interrupted,'Wheel input during width transition must advance native selection');
+            await magnified();await carouselKey('Home');await magnified();
+            await carouselKey('ArrowRight');
+            await wait('[...document.querySelectorAll(".agent-message-tile")].some(e=>e.getAnimations().some(a=>a.playState==="running"))');
+            const shortDrag=await evaluate('(()=>{const r='+card('approval')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+            await motion(()=>mouseDrag(shortDrag,-20));
+            assert.equal(await magnified(),'approval','A short interrupted drag keeps its native snap without a reinitialization jump');
+            await carouselKey('Home');await magnified();
+            const dragPoint=await evaluate('(()=>{const r='+card('extra-0')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+            await motion(()=>mouseDrag(dragPoint,-300));
+            await magnified();
+            await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
+            assert.equal(await evaluate('document.querySelector(".expanded")'),null,'Dragging a title must not expand it');
+            assert.equal(await evaluate('window.__actions.statuses.length'),0);
             }
-          };
-          const assertPrimary = async (target, label) => {
-            assert.deepEqual(await evaluate('Array.from(' + target + '.querySelectorAll(".primary-action")).map(button => button.getAttribute("aria-label"))'), label ? [label] : []);
-            if (label) {
-              const style = await evaluate('(() => { const button = ' + target + '.querySelector(".primary-action"); const style = getComputedStyle(button); return {background: style.backgroundColor, border: style.borderColor, color: style.color, icon: getComputedStyle(button.querySelector(".codicon")).color}; })()');
-              assert.deepEqual(style, {background: 'rgba(0, 0, 0, 0)', border: 'rgb(189, 31, 102)', color: 'rgb(189, 31, 102)', icon: 'rgb(189, 31, 102)'});
+            if(scenario==='inline'){
+            const dragPoint=await evaluate('(()=>{const r='+card('extra-0')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+            await mouseDrag(dragPoint,-300);await magnified();
+            assert.equal(await evaluate('document.querySelector(".expanded")'),null,'A preceding drag must not expand before inline interactions');
+            assert.equal(await evaluate('window.__actions.statuses.length'),0);
+            for(const id of ['reminder','extra-1','extra-4']){
+              await visit(id);await toggle(id);
+              await wait(tile(id)+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              assert.ok(await evaluate(card(id)+'.querySelector(".message-from")!==null'),'Expanded cards restore their agent byline');
+              assert.ok(await evaluate('(()=>{const r='+tile(id)+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-v.width)<1&&Math.abs(r.left-v.left)<1&&Math.abs(r.right-v.right)<1;})()'),
+                'First, middle and last expanded cards fill/align the real viewport');
+              const positions=await evaluate('new Promise(resolve=>{const a=[];const tick=()=>{a.push('+tile(id)+'.getBoundingClientRect().left);if(a.length<12)requestAnimationFrame(tick);else resolve(a);};tick();})');
+              assert.ok(Math.max(...positions)-Math.min(...positions)<1,'Expanded transport must not flap after settling');
+              if(id==='extra-4'){
+                window.setContentSize(640,780);await wait('innerWidth===640');await resting();
+                await wait('Math.abs('+tile(id)+'.getBoundingClientRect().width-'+viewport+'.clientWidth)<1');
+                assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
+                window.setContentSize(1000,800);await wait('innerWidth===1000');await resting();
+              }
+              await toggle(id);await wait('!'+tile(id)+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              assert.equal(await magnified(),id,'Collapse returns to the native active magnified card');
+              assert.equal(await evaluate(card(id)+'.querySelector(".message-from")'),null);
             }
-          };
-          await window.loadURL('http://127.0.0.1:${address.port}/reminders-test.html');
-          window.webContents.debugger.attach('1.3');
-          await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
-            features: [{name: 'prefers-reduced-motion', value: 'no-preference'}],
-          });
-          await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled', {enabled: true});
-          await wait(tile);
-          assert.deepEqual(await evaluate('({width:innerWidth,height:innerHeight})'), {width:1000,height:800});
-          assert.equal(await evaluate('document.querySelectorAll(' + JSON.stringify('article[data-agent-message-id="reminder-1"]') + ').length'), 1);
-          assert.equal(await evaluate('document.querySelector(".agent-message-stage")'), null);
-          assert.equal(await evaluate('document.querySelectorAll(".agent-message-tile").length'), 5);
-          const slider = await evaluate('(() => { const s = document.querySelector(".agent-message-slider"); return {width: s.clientWidth, scrollWidth: s.scrollWidth, tileWidth: s.querySelector(".agent-message-tile").getBoundingClientRect().width}; })()');
-          assert.ok(Math.abs(slider.tileWidth - 240) < 1);
-          assert.ok(slider.scrollWidth > slider.width);
-          assert.equal(await evaluate('getComputedStyle(' + tile + ').borderLeftColor'), 'rgb(163, 163, 163)');
-          assert.deepEqual(await evaluate('Array.from(' + tile + '.querySelectorAll(".message-actions button")).map(button => button.getAttribute("aria-label"))'),
-            ['Acknowledge', 'Resolve', 'Snooze']);
-          assert.equal(await evaluate(tile + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'false');
-          await assertHeaderActions(tile);
-          const compactGeometry = await geometryOf(tile);
-          await evaluate('window.__originalReminderArticle = ' + tile);
-          assert.equal(await evaluate('Array.from(document.querySelectorAll(".agent-message-slider .message-actions button")).every(button => button.textContent.trim() === "" && button.title === button.getAttribute("aria-label") && button.querySelector(".codicon[aria-hidden=true]") && button.getBoundingClientRect().width >= 30)'), true);
-          assert.equal(await evaluate(tile + '.querySelector("[aria-label=Acknowledge] .codicon-verified") !== null'), true);
-          assert.equal(await evaluate(tile + '.querySelector("[aria-label=Resolve] .codicon-archive") !== null'), true);
-          await assertPrimary(tile, 'Acknowledge');
-          await evaluate('document.fonts.ready');
-          assert.equal(await evaluate('getComputedStyle(' + tile + '.querySelector(".codicon"), "::before").content.length > 2'), true);
-          assert.equal(await evaluate('document.fonts.check("16px codicon")'), true);
-          await clickPreview('Acknowledge');
-          await wait(tile + '.querySelector("[aria-label=Reopen]")');
-          assert.equal(await evaluate(tile + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'false');
-          await assertPrimary(tile, 'Resolve');
-          await clickPreview('Resolve');
-          await wait('!' + tile + '.querySelector("[aria-label=Resolve]")');
-          assert.equal(await evaluate(tile + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'false');
-          await clickPreview('Reopen');
-          await wait(tile + '.querySelector("[aria-label=Acknowledge]")');
-          await assertPrimary(tile, 'Acknowledge');
-          assert.equal(await evaluate('document.querySelector(".agent-message-stage")'), null);
-          const approvalTile = 'document.querySelector(\\'.agent-message-slider article[data-agent-message-id="message-approval"]\\')';
-          assert.equal(await evaluate(approvalTile + '.querySelector("[aria-label=\\'Record rejected\\']").disabled'), true);
-          await evaluate('const recorder = ' + approvalTile + '.querySelector("input"); recorder.value = "Human"; recorder.dispatchEvent(new Event("input", {bubbles:true}));');
-          await evaluate(approvalTile + '.querySelector("[aria-label=\\'Record rejected\\']").click()');
-          await wait(approvalTile + '.querySelector(".approval-decision")?.textContent.includes("rejected")');
-          await evaluate('window.__reminderTest.clearDecision()');
-          assert.ok(await evaluate('(() => { const s = document.querySelector(".agent-message-slider"); s.scrollLeft = 100; return s.scrollLeft > 0; })()'));
-          const statusCalls = await evaluate('window.__reminderTest.statusCalls.length');
-          await evaluate(tile + '.querySelector(".show-full-alert").focus()');
-          assert.equal(await evaluate('document.activeElement === ' + tile + '.querySelector(".show-full-alert")'), true);
-          await key('Return');
-          await wait(tile + '.querySelector("[aria-label=\\'Minimize alert\\']")');
-          await wait('document.getAnimations().some(animation => animation.playState === "running")');
-          await settled();
-          const expandedGeometry = await geometryOf(card);
-          await wait('(() => { const r = ' + card + '.getBoundingClientRect(); const s = document.querySelector(".agent-message-slider").getBoundingClientRect(); return r.left >= s.left - 1 && r.right <= s.right + 1; })()');
-          assert.ok(expandedGeometry.width > 800 && expandedGeometry.width > compactGeometry.width * 3);
-          assert.ok(expandedGeometry.height > compactGeometry.height + 100);
-          await assertHeaderActions(card);
-          assert.equal(await evaluate(card + ' === window.__originalReminderArticle'), true);
-          assert.equal(await evaluate('document.querySelectorAll(' + JSON.stringify('article[data-agent-message-id="reminder-1"]') + ').length'), 1);
-          assert.equal(await evaluate('document.querySelector(".agent-message-stage")'), null);
-          assert.equal(await evaluate(card + '.querySelector(".markdown-body strong").textContent'), 'Authored reminder');
-          assert.equal(await evaluate(card + '.textContent.includes("Check the details")'), true);
-          assert.equal(await evaluate(card + '.querySelector(".message-title").scrollHeight <= ' + card + '.querySelector(".message-title").clientHeight'), true);
-          assert.equal(await evaluate(card + '.querySelector(".show-full-alert .codicon-collapse-all") !== null'), true);
-          assert.equal(await evaluate('document.activeElement === ' + card + '.querySelector(".show-full-alert")'), true);
-          assert.equal(await evaluate('(() => { const button = ' + card + '.querySelector(".show-full-alert"); const content = document.getElementById(button.getAttribute("aria-controls")); return button.getAttribute("aria-expanded") === "true" && ' + card + '.contains(content) && content.textContent.includes("Authored reminder"); })()'), true);
-          assert.equal(await evaluate('Array.from(document.querySelectorAll(".agent-message-tile:not(.expanded)")).every(tile => Math.abs(tile.getBoundingClientRect().width - 240) < 1 && tile.getBoundingClientRect().height < ' + expandedGeometry.height + ')'), true);
-          assert.equal(await evaluate(card + '.querySelector("img").src'), 'http://127.0.0.1:${address.port}/selected-environment/attachments/11111111-1111-1111-1111-111111111111');
-          await evaluate(card + '.querySelector("a[href^=\\'working-memory:\\']").click()');
-          await evaluate(card + '.querySelector("a[href^=\\'https:\\']").click()');
-          await evaluate(card + '.querySelector(".markdown-body strong").click()');
-          assert.deepEqual(await evaluate('window.__reminderTest.links'), ['working-memory://open/topic/fixture-topic', 'https://example.com/docs']);
-          await evaluate('(() => { const range = document.createRange(); range.selectNodeContents(' + card + '.querySelector(".markdown-body")); getSelection().removeAllRanges(); getSelection().addRange(range); })()');
-          assert.equal(await evaluate('getSelection().toString().includes("Authored reminder")'), true);
-          assert.equal(await evaluate(tile + '.classList.contains("selected")'), true);
-          assert.equal(await evaluate('window.__reminderTest.statusCalls.length'), statusCalls);
-          await evaluate('getSelection().removeAllRanges(); ' + card + '.querySelector(".show-full-alert").focus()');
-          await key('Space');
-          await wait(tile + '.querySelector(".show-full-alert").getAttribute("aria-expanded") === "false"');
-          await settled();
-          assert.ok(Math.abs((await geometryOf(tile)).width - 240) < 1);
-          assert.equal(await evaluate(tile + '.querySelector(".markdown-body")'), null);
-          assert.equal(await evaluate('document.activeElement === ' + card + '.querySelector(".show-full-alert")'), true);
-          await evaluate('window.__reminderTest.setLongParagraph()');
-          const sampleToggle = () => evaluate('new Promise(resolve => { const card = ' + tile + '; const samples = []; const started = performance.now(); const sample = () => { const r = card.getBoundingClientRect(); samples.push({time:performance.now()-started,width:r.width,height:r.height}); if(performance.now()-started < 550) requestAnimationFrame(sample); else resolve(samples); }; sample(); card.querySelector(".show-full-alert").click(); })');
-          const opening = await sampleToggle();
-          const closing = await sampleToggle();
-          const animationMetrics = [opening, closing].map(samples => ({
-            start:samples[0].height, end:samples.at(-1).height, max:Math.max(...samples.map(sample => sample.height)),
-            // Normalize dropped rAF intervals on loaded CI to a nominal 60 Hz frame.
-            maxStep:Math.max(...samples.slice(1).map((sample,index) => Math.abs(sample.height-samples[index].height)
-              * Math.min(1, (1000 / 60) / Math.max(1, sample.time-samples[index].time)))),
-            samples:samples.length,
-          }));
-          console.log('alert animation metrics: ' + JSON.stringify(animationMetrics));
-          for (const metrics of animationMetrics) {
-            assert.ok(metrics.samples >= 8, 'Sample the visible transition across frames');
-            assert.ok(metrics.max <= Math.max(metrics.start, metrics.end) + 8,
-              'No blank height overshoot: ' + JSON.stringify(metrics));
-            assert.ok(metrics.maxStep <= Math.abs(metrics.end - metrics.start) * .3 + 8,
-              'No single-frame height snap: ' + JSON.stringify(metrics));
-          }
-          await evaluate('window.__reminderTest.setLongText(false)');
-          await evaluate(tile + '.querySelector(".message-title").focus()');
-          await key('Return');
-          await wait(tile + '.querySelector(".markdown-body")');
-          await settled();
-
-          const completionTile = 'document.querySelector(\\'.agent-message-slider article[data-agent-message-id="message-completion"]\\')';
-          await evaluate(completionTile + '.querySelector(".show-full-alert").click()');
-          await wait(completionTile + '.textContent.includes("Details for completion")');
-          await settled();
-          await wait('(() => { const r = ' + completionTile + '.getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; })()');
-          assert.equal(await evaluate(tile + '.querySelector(".markdown-body")'), null);
-          assert.equal(await evaluate('document.querySelectorAll(".agent-message-tile.expanded").length'), 1);
-          const completionGeometry = await geometryOf(completionTile);
-          assert.ok(completionGeometry.left >= 0 && completionGeometry.right <= 1000);
-          assert.equal(await evaluate(completionTile + '.querySelector(".message-time").textContent'), 'Received 3 minutes ago');
-          assert.equal(await evaluate(completionTile + '.querySelector("[aria-label=Snooze]")'), null);
-          for (const [action, label] of [['Acknowledge', 'Acknowledged'], ['Resolve', 'Resolved'], ['Reopen', 'Received 3 minutes ago']]) {
-            await evaluate(completionTile + '.querySelector("[aria-label=' + action + ']").click()');
-            await wait(completionTile + '.querySelector(".message-time").textContent === ' + JSON.stringify(label));
-            assert.equal(await evaluate(completionTile + '.querySelector(".message-time").textContent'), label);
-            assert.equal(await evaluate(completionTile + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'true');
-          }
-          await evaluate(approvalTile + '.querySelector(".show-full-alert").click()');
-          await wait(approvalTile + '.querySelector(".show-full-alert").getAttribute("aria-expanded") === "true"');
-          assert.equal(await evaluate(approvalTile + '.querySelector(".approval-notice").textContent.includes("not authorization")'), true);
-          await evaluate(approvalTile + '.querySelector("input").focus()');
-          await evaluate(approvalTile + '.querySelector("[aria-label=\\'Record approved\\']").click()');
-          await wait(approvalTile + '.querySelector(".approval-decision")?.textContent.includes("approved")');
-          assert.equal(await evaluate(approvalTile + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'true');
-          const errorTile = 'document.querySelector(\\'.agent-message-slider article[data-agent-message-id="message-error"]\\')';
-          await evaluate(errorTile + '.querySelector(".show-full-alert").click()');
-          await wait(errorTile + '.textContent.includes("Details for error")');
-          assert.equal(await evaluate('getComputedStyle(' + errorTile + ').borderLeftColor'), 'rgb(196, 43, 28)');
-          const requestTile = 'document.querySelector(\\'.agent-message-slider article[data-agent-message-id="message-request"]\\')';
-          await evaluate(requestTile + '.querySelector(".message-title").click()');
-          await wait(requestTile + '.textContent.includes("Details for request")');
-          await evaluate('window.__reminderTest.removeMessage("message-request")');
-          await wait('!' + requestTile + ' && !document.querySelector(".agent-message-tile.expanded")');
-          await evaluate('window.__reminderTest.restoreMessages()');
-          await wait(requestTile);
-          assert.equal(await evaluate(requestTile + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'false');
-          await evaluate(tile + '.querySelector(".show-full-alert").click()');
-          await wait(card + '.querySelector(".markdown-body")');
-          await settled();
-          window.setContentSize(360, 780);
-          await wait('innerWidth === 360 && innerHeight === 780');
-          await settled();
-          assert.ok((await geometryOf(card)).width <= 344);
-          assert.equal(await evaluate('document.documentElement.scrollWidth <= innerWidth'), true);
-          await wait('(() => { const r = ' + card + '.getBoundingClientRect(); const s = document.querySelector(".agent-message-slider").getBoundingClientRect(); return r.left >= s.left - 1 && r.right <= s.right + 1; })()');
-          await evaluate('scrollTo(0,0)');
-          await assertHeaderActions(card);
-          for (const [action, expected] of [['Acknowledge', 'acknowledged'], ['Resolve', 'resolved'], ['Reopen', 'open']]) {
-            await evaluate(card + '.querySelector("header [aria-label=' + action + ']").click()');
-            await wait('window.__reminderTest.statusCalls.at(-1)?.status === ' + JSON.stringify(expected));
-            assert.equal(await evaluate(card + '.querySelector(".show-full-alert").getAttribute("aria-expanded")'), 'true');
-          }
-          await assertHeaderActions(card);
-          await evaluate('window.__reminderTest.setLongText(true)');
-          await settled();
-          assert.ok((await geometryOf(card)).height > 780);
-          assert.equal(await evaluate(card + '.querySelector(".message-title").scrollHeight <= ' + card + '.querySelector(".message-title").clientHeight'), true);
-          assert.equal(await evaluate(card + '.scrollWidth <= ' + card + '.clientWidth'), true);
-          assert.equal(await evaluate('(() => { const article = ' + card + '; const last = article.querySelector(".markdown-body").lastElementChild; return last.textContent === "End of the complete alert." && last.getBoundingClientRect().bottom < article.getBoundingClientRect().bottom; })()'), true);
-          await evaluate(card + '.querySelector(".show-full-alert").scrollIntoView({block:"center"})');
-          const minimizeGeometry = await geometryOf(card + '.querySelector(".show-full-alert")');
-          assert.ok(minimizeGeometry.top >= 0 && minimizeGeometry.bottom <= 780);
-          await evaluate(card + '.querySelector(".show-full-alert").focus()');
-          await key('Space');
-          await settled();
-          assert.equal(await evaluate(tile + '.querySelector(".markdown-body")'), null);
-          assert.equal(await evaluate('document.activeElement === ' + tile + '.querySelector(".show-full-alert")'), true);
-          await assertHeaderActions(tile);
-          await evaluate('window.__reminderTest.setLongText(false)');
-          window.setContentSize(1000, 800);
-          await wait('innerWidth === 1000 && innerHeight === 800');
-          await evaluate(tile + '.querySelector(".message-title").click()');
-          await settled();
-          await evaluate('scrollTo(0,0)');
-          assert.equal(await evaluate('Array.from(' + card + '.querySelectorAll(".message-actions button")).every(button => button.textContent.trim() === button.getAttribute("aria-label") && button.querySelector(".codicon[aria-hidden=true]"))'), true);
-          assert.equal(await evaluate(card + '.querySelector("[aria-label=Acknowledge] .codicon-verified") !== null'), true);
-          assert.equal(await evaluate(card + '.querySelector("[aria-label=Resolve] .codicon-archive") !== null'), true);
-          await assertPrimary(card, 'Acknowledge');
-          assert.equal(await evaluate('document.querySelector(".document-reminders").contains(' + card + ')'), true);
-          assert.equal(await evaluate('document.querySelector(".scope-preview").querySelector(' + JSON.stringify('[data-agent-message-id="reminder-1"]') + ')'), null);
-          assert.equal(await evaluate('document.querySelector(".scope-preview").textContent.includes("Ordinary history")'), false);
-          assert.equal(await evaluate('document.querySelector(".scope-preview").textContent.includes("Conversation history")'), true);
-          assert.equal(await evaluate('document.querySelector(".scope-preview [data-agent-message-id]")'), null);
-          assert.equal(await evaluate('document.querySelector(".reminder-list")'), null);
-          const geometry = await evaluate('(() => { const c = ' + card + '; const deadline = c.querySelector(".message-time").getBoundingClientRect(); const requester = c.querySelector(".message-meta .message-from").getBoundingClientRect(); return {right: c.getBoundingClientRect().right, deadlineRight: deadline.right, deadlineTop: deadline.top, requesterRight: requester.right, requesterBottom: requester.bottom}; })()');
-          assert.ok(Math.abs(geometry.right - geometry.deadlineRight - 11) < 2);
-          assert.ok(Math.abs(geometry.deadlineRight - geometry.requesterRight) < 2);
-          assert.ok(geometry.requesterBottom < geometry.deadlineTop);
-          assert.equal(await evaluate('getComputedStyle(' + card + '.querySelector(".message-from")).fontWeight'), '400');
-          assert.equal(await evaluate('getComputedStyle(' + card + '.querySelector(".message-from")).color'),
-            await evaluate('(() => { const e = document.createElement("span"); e.style.color = "var(--vscode-descriptionForeground, #777)"; document.body.append(e); const color = getComputedStyle(e).color; e.remove(); return color; })()'));
-          await wait(card + '.classList.contains("overdue") && ' + card + '.querySelector(".message-time").textContent.includes("ago")');
-          await wait(tile + '.classList.contains("overdue")');
-          assert.equal(await evaluate('getComputedStyle(' + tile + ').borderLeftColor'), 'rgb(196, 43, 28)');
-          assert.equal(await evaluate(card + '.querySelector("header").textContent.includes("info")'), false);
-          await evaluate('window.__reminderTest.setDeadline(Math.floor(Date.now() / 1000) - 180)');
-          await wait(card + '.querySelector(".message-time").textContent === "Due 3 minutes ago"');
-          await click('Acknowledge');
-          await wait('!' + card + '.classList.contains("overdue") && !document.querySelector(".reminder-list")');
-          await assertPrimary(card, 'Resolve');
-          await assertPrimary(tile, 'Resolve');
-          await evaluate(card + '.querySelector("[aria-label=Snooze]").focus()');
-          await click('Snooze');
-          await wait(dialog);
-          assert.equal(await evaluate(dialog + '.matches(":modal")'), true);
-          assert.deepEqual(await evaluate('Array.from(' + dialog + '.querySelectorAll(".presets button")).map(button => button.getAttribute("aria-label"))'),
-            ['10 minutes', '1 hour', 'Tomorrow', 'Next week']);
-          assert.equal(await evaluate('document.querySelector(".snooze-controls")'), null);
-          await escape();
-          await wait('!' + dialog);
-          assert.equal(await evaluate('window.__reminderTest.calls.length'), 0);
-          assert.equal(await evaluate('document.activeElement === ' + card + '.querySelector("[aria-label=Snooze]")'), true);
-          await click('Snooze');
-          await wait(dialog);
-          await evaluate('window.__reminderTest.fail = true');
-          await clickDialog('1 hour');
-          await wait(dialog + '.querySelector("[role=alert]")?.textContent === "Snooze failed"');
-          await evaluate('window.__reminderTest.fail = false; window.__reminderTest.hold = true');
-          await clickDialog('1 hour');
-          await wait(dialog + '.querySelector("button").disabled');
-          await escape();
-          assert.equal(await evaluate(dialog + ' !== null'), true, 'Snooze dialog must stay open while saving');
-          assert.equal(await evaluate('window.__reminderTest.calls.length'), 2);
-          await evaluate('window.__reminderTest.hold = false; window.__reminderTest.release()');
-          await wait('!' + dialog + ' && !' + card + '.classList.contains("overdue")');
-          const preset = await evaluate('window.__reminderTest.calls.at(-1)');
-          assert.equal(preset.id, 'reminder-1');
-          assert.ok(Math.abs(preset.dueAt - Math.floor(Date.now() / 1000) - 3600) < 3);
-          await evaluate('window.__reminderTest.setDeadline(Math.floor(Date.now() / 1000) + 8 * 60 + 10)');
-          await wait(card + '.querySelector(".message-time").textContent === "Due in 8 minutes"');
-          await click('Snooze');
-          await wait(dialog);
-          await clickDialog('Custom');
-          await wait(dialog + '.querySelector("input") === document.activeElement');
-          assert.equal(await evaluate('Array.from(' + dialog + '.querySelectorAll("button")).some(button => button.textContent.trim() === "Custom")'), false);
-          await enterCustom('not a date');
-          await wait(dialog + '.querySelector("input").getAttribute("aria-invalid") === "true"');
-          assert.equal(await evaluate(dialog + '.querySelector("button[type=submit]").disabled'), true);
-          await enterCustom('yesterday');
-          await wait(dialog + '.querySelector("#custom-snooze-preview").textContent.includes("future")');
-          await enterCustom('tomorrow or Friday');
-          await wait(dialog + '.querySelector("#custom-snooze-preview").textContent.includes("one date")');
-          for (const invalid of ['tomorrow at 25:00', 'every day at 9am']) {
-            await enterCustom(invalid);
-            await wait(dialog + '.querySelector("#custom-snooze-preview").textContent.includes("entire time expression")');
-            assert.equal(await evaluate(dialog + '.querySelector("input").getAttribute("aria-invalid")'), 'true');
-            assert.equal(await evaluate(dialog + '.querySelector("button[type=submit]").disabled'), true);
-            assert.equal(await evaluate(dialog + '.querySelector("time")'), null);
-            await evaluate(dialog + '.querySelector("form").requestSubmit()');
-            assert.equal(await evaluate('window.__reminderTest.calls.length'), 2);
-          }
-          assert.equal(await evaluate('window.__reminderTest.calls.length'), 2);
-          await enterCustom('in 45 minutes');
-          await wait(dialog + '.querySelector("time")');
-          const customDeadline = await evaluate('Date.parse(' + dialog + '.querySelector("time").dateTime) / 1000');
-          assert.ok(Math.abs(customDeadline - Math.floor(Date.now() / 1000) - 2700) < 3);
-          await evaluate(dialog + '.querySelector("form").requestSubmit()');
-          await wait('window.__reminderTest.calls.length === 3 && !' + dialog);
-          assert.equal(await evaluate('window.__reminderTest.calls.at(-1).dueAt'), customDeadline);
-          await click('Resolve');
-          await wait('!' + card + '.classList.contains("overdue") && !document.querySelector(".reminder-list")');
-          await assertPrimary(card, null);
-          await assertPrimary(tile, null);
-          assert.equal(await evaluate('Array.from(' + card + '.querySelectorAll("button")).some(button => button.textContent.trim() === "Snooze")'), false);
-          assert.equal(await evaluate(tile + '.querySelector("[aria-label=Snooze]")'), null);
-          await clickPreview('Reopen');
-          await wait(tile + '.querySelector("[aria-label=Snooze]")');
-          await assertPrimary(card, 'Acknowledge');
-          await assertPrimary(tile, 'Acknowledge');
-          await evaluate(card + '.querySelector(".show-full-alert").click()');
-          await wait(card + '.querySelector(".show-full-alert").getAttribute("aria-expanded") === "false"');
-          await settled();
-          await clickPreview('Snooze');
-          await wait(dialog);
-          assert.equal(await evaluate('(() => { const r = ' + dialog + '.getBoundingClientRect(); return r.width > 240 && r.left >= 0 && r.right <= innerWidth && r.top >= 0 && r.bottom <= innerHeight; })()'), true);
-          await evaluate('window.__reminderTest.fail = true');
-          await clickDialog('10 minutes');
-          await wait(dialog + '.querySelector("[role=alert]")?.textContent === "Snooze failed"');
-          await evaluate('window.__reminderTest.fail = false');
-          await clickDialog('10 minutes');
-          await wait('!' + dialog);
-          assert.ok(Math.abs(await evaluate('window.__reminderTest.calls.at(-1).dueAt') - Math.floor(Date.now() / 1000) - 600) < 3);
-          for (const label of ['Tomorrow', 'Next week']) {
-            await clickPreview('Snooze');
-            await wait(dialog);
-            const expected = await evaluate('(() => { const date = new Date(); date.setDate(date.getDate() + (' + JSON.stringify(label) + ' === "Tomorrow" ? 1 : (8 - date.getDay()) % 7 || 7)); date.setHours(9,0,0,0); return date.getTime() / 1000; })()');
-            await clickDialog(label);
-            await wait('!' + dialog);
-            assert.equal(await evaluate('window.__reminderTest.calls.at(-1).dueAt'), expected);
-          }
-          await clickPreview('Snooze');
-          await wait(dialog);
-          const beforeCancel = await evaluate('window.__reminderTest.calls.length');
-          await clickDialog('Cancel');
-          await wait('!' + dialog);
-          assert.equal(await evaluate('window.__reminderTest.calls.length'), beforeCancel);
-          assert.equal(await evaluate(tile + '.scrollWidth <= ' + tile + '.clientWidth'), true);
-          await clickPreview('Resolve');
-          await wait(tile + '.querySelector("[aria-label=Reopen]") && !' + tile + '.querySelector("[aria-label=Snooze]")');
-          await assertPrimary(tile, null);
-          await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia', {
-            features: [{name: 'prefers-reduced-motion', value: 'reduce'}],
-          });
-          await wait('matchMedia("(prefers-reduced-motion: reduce)").matches');
-          await evaluate(tile + '.querySelector(".show-full-alert").click()');
-          await wait(tile + '.querySelector(".markdown-body")');
-          assert.ok((await geometryOf(card)).width > 800);
-          assert.equal(await evaluate('document.getAnimations().some(animation => animation.playState === "running")'), false);
-          assert.equal(await evaluate('getComputedStyle(document.querySelector(".agent-message-slider")).scrollBehavior'), 'auto');
-          await evaluate(tile + '.querySelector(".message-title").focus()');
-          await key('Space');
-          await wait('!' + tile + '.querySelector(".markdown-body")');
-          assert.ok(Math.abs((await geometryOf(tile)).width - 240) < 1);
-          assert.equal(await evaluate('document.getAnimations().some(animation => animation.playState === "running")'), false);
-          await evaluate('window.__reminderTest.showOtherScope()');
-          await wait('document.querySelectorAll(".agent-message-slider").length === 2');
-          assert.equal(await evaluate('(() => { const ids = [...document.querySelectorAll("[id]")].map(element => element.id); return new Set(ids).size === ids.length; })()'), true);
-          assert.equal(await evaluate('Array.from(document.querySelectorAll(".message-title, .show-full-alert")).every(button => { const controlled = document.getElementById(button.getAttribute("aria-controls")); return controlled && button.closest("article").contains(controlled); })'), true);
-          assert.equal(await evaluate('document.querySelector("button button")'), null);
-          window.webContents.debugger.detach();
-          console.log('alerts-browser: in-place expansion, animation, keyboard, narrow layout, deadlines, lifecycle, approvals and Snooze passed');
-          window.destroy();
-          app.exit(0);
-        }).catch(error => { console.error(error); app.exit(1); });
+            }
+            if(scenario==='structure'){
+            await visit('extra-1');await toggle('extra-1');await wait(tile('extra-1')+'.classList.contains("expanded")');
+            await evaluate('void(window.__actions.extras=window.__actions.extras.filter(m=>m.id!=="extra-1"))');
+            await wait('!document.querySelector(".expanded")&&!'+tile('extra-1'));await resting();
+            await visit('extra-2');await toggle('extra-2');await wait(tile('extra-2')+'.classList.contains("expanded")');
+            await evaluate('void(window.__actions.extras=[...window.__actions.extras].reverse())');await resting();
+            await wait('Math.abs('+tile('extra-2')+'.getBoundingClientRect().left-'+viewport+'.getBoundingClientRect().left)<1');
+            assert.equal(await evaluate('document.activeElement.closest(".agent-message-tile")?.dataset.messageId'),'extra-2','Reordering preserves focus within the expanded card');
+            await toggle('extra-2');await wait('!document.querySelector(".expanded")');await resting();
+            await visit('reminder');await toggle('reminder');await wait(card('reminder')+'.querySelector(".markdown-body")');await resting();
+            const selectionPoint=await evaluate('(()=>{const r='+card('reminder')+'.querySelector(".markdown-body p").getBoundingClientRect();return{x:r.left+3,y:r.top+8};})()');
+            const selectionLeft=await firstLeft();await mouseDrag(selectionPoint,200);
+            assert.ok(await evaluate('getSelection().toString().length>0'),'Expanded authored text remains selectable');
+            assert.ok(Math.abs((await firstLeft())-selectionLeft)<1);
+            assert.ok(await evaluate(tile('reminder')+'.classList.contains("expanded")'));
+            await evaluate('getSelection().removeAllRanges()');await toggle('reminder');await wait('!document.querySelector(".expanded")');await resting();
+            }
+            if(scenario==='actions'){
+            await carouselKey('End');await magnified();
+            await evaluate('void(window.__actions.extras=[])');
+            await wait('document.querySelectorAll(".agent-message-tile").length===2');
+            assert.equal(await magnified(),'reminder','Removing the magnified compact card follows native reinitialization');
+            assert.equal(await evaluate('document.querySelectorAll(".is-snapped").length'),2,'The official plugin can mark a whole contained group');
+            assert.equal(await evaluate('document.querySelectorAll(".magnified").length'),1,'Only one member of a native snapped group magnifies');
+            assert.equal(await evaluate('document.body.innerText.includes("Acknowledge")'),false);
+            assert.ok(await evaluate('[...document.querySelectorAll(".header-controls")].every(e=>e.querySelectorAll(":scope > button,:scope > details > summary").length<=3)'));
+            await wait(card('reminder')+'.classList.contains("overdue")');
+            assert.equal(await evaluate('getComputedStyle('+card('reminder')+').borderLeftColor'),'rgb(196, 43, 28)');
+            await menu('reminder');await click('Snooze');await wait('document.querySelector("dialog:modal")');
+            assert.deepEqual(await evaluate('[...document.querySelectorAll("dialog .presets button")].map(b=>b.getAttribute("aria-label"))'),['10 minutes','1 hour','Tomorrow','Next week']);
+            await key('Escape');await wait('!document.querySelector("dialog[open]")');
+            assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'),'More card actions');
+            await menu('reminder');await click('Snooze');await wait('document.querySelector("dialog:modal")');
+            await evaluate('window.__actions.fail=true');await click('1 hour');
+            await wait('document.querySelector("dialog [role=alert]")?.textContent==="Snooze failed"');
+            await evaluate('window.__actions.fail=false;window.__actions.hold=true');await click('1 hour');
+            await wait('document.querySelector("dialog button").disabled');
+            await key('Escape');assert.equal(await evaluate('document.querySelector("dialog:modal")!==null'),true);
+            await evaluate('window.__actions.release()');await wait('!document.querySelector("dialog[open]")');
+            assert.ok(Math.abs(await evaluate('window.__actions.snoozes.at(-1).dueAt')-Math.floor(Date.now()/1000)-3600)<4);
+            await evaluate('window.__actions.hold=false');
+            await menu('reminder');await click('Snooze');await wait('document.querySelector("dialog:modal")');await click('Custom');
+            await wait('document.querySelector("dialog input")===document.activeElement');
+            await evaluate('(()=>{const i=document.querySelector("dialog input");i.value="tomorrow at 25:00";i.dispatchEvent(new Event("input",{bubbles:true}));})()');
+            await wait('document.querySelector("dialog input").getAttribute("aria-invalid")==="true"');
+            assert.equal(await evaluate('document.querySelector("dialog button[type=submit]").disabled'),true);
+            await evaluate('(()=>{const i=document.querySelector("dialog input");i.value="in 45 minutes";i.dispatchEvent(new Event("input",{bubbles:true}));})()');
+            await wait('document.querySelector("dialog time")');await evaluate('document.querySelector("dialog form").requestSubmit()');
+            await wait('!document.querySelector("dialog[open]")');
+            await menu('approval');
+            await evaluate('(()=>{const i='+card('approval')+'.querySelector("input");i.value="Reviewer";i.dispatchEvent(new Event("input",{bubbles:true}));})()');
+            await click('Record approved');await wait('window.__actions.decisions.length===1');
+            assert.equal(await evaluate('window.__actions.approval.status'),'open','A communication decision never closes a message or authorizes execution');
+            await evaluate(card('reminder')+'.querySelector(".message-title").focus()');await key('Space');
+            await wait('document.querySelector(".agent-message-tile.expanded")');
+            assert.equal(await evaluate(card('reminder')+'.querySelector(".markdown-body strong").textContent'),'Authored reminder');
+            await evaluate(card('reminder')+'.querySelector(".message-title").focus()');await key('Space');
+            await wait('!document.querySelector(".agent-message-tile.expanded")');
+            await evaluate(card('reminder')+'.querySelector("[aria-label=\\\\"Close card\\\\"]").click()');
+            await wait('!document.querySelector(".agent-message-slider [data-agent-message-id=reminder]")&&document.querySelector(".history")');
+            assert.equal(await evaluate('document.querySelector(".history time").textContent'),'Closed');
+            await menu('reminder');await click('Reopen');
+            await wait('document.querySelector(".agent-message-slider [data-agent-message-id=reminder]")&&!document.querySelector(".history")');
+            await command('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});
+            await frames();
+            await evaluate(card('reminder')+'.querySelector(".message-title").click()');await frames();
+            assert.equal(await evaluate('document.getAnimations().some(a=>a.playState==="running")'),false);
+            await carouselKey('End');await frames();
+            assert.ok(await evaluate('(()=>{const r='+tile('approval')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'),
+              'Reduced-motion keyboard navigation reaches its final snap without animation');
+            }
+            const ids=await evaluate('[...document.querySelectorAll("[id]")].map(e=>e.id)');
+            assert.equal(new Set(ids).size,ids.length);
+            console.log('Embla interaction assertions completed; closing native fixture');
+            window.webContents.debugger.detach();
+            const closed=once(window,'closed'),destroyed=once(window.webContents,'destroyed');window.close();await Promise.all([closed,destroyed]);
+            console.log('Embla native fixture completed and destroyed');app.exit(0);
+          }catch(error){console.error(error);window.destroy();app.exit(1);}
+        });
       `);
-      const { stdout } = await promisify(execFile)(executable, [script], {
-        timeout: 25_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
-      }).catch((error: Error & { stdout?: string; stderr?: string }) => {
-        throw new Error([error.message, error.stdout, error.stderr].filter(Boolean).join('\n'), { cause: error });
-      });
-      expect(stdout).toContain('alerts-browser: in-place expansion, animation, keyboard, narrow layout, deadlines, lifecycle, approvals and Snooze passed');
-    } finally {
-      await server.close();
-      await rm(directory, { recursive: true, force: true });
-    }
-  }, 30_000,
-);
+      const { stdout } = await promisify(execFile)(executable, [script], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '' }, timeout: 45000 });
+      if (!stdout.includes('Embla interaction assertions completed; closing native fixture')) throw new Error('Native assertions did not complete: '+stdout);
+      if (!stdout.includes('Embla native fixture completed and destroyed')) throw new Error('Native fixture did not complete: '+stdout);
+      console.info(stdout.trim());
+    } finally { await server.close(); await rm(directory, { recursive: true, force: true }); }
+}
+
+for (const scenario of scenarios) {
+  it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
+    scenario.name, () => runNativeScenario(scenario.id), 80000,
+  );
+}

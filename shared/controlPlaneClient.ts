@@ -29,6 +29,7 @@ import { parseDocumentChanges, type DocumentChanges } from './documentChanges';
 import { abortable } from './abort';
 import { SEMANTIC_SEARCH_INFERENCE_TIMEOUT_MS } from '../control-plane/src/embeddingContract';
 import { topicPlacementSchema, topicPlacementApplySchema, type TopicPlacement, type TopicPlacementApply } from '../control-plane/src/topicPlacementContract';
+import { agentMessageCardSchema, placementCardRefreshInputSchema, type AgentMessageCard, type PlacementCardChoice } from '../control-plane/src/agentMessageCardContract';
 import { isDocumentSearchResult, type DocumentSearchInput, type DocumentSearchResult } from './documentSearch';
 import {
   controlPlanePortFilePath,
@@ -600,7 +601,7 @@ export interface RegisteredAgent {
   resourceVersion: number;
 }
 export type AgentMessageSeverity = 'info' | 'warning' | 'error';
-export type AgentMessageStatus = 'open' | 'acknowledged' | 'resolved';
+export type AgentMessageStatus = 'open' | 'resolved';
 export interface AgentMessageRelation { kind: string; id: string }
 export interface AgentMessageProvenance {
   agent?: string;
@@ -630,6 +631,7 @@ export interface AgentMessage {
   description: string;
   recommended_action: string;
   category: AgentMessageCategory;
+  card?: AgentMessageCard;
   /** Reminder deadline in Unix epoch seconds. */
   due_at?: number;
   severity: AgentMessageSeverity;
@@ -655,6 +657,7 @@ export interface AgentMessageCreateInput {
   title: string;
   description: string;
   category: AgentMessageCategory;
+  card?: AgentMessageCard;
   due_at?: number;
   recommended_action?: string;
   severity?: AgentMessageSeverity;
@@ -666,6 +669,11 @@ export interface AgentMessageCreateInput {
   decision?: AgentMessageDecisionInput;
   dedupe_key?: string;
   created_by?: string;
+}
+export interface PlacementCardRefresh {
+  result: TopicPlacement;
+  message: AgentMessage | null;
+  decision?: 'publish' | 'accept';
 }
 export interface AgentMessageUpdateInput extends Partial<AgentMessageCreateInput> {
   id: string;
@@ -1299,6 +1307,32 @@ export class ControlPlaneClient {
     return topicPlacementSchema.parse(parseToolText(await this.callDomainTool('wm-topic-suggest-placement', { id })));
   }
 
+  async topicRefreshPlacementCard(id: string, expectedResourceVersion: number, choice?: PlacementCardChoice): Promise<PlacementCardRefresh> {
+    try {
+      const response = ControlPlaneClient.parsePlacementCardRefresh(parseToolText(await this.callDomainTool(
+        'wm-topic-refresh-placement-card', placementCardRefreshInputSchema.parse({ id, expectedResourceVersion, ...choice }),
+      )));
+      if (choice && response.decision !== choice.decision) throw new ControlPlaneClientError('Update the backend to support explicit placement review choices.');
+      return response;
+    } catch (error) {
+      if (error instanceof ControlPlaneClientError && /unknown tool|tool.*not found|method not found/i.test(error.message)) {
+        throw new ControlPlaneClientError('Placement cards are unsupported by this backend. Update the selected backend.');
+      }
+      throw error;
+    }
+  }
+
+  static parsePlacementCardRefresh(value: unknown): PlacementCardRefresh {
+    if (!value || typeof value !== 'object' || !('result' in value) || !('message' in value)) {
+      throw new ControlPlaneClientError('Malformed placement card response. Update the selected backend.');
+    }
+    return {
+      result: topicPlacementSchema.parse(value.result),
+      message: value.message === null ? null : ControlPlaneClient.parseAgentMessageEnvelope(value.message),
+      ...('decision' in value && (value.decision === 'publish' || value.decision === 'accept') ? { decision: value.decision } : {}),
+    };
+  }
+
   async topicApplyPlacement(input: TopicPlacementApply): Promise<DocumentEnvelope> {
     const parsed = parseToolText(await this.callDomainTool('wm-topic-apply-placement', topicPlacementApplySchema.parse(input)));
     const document = parsed as DocumentEnvelope | null;
@@ -1919,12 +1953,19 @@ export class ControlPlaneClient {
   }
 
   private parseAgentMessageEnvelope(value: unknown): AgentMessage {
+    return ControlPlaneClient.parseAgentMessageEnvelope(value);
+  }
+
+  static parseAgentMessageEnvelope(value: unknown): AgentMessage {
     const fail = (): never => { throw new ControlPlaneClientError('Malformed control-plane AgentMessage response'); };
     const object = (candidate: unknown): candidate is Record<string, unknown> =>
       candidate !== null && typeof candidate === 'object' && !Array.isArray(candidate);
     if (!object(value) || value.kind !== 'AgentMessage' || !object(value.metadata) || !object(value.spec)) return fail();
     const metadata = value.metadata;
     const spec = value.spec;
+    if (spec.status === 'acknowledged') {
+      throw new ControlPlaneClientError('Acknowledgement is retired. Update the selected backend to migrate messages to open/closed.');
+    }
     const source = object(spec.legacy_source) ? spec.legacy_source : undefined;
     const preservedLegacyBody = typeof spec.description === 'string' && spec.description.length > 0
       && source?.migration_version === 3 && object(source.row)
@@ -1944,7 +1985,7 @@ export class ControlPlaneClient {
           || (spec.due_at as number) > 8_640_000_000_000 || !(spec.recommended_action as string).trim()
         : spec.due_at !== undefined)
       || !['info', 'warning', 'error'].includes(spec.severity as string)
-      || !['open', 'acknowledged', 'resolved'].includes(spec.status as string)
+      || !['open', 'resolved'].includes(spec.status as string)
       || typeof spec.attention !== 'boolean'
       || (spec.attention && (spec.status !== 'open' || spec.category === 'completion'
         || !(spec.recommended_action as string).trim()))
@@ -1963,6 +2004,11 @@ export class ControlPlaneClient {
       || (spec.decision.reason !== undefined && typeof spec.decision.reason !== 'string')
       || !Number.isSafeInteger(spec.decision.decided_at) || (spec.decision.decided_at as number) < 0
       || Object.keys(spec.decision).some((key) => !['outcome', 'decided_by', 'reason', 'decided_at'].includes(key)))) return fail();
+    const card = spec.card === undefined ? null : agentMessageCardSchema.safeParse(spec.card);
+    if (card && !card.success) return fail();
+    if (card?.success && card.data.type === 'placement'
+      && (spec.category !== 'request' || (spec.topics as string[]).length !== 1
+        || spec.dedupe_key !== `topic-placement:${(spec.topics as string[])[0]}`)) return fail();
     return {
       id: metadata.id,
       agent_id: spec.agent_id as string,
@@ -1972,6 +2018,7 @@ export class ControlPlaneClient {
       description: spec.description as string,
       recommended_action: spec.recommended_action as string,
       category: spec.category as AgentMessageCategory,
+      ...(card?.success ? { card: card.data } : {}),
       ...(typeof spec.due_at === 'number' ? { due_at: spec.due_at } : {}),
       severity: spec.severity as AgentMessageSeverity,
       status: spec.status as AgentMessageStatus,

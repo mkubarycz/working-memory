@@ -143,11 +143,31 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
         getActivePanel: async () => (${JSON.stringify(panel)}),
         getChatHistory: async () => ({ journals: [] }),
         getAgentMessages: async () => [],
-        setAgentMessageStatus: async (id, status) => { (state.statusCalls ??= []).push({id,status}); },
+        setAgentMessageStatus: async (id, status) => {
+          (state.statusCalls ??= []).push({id,status});
+          for(const document of Object.values(state.platformVMs ?? {})) {
+            for(const message of document.agentMessages ?? []) if(message.id===id) {
+              message.status=status;message.resourceVersion=(message.resourceVersion ?? 1)+1;
+            }
+          }
+        },
         recordAgentMessageDecision: async (id, decision) => { (state.decisions ??= []).push({id,decision}); },
         snoozeAgentMessage: async (id, dueAt) => { (state.snoozes ??= []).push({id,dueAt}); },
         listContainerApps: async () => [],
         getInstanceFeatures: async () => ({ hostTasks: false, search: false }),
+        refreshPlacementCard: async (id,version,choice) => {
+          const result=choice?.preview ?? await window.workingMemory.suggestTopicPlacement(id);
+          if(choice?.decision==='accept'){
+            const selected=result.suggestions[0];
+            state.applied={id,expectedResourceVersion:version,parent:selected.parent,workstream:selected.workstream};
+            return {result,message:null,decision:'accept'};
+          }
+          return {result,...(choice?{decision:choice.decision}:{}),message:{id:'placement-apply',agent_id:'placement-agent',agent_name:'Working Memory placement',
+            title:'Placement suggestion',description:'Suggested destination',recommended_action:'Review and Apply',
+            category:'request',severity:'info',attention:false,status:'open',topics:[id],relations:[],
+            created_at:1,updated_at:1,created_by:'system',dedupe_key:'topic-placement:'+id,resourceVersion:1,
+            card:{type:'placement',result}}};
+        },
         suggestTopicPlacement: async () => ({ state: 'ready', sourceVersion: state.version ?? 1, limited: false,
           suggestions: [{ parent: null, workstream: { id: 'destination', title: 'Destination', resourceVersion: 1 },
             similarity: 0.8, confidence: { level: 'high', reason: 'Fixture evidence' },
@@ -200,7 +220,10 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           window.webContents.on('console-message', event => console.error(event.message));
           const contents = window.webContents;
           try {
-          const evaluate = code => window.webContents.executeJavaScript(code);
+          const evaluate = async code => {
+            try { return await window.webContents.executeJavaScript(code); }
+            catch(error) { throw new Error('Renderer evaluation failed: '+code,{cause:error}); }
+          };
           const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
           async function wait(code) {
             const until = Date.now() + 10_000;
@@ -262,17 +285,21 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           await window.loadURL(url);
           await wait('document.querySelectorAll(".document-tab").length === 4');
           if (${alertContext}) {
+            window.webContents.debugger.attach('1.3');
+            await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
             await wait('innerWidth===1400 && innerHeight===900');
             await evaluate(\`{
               const state=window.__tabsTest;
-              const refs=[{id:'z-primary',title:'Z first authored Topic with a deliberately long title that must ellipsize without hiding the additional linked Topic count'},
+              const refs=[{id:'z-primary',title:'Z first authored Topic with a deliberately long title that must ellipsize without hiding the additional linked Topic count',topicType:'bug-type',icon:'bug'},
                 {id:'a-secondary',title:'A second Topic'},{id:'third-topic',title:'Third Topic'},{id:'fourth-topic',title:'Fourth Topic'}];
               const message=(id,title,extra={})=>({id,title,agentId:'agent',agentName:'Context Agent',
                 description:'**'+id+' exact alert body**',recommendedAction:'Review '+id,status:'open',category:'completion',
                 severity:'info',attention:false,createdAt:1,updatedAt:1,topics:refs.map(ref=>ref.id),relations:[],topicReferences:refs,...extra});
-              const target=message('specific-alert','Specific workstream alert');
-              const other=message('other-alert','Other alert on the same Topic');
-              const fresh=message('fresh-alert','Alert newer than the cached Topic');
+              const target=message('specific-alert','Fix delivered locally - pending QA',
+                {agentName:'Coding Agent Commander',createdAt:Math.floor(Date.now()/1000)-120});
+              const other=message('other-alert','Fix delivered locally - pending QA');
+              const fresh=message('fresh-alert','Alert newer than the cached Topic',
+                {agentName:'Coding Agent Commander with a long display name ' + 'LongAgentName'.repeat(30)});
               const wide=message('wide-alert','Workstream notice',{topics:[],topicReferences:[]});
               const missing=message('missing-alert','Missing primary Topic',{topics:['missing','a-secondary'],topicReferences:[
                 {id:'missing',title:null,unavailableReason:'Topic is missing or not readable.'},refs[1]]});
@@ -293,9 +320,35 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await wait('document.querySelector(".message-topic-link")');
             const card = id => 'document.querySelector(\\'.document-host article[data-agent-message-id="'+id+'"]\\')';
             const target = card('specific-alert');
+            const carouselViewport='document.querySelector(".document-host .agent-message-viewport")';
+            async function carouselKey(name){
+              await wait(carouselViewport+'.getAttribute("aria-busy")==="false"');
+              await wait('document.getAnimations().every(a=>a.playState==="finished")');
+              await evaluate(carouselViewport+'.focus()');
+              const keys={Home:['Home',36],End:['End',35],ArrowRight:['ArrowRight',39]};const [code,v]=keys[name];
+              for(const type of ['keyDown','keyUp'])await window.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type,key:code,code,windowsVirtualKeyCode:v});
+              await wait('new Promise(resolve=>{const a=[];const sample=()=>{a.push(document.querySelector(".document-host .agent-message-tile").getBoundingClientRect().left);if(a.length<8)requestAnimationFrame(sample);else resolve(Math.max(...a)-Math.min(...a)<.5);};sample();})');
+              if(!await evaluate('document.querySelector(".document-host .expanded")!==null')){
+                await wait('document.querySelector(".document-host .magnified")?.dataset.messageId===document.querySelector(".document-host .is-snapped")?.dataset.messageId');
+                await wait('document.getAnimations().every(a=>a.playState==="finished")');
+              }
+            }
             async function nativeClick(expression, background=false) {
+              const slide=await evaluate(\`(\${expression}).closest('.agent-message-tile')?.dataset.messageId ?? null\`);
+              if(slide){
+                const inside='(()=>{const e=document.querySelector(\\'.agent-message-tile[data-message-id="'+slide+'"]\\'),r=e.getBoundingClientRect(),v='+carouselViewport+'.getBoundingClientRect();return r.left>=v.left-1&&r.right<=v.right+1;})()';
+                if(!await evaluate(inside)){
+                  await carouselKey('Home');
+                  for(let i=0;i<10&&!await evaluate(inside);i++)await carouselKey('ArrowRight');
+                  await wait(inside);
+                }
+              }
+              await evaluate(\`(()=>{const e=\${expression};if(!e)throw new Error('Missing native target');if(e.closest('[role=menu]')&&!e.checkVisibility())e.closest('article').querySelector('summary[aria-label="More card actions"]').click();})()\`);
+              await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+              await evaluate(\`\${expression}.scrollIntoView({block:'center',inline:'center',behavior:'instant'})\`);
+              await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
               const point=await evaluate(\`(() => {
-                const element=\${expression};element.scrollIntoView({block:'center',inline:'center',behavior:'instant'});
+                const element=\${expression};
                 const r=element.getBoundingClientRect();
                 const x=Math.round(r.left+(\${background}?8:r.width/2)),y=Math.round(\${background}?r.bottom-5:r.top+r.height/2);
                 return {x,y,hit:element.contains(document.elementFromPoint(x,y))};
@@ -313,7 +366,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             const assertExpanded = async id => {
               await wait('document.querySelector(".document-host .agent-message-tile.expanded")?.dataset.messageId==='+JSON.stringify(id));
               await wait('document.getAnimations().every(animation=>animation.playState==="finished")');
-              await wait('(() => {const tile=document.querySelector(".document-host .agent-message-tile.expanded"),r=tile.getBoundingClientRect(),s=tile.parentElement.getBoundingClientRect();return r.left>=s.left-3&&r.right<=s.right+3;})()');
+              await wait('(() => {const tile=document.querySelector(".document-host .agent-message-tile.expanded"),r=tile.getBoundingClientRect(),s=tile.closest(".agent-message-viewport").getBoundingClientRect();return Math.abs(r.left-s.left)<1&&Math.abs(r.right-s.right)<1&&Math.abs(r.width-s.width)<1;})()');
               assert.ok((await selected()).startsWith('Z first authored Topic'));
               assert.ok(await evaluate('document.querySelector(".document-tab.selected .document-tab-select").title.includes("working-memory://open/topic/z-primary")'));
               assert.equal(await evaluate('document.querySelectorAll(".document-host .agent-message-tile.expanded").length'),1);
@@ -322,18 +375,88 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
               assert.ok(await evaluate('(() => {const r='+card(id)+'.querySelector(".message-details .markdown-body").getBoundingClientRect();return r.height>0&&r.top>=0&&r.top<innerHeight;})()'),
                 'The specific expanded alert body must be visible in the actual Topic page viewport');
             };
+            const assertMetadataContained = async (id, wrapped = false) => {
+              const geometry = await evaluate('(() => {const card='+card(id)+',meta=card.querySelector(".message-meta"),bounds=meta.getBoundingClientRect(),outer=card.getBoundingClientRect();const rects=[...meta.querySelectorAll(".message-from,time")].flatMap(element=>{const range=document.createRange();range.selectNodeContents(element);return [...range.getClientRects()].map(r=>({left:r.left,right:r.right,top:r.top,bottom:r.bottom}));});return {text:meta.innerText,height:bounds.height,left:bounds.left,right:bounds.right,top:bounds.top,bottom:bounds.bottom,rects,contained:card.scrollWidth<=card.clientWidth&&bounds.left>=outer.left&&bounds.right<=outer.right&&bounds.top>=outer.top&&bounds.bottom<=outer.bottom};})()');
+              assert.equal(geometry.text.includes('Received'),false);
+              const compact=await evaluate(card(id)+'.classList.contains("compact")');
+              assert.equal(await evaluate(card(id)+'.querySelector(".message-from")!==null'),!compact);
+              if(compact)assert.equal(geometry.text.trim(),await evaluate(card(id)+'.querySelector("time").innerText.trim()'));
+              assert.ok(geometry.contained);
+              assert.ok(geometry.rects.every(r=>r.left>=geometry.left-1&&r.right<=geometry.right+1&&r.top>=geometry.top-1&&r.bottom<=geometry.bottom+1),
+                'All agent/timestamp text remains visible inside its natural metadata box: '+JSON.stringify(geometry));
+              if (wrapped) assert.ok(new Set(geometry.rects.map(r=>Math.round(r.top))).size>1,
+                'Long metadata must actually wrap, not clip or ellipsize');
+            };
+            const assertCollapsedHeights = async () => {
+              const heights=await evaluate('[...document.querySelectorAll(".document-host .agent-message-tile article")].map(card=>card.getBoundingClientRect().height)');
+              assert.ok(Math.max(...heights)-Math.min(...heights)<1,
+                'Magnified and ordinary collapsed cards share the natural tallest height: '+JSON.stringify(heights));
+            };
             assert.equal(await selected(),'Alert source');
             assert.ok(await evaluate('document.querySelector(".document-tab.selected").classList.contains("preview")'));
             const sourceOrder = await order();
+            await wait('Math.abs('+target+'.getBoundingClientRect().width-420)<1');
             assert.ok(await evaluate(target+'.querySelector(".message-topic-link").textContent.startsWith("Z first authored")'));
             assert.equal(await evaluate(target+'.querySelector(".more-topics").textContent'),'+3 more');
-            assert.equal(await evaluate(target+'.querySelector(".message-title").getAttribute("aria-expanded")'),null);
-            assert.ok((await evaluate(target+'.querySelector(".message-title").getAttribute("aria-label")')).startsWith('Open Topic: Z first'));
+            assert.equal(await evaluate(target+'.querySelector(".message-title").getAttribute("aria-expanded")'),'false');
+            assert.ok(await evaluate(target+'.querySelector(".message-title").getAttribute("aria-controls")'));
             assert.equal(await evaluate(target+'.querySelector(".message-details").innerText'),'');
-            assert.ok(await evaluate('(() => {const link='+target+'.querySelector(".message-topic-link");return link.scrollWidth>link.clientWidth && getComputedStyle(link).textOverflow==="ellipsis" && link.title===link.textContent;})()'));
+            assert.ok(await evaluate('(() => {const link='+target+'.querySelector(".message-topic-link"),text=link.querySelector(".message-topic-title");return text.scrollWidth>text.clientWidth && getComputedStyle(text).textOverflow==="ellipsis" && link.title===text.textContent;})()'));
+            await evaluate('document.fonts.ready');
+            assert.ok(await evaluate('(() => {const link='+target+'.querySelector(".message-topic-link"),icon=link.querySelector(".codicon-bug"),r=icon?.getBoundingClientRect(),text=link.querySelector(".message-topic-title").getBoundingClientRect();return icon?.getAttribute("aria-hidden")==="true" && getComputedStyle(icon,"::before").content.length>2 && document.fonts.check("16px codicon") && r.width>=16 && r.right<text.left && getComputedStyle(icon).color===getComputedStyle(link).color && getComputedStyle(link).color==="rgb(189, 31, 102)";})()'),
+              'The actual Topic type glyph, not a substitute or color-only marker, precedes the pink Topic title');
+            assert.ok(await evaluate('(() => {const icon='+card('late-alert')+'.querySelector(".message-topic-link .codicon-symbol-key");return icon && getComputedStyle(icon,"::before").content.length>2;})()'),
+              'Linked Topics without type metadata retain the standard fallback glyph');
+            await nativeClick(target+'.querySelector("summary[aria-label=\\\\"More card actions\\\\"]")');
+            const openGlyph = await evaluate('(() => {const button='+target+'.querySelector(".show-full-alert"),icons=[...button.querySelectorAll(".codicon")],icon=icons[0],r=icon.getBoundingClientRect(),b=button.getBoundingClientRect();const before=getComputedStyle(icon,"::before");return {count:icons.length,text:button.textContent.trim(),glyph:before.content.codePointAt(1),font:before.fontFamily,after:getComputedStyle(icon,"::after").content,width:r.width,height:r.height,dy:(r.top+r.bottom-b.top-b.bottom)/2,contained:r.left>=b.left+1&&r.right<=b.right-1&&r.top>=b.top+1&&r.bottom<=b.bottom-1};})()');
+            assert.equal(openGlyph.count,1);
+            assert.equal(openGlyph.text,'Open Topic');
+            assert.equal(openGlyph.glyph,0xea94,'Open Topic emits the established go-to-file font glyph');
+            assert.equal(openGlyph.font,'codicon');
+            assert.ok(['none','normal'].includes(openGlyph.after),'No stray second glyph layer');
+            assert.equal(openGlyph.width,16);
+            assert.equal(openGlyph.height,16);
+            assert.ok(openGlyph.contained && Math.abs(openGlyph.dy)<1,
+              'The complete Open Topic glyph is centered and unclipped in its action button: '+JSON.stringify(openGlyph));
+            const iconCaptureRect=await evaluate('(() => {const r='+target+'.querySelector(".show-full-alert .codicon").getBoundingClientRect();return {x:Math.floor(r.left),y:Math.floor(r.top),width:Math.ceil(r.right)-Math.floor(r.left),height:Math.ceil(r.bottom)-Math.floor(r.top)};})()');
+            await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+            const renderedIcon=await window.webContents.capturePage(iconCaptureRect);
+            await evaluate('(() => {const icon='+target+'.querySelector(".show-full-alert .codicon");icon.classList.replace("codicon-go-to-file","codicon-reference");icon.textContent=String.fromCodePoint(0xea94);})()');
+            await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+            const referenceIcon=await window.webContents.capturePage(iconCaptureRect);
+            await evaluate('(() => {const icon='+target+'.querySelector(".show-full-alert .codicon");icon.textContent="";icon.classList.replace("codicon-reference","codicon-go-to-file");})()');
+            const inkMask = image => {
+              const pixels=image.toBitmap();
+              return Buffer.from(Array.from({length:pixels.length/4},(_,index)=>
+                Number(pixels[index*4]<128&&pixels[index*4+1]<128&&pixels[index*4+2]<128)));
+            };
+            const actualInk=inkMask(renderedIcon),referenceInk=inkMask(referenceIcon);
+            const differentPixels=[...actualInk].filter((pixel,index)=>pixel!==referenceInk[index]).length;
+            assert.equal(differentPixels,0,
+              'The painted Open Topic silhouette matches the single established glyph without stray or stacked fragments: '+JSON.stringify({rect:iconCaptureRect,actual:actualInk.filter(Boolean).length,reference:referenceInk.filter(Boolean).length}));
+            assert.ok(actualInk.filter(Boolean).length>8,'The Open Topic glyph must actually paint, not render an empty font box');
+            await assertCollapsedHeights();
+            await assertMetadataContained('specific-alert');
+            assert.equal(await evaluate(target+'.querySelector(".message-time").textContent'),'2 minutes ago');
+            const widths=await evaluate('["specific-alert","other-alert"].map(id=>document.querySelector(\\'.document-host article[data-agent-message-id="\\'+id+\\'"]\\').getBoundingClientRect().width)');
+            assert.ok(Math.abs(widths[0]-420)<1&&Math.abs(widths[1]-240)<1,JSON.stringify(widths));
+            await carouselKey('End');
+            await wait('(()=>{const r='+card('fresh-alert')+'.getBoundingClientRect(),v='+carouselViewport+'.getBoundingClientRect();return r.right<=v.right+1&&r.left>=v.left-1;})()');
+            await assertCollapsedHeights();
+            await assertMetadataContained('fresh-alert');
+            await evaluate('document.querySelector(".document-host .agent-message-callouts").style.width="280px"');
+            await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+            await carouselKey('End');
+            await wait('(()=>{const r='+card('fresh-alert')+'.getBoundingClientRect(),v='+carouselViewport+'.getBoundingClientRect();return r.right<=v.right+1&&r.left>=v.left-1;})()');
+            await assertCollapsedHeights();
+            await assertMetadataContained('fresh-alert');
+            assert.ok(await evaluate('(()=>{const v='+carouselViewport+',active=v.querySelector(".magnified");return v.querySelectorAll(".magnified").length===1&&Math.abs(active.getBoundingClientRect().width-v.clientWidth)<1;})()'),'Narrow viewports cap the single native active card without clipping');
+            await evaluate('document.querySelector(".document-host .agent-message-callouts").style.width=""');
+            await carouselKey('Home');
+            await wait('Math.abs('+target+'.getBoundingClientRect().left-'+carouselViewport+'.getBoundingClientRect().left)<1');
             assert.ok(await evaluate('(() => {const card='+target+',more=card.querySelector(".more-topics").getBoundingClientRect(),r=card.getBoundingClientRect();return more.right<=r.right&&more.width>0&&card.scrollWidth<=card.clientWidth;})()'));
-            assert.ok(await evaluate('(() => {const card='+target+',header=card.querySelector("header"),controls=header.querySelector(".header-controls"),r=controls.getBoundingClientRect(),buttons=[...controls.querySelectorAll("button")].map(button=>button.getBoundingClientRect());return Math.abs(r.right-card.getBoundingClientRect().right+11)<2&&buttons.every(button=>Math.abs(button.top-r.top)<1&&button.right<=r.right)&&header.contains(card.querySelector("[aria-label=Acknowledge]"))&&header.contains(card.querySelector("[aria-label=Resolve]"))&&header.contains(card.querySelector(".show-full-alert"));})()'));
-            await nativeClick(target+'.querySelector(".message-topic-link")');
+            assert.ok(await evaluate('(() => {const card='+target+',controls=card.querySelector(".header-controls"),r=controls.getBoundingClientRect(),buttons=[...controls.querySelectorAll(":scope > button,:scope > details > summary")].map(button=>button.getBoundingClientRect());return Math.abs(r.right-card.getBoundingClientRect().right+11)<2&&buttons.length<=3&&buttons.every(button=>Math.abs(button.top-r.top)<1&&button.right<=r.right)&&!card.querySelector("[aria-label=Acknowledge]");})()'));
+            await nativeClick(target+'.querySelector(".show-full-alert")');
             await assertExpanded('specific-alert');
             const destinationTitle = await selected();
             const sourceIndex = sourceOrder.indexOf('Alert source');
@@ -344,13 +467,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
               'An alert destination is a link-opened permanent tab, not a replacement preview');
             const tabOrder=await order();
             await selectSource();
-            for (const [index, action, status] of [[0,'Acknowledge','acknowledged'],[1,'Resolve','resolved']]) {
-              await nativeClick(target+'.querySelector("header [aria-label='+action+']")');
-              await wait('window.__tabsTest.statusCalls?.length==='+JSON.stringify(index+1));
-              assert.deepEqual(await evaluate('window.__tabsTest.statusCalls['+index+']'),{id:'specific-alert',status});
-              assert.equal(await selected(),'Alert source','Header status actions must not navigate');
-              assert.equal(await evaluate('document.querySelector(".document-host .agent-message-tile.expanded")'),null);
-            }
+            assert.equal(await evaluate(target+'.querySelector("[aria-label=Acknowledge]")'),null);
             await nativeClick(card('reminder-alert')+'.querySelector("[aria-label=Snooze]")');
             await wait('document.querySelector("dialog[open]")');
             assert.equal(await selected(),'Alert source','Snooze must not navigate');
@@ -364,28 +481,34 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             assert.equal(await evaluate('window.__tabsTest.decisions[0].id'),'approval-alert');
             await nativeClick(target+'.querySelector(".message-topic-link")');
             await assertExpanded('specific-alert');
-            await nativeClick(target+'.querySelector(".show-full-alert")');
+            await nativeClick(target+'.querySelector(".message-title")');
             await wait('!document.querySelector(".document-host .agent-message-tile.expanded")');
             await delay(250);
             assert.equal(await evaluate('document.querySelector(".document-host .agent-message-tile.expanded")'),null,
               'The one-shot reveal must not reopen an alert the user minimized');
             await selectSource();
-            await nativeClick(card('other-alert')+'.querySelector(".message-title")');
+            await nativeClick(card('other-alert')+'.querySelector(".show-full-alert")');
             await assertExpanded('other-alert');
             assert.deepEqual(await order(),tabOrder,'Existing Topic tab must be reused without relocation or duplication');
             await selectSource();
             await nativeClick(target,true);
-            await assertExpanded('specific-alert');
-            assert.deepEqual(await order(),tabOrder,'Card background opens the same first Topic');
-            await selectSource();
+            await wait('document.querySelector(".document-host .agent-message-tile.expanded")?.dataset.messageId==="specific-alert"');
+            assert.equal(await selected(),'Alert source','Card background expands inline, not a popup or navigation');
+            await nativeClick(target+'.querySelector(".message-title")');
+            await wait('!document.querySelector(".document-host .agent-message-tile.expanded")');
             await nativeClick(target+'.querySelector(".show-full-alert")');
             await assertExpanded('specific-alert');
             assert.deepEqual(await order(),tabOrder,'The Workstream open icon navigates instead of expanding inline');
             await selectSource();
             const primaryReads=await evaluate('window.__tabsTest.reads.filter(id=>id==="z-primary").length');
             await evaluate('window.__tabsTest.platformVMs["z-primary"].agentMessages.push(window.__tabsTest.platformVMs["alert-source"].agentMessages.find(message=>message.id==="fresh-alert"))');
-            await nativeClick(card('fresh-alert')+'.querySelector(".message-title")');
+            await nativeClick(card('fresh-alert')+'.querySelector(".show-full-alert")');
             await assertExpanded('fresh-alert');
+            await assertMetadataContained('fresh-alert',true);
+            await evaluate('document.querySelector(".document-host .agent-message-callouts").style.width="280px"');
+            await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
+            await assertMetadataContained('fresh-alert',true);
+            await evaluate('document.querySelector(".document-host .agent-message-callouts").style.width=""');
             assert.equal(await evaluate('window.__tabsTest.reads.filter(id=>id==="z-primary").length'),primaryReads+1,
               'A Topic cached before the alert must refresh its messages to reveal the requested alert');
             assert.deepEqual(await order(),tabOrder);
@@ -394,7 +517,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await wait('document.querySelector(".document-tab.preview .document-tab-label")?.textContent==="unrelated-preview"');
             await selectSource();
             const beforeMessage = await order();
-            await nativeClick(card('wide-alert')+'.querySelector(".message-title")');
+            await nativeClick(card('wide-alert')+'.querySelector(".show-full-alert")');
             await wait('document.querySelector(".document-host .kind-badge")?.textContent==="AgentMessage"');
             assert.equal(await selected(),'Workstream notice');
             const messageIndex = beforeMessage.indexOf('Alert source')+1;
@@ -406,7 +529,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await selectSource();
             assert.ok(await evaluate(card('missing-alert')+'.innerText.includes("Topic unavailable")'));
             assert.ok(await evaluate(card('missing-alert')+'.innerText.includes("+1 more")'));
-            await nativeClick(card('missing-alert')+'.querySelector(".message-title")');
+            await nativeClick(card('missing-alert')+'.querySelector(".show-full-alert")');
             await wait('document.querySelector(".document-host h1.title")?.textContent==="Missing primary Topic"');
             assert.equal(await selected(),'Missing primary Topic');
             assert.equal(await evaluate('window.__tabsTest.reads.at(-1)'),'missing-alert');
@@ -414,7 +537,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
               'An unavailable primary must not silently open another Topic');
             await selectSource();
             await evaluate('window.__tabsTest.hold="late-topic"');
-            await nativeClick(card('late-alert')+'.querySelector(".message-title")');
+            await nativeClick(card('late-alert')+'.querySelector(".show-full-alert")');
             await wait('window.__tabsTest.release && window.__tabsTest.reads.includes("late-topic")');
             await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab=>tab.textContent.trim()==="second").click();window.__tabsTest.release()');
             await delay(100);
@@ -429,6 +552,11 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await nativeClick(target+'.querySelector(".message-topic-link")');
             await assertExpanded('specific-alert');
             assert.equal(await evaluate('[...document.querySelectorAll(".document-tab-label")].filter(tab=>tab.textContent.startsWith("Z first")).length'),1);
+            await nativeClick('[...'+target+'.querySelectorAll("button")].find(button=>button.getAttribute("aria-label")==="Close card")');
+            await wait('!'+target);
+            assert.equal(await evaluate('window.__tabsTest.platformVMs["z-primary"].agentMessages.find(message=>message.id==="specific-alert").status'),'resolved');
+            assert.equal(await evaluate('window.__tabsTest.platformVMs["z-primary"].status'),'open');
+            window.webContents.debugger.detach();
             console.log('tabs-browser: Workstream first Topic context, specific visible alert reveal, tab reuse, fallback, action isolation, stale navigation and Backlog navigation passed');
             return;
           }
@@ -682,9 +810,10 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
           }
           assert.equal(await evaluate('getComputedStyle(document.querySelector(".active-rail .active-row.selected")).backgroundColor'), 'rgb(248, 223, 128)');
           window.webContents.debugger.detach();
-          await evaluate('document.querySelector("button[aria-label=Refresh]").click()');
-          await wait('!document.querySelector("button[aria-label=Apply]").disabled');
-          await evaluate('document.querySelector("button[aria-label=Apply]").click()');
+          await evaluate('document.querySelector("summary[aria-label=\\\\"Topic actions\\\\"]").click()');
+          await evaluate('document.querySelector("button[aria-label=\\\\"Refresh placement\\\\"]").click()');
+          await wait('document.querySelector(".placement-review [aria-label=Accept]")?.disabled===false');
+          await evaluate('document.querySelector(".placement-review [aria-label=Accept]").click()');
           await wait('window.__tabsTest.applied?.id==="placement-canonical"');
           assert.equal(await evaluate('document.querySelector(".document-tab.selected").classList.contains("preview")'),false);
           assert((await persisted()).tabs.some(tab=>tab.kind==="topic" && tab.identifier==="placement-canonical"));
