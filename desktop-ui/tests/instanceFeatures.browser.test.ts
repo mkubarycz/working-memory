@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import { build } from 'esbuild';
 import { createServer } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { createRequire } from 'node:module';
@@ -7,6 +8,7 @@ import { promisify } from 'node:util';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
   'refreshes features automatically without overlapping polls, stale updates or hidden save failures',
@@ -14,10 +16,21 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
     const directory = await mkdtemp(join(tmpdir(), 'working-memory-features-browser-'));
+    const embeddingsModule = join(directory, 'embeddings.cjs');
+    const preload = join(directory, 'preload.cjs');
+    await build({
+      entryPoints: [fileURLToPath(new URL('../src/main/localEmbeddings.ts', import.meta.url))],
+      outfile: embeddingsModule, bundle: true, platform: 'node', format: 'cjs', external: ['electron'],
+    });
+    await writeFile(preload, `
+      const {contextBridge,ipcRenderer}=require('electron');
+      contextBridge.exposeInMainWorld('featureEmbeddingBridge',{
+        snapshot:input=>ipcRenderer.invoke('test:embedding-snapshot',input),
+      });
+    `);
     const fixture = `
       import { mount, unmount } from 'svelte';
       import Features from '/src/renderer/documents/FeaturesView.svelte';
-      import { LocalEmbeddings } from '/src/main/localEmbeddings';
       import '/src/renderer/style.css';
       const state = window.__featuresTest = {
         enabled: false, search: false, observability: false, topicPlacementAutoLoad: true, writes: [], reads: 0, activeReads: 0, maxReads: 0, changes: [],
@@ -27,30 +40,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         ownershipConflict: false, recoveries: 0, inspections: 0, timeout: false,
         reports: [], sends: [], failReport: false,
       };
-      const localEmbeddings = new LocalEmbeddings(() => ({
-        endpoint: 'http://127.0.0.1:7717/mcp',
-        client: { async callTool(name) {
-          if (name !== 'wm-embeddings-dashboard') throw new Error('Unexpected embedding request');
-          return { ok: true, result: {
-            endpoint: 'http://host.docker.internal:7716', enabled: state.embeddings, paused: false,
-            configurationKey: 'd'.repeat(64),
-            phase: state.repairFailure ? 'error' : state.embeddings ? 'indexing' : 'disabled',
-            model: 'minilm-l6-v2:1110a243:384:v1', downloadBytes: 0, downloadTotal: 90871461,
-            backend: null, warning: null, rssBytes: null, lastInferenceMs: null, lastSuccessAtMs: null, stats: null,
-            error: state.repairFailure ? 'Host inference service unavailable: connection refused' : null,
-          } };
-        } },
-      }), {
-        async restore() {},
-        async ensure() { throw new Error('Private WSL route blocked'); },
-        readSettings: () => ({ idleTimeoutMinutes: null }),
-        async setRetention() {},
-        usesWslNetworking: () => true,
-      });
       window.workingMemory = {
         async getEmbeddingDashboard() {
           if (state.failEmbeddingPoll) throw new Error('Embedding feature unavailable');
-          return localEmbeddings.snapshot();
+          return window.featureEmbeddingBridge.snapshot({ embeddings: state.embeddings, repairFailure: state.repairFailure });
         },
         async setEmbeddingAction(action) {
           if (state.failEmbeddingSave) { state.failEmbeddingSave = false; throw new Error('Embedding enable failed'); }
@@ -134,11 +127,37 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       if (!address || typeof address === 'string') throw new Error('Features fixture did not bind a TCP port.');
       const script = join(directory, 'features-test.cjs');
       await writeFile(script, `
-        const { app, BrowserWindow } = require('electron');
+        const { app, BrowserWindow, ipcMain } = require('electron');
+        const { LocalEmbeddings } = require(${JSON.stringify(embeddingsModule)});
         const assert = require('node:assert/strict');
+        let embeddingState = { embeddings: false, repairFailure: false };
+        const localEmbeddings = new LocalEmbeddings(() => ({
+          endpoint: 'http://127.0.0.1:7717/mcp',
+          client: { async callTool(name) {
+            if (name !== 'wm-embeddings-dashboard') throw new Error('Unexpected embedding request');
+            return { ok: true, result: {
+              endpoint: 'http://host.docker.internal:7716', enabled: embeddingState.embeddings, paused: false,
+              configurationKey: 'd'.repeat(64),
+              phase: embeddingState.repairFailure ? 'error' : embeddingState.embeddings ? 'indexing' : 'disabled',
+              model: 'minilm-l6-v2:1110a243:384:v1', downloadBytes: 0, downloadTotal: 90871461,
+              backend: null, warning: null, rssBytes: null, lastInferenceMs: null, lastSuccessAtMs: null, stats: null,
+              error: embeddingState.repairFailure ? 'Host inference service unavailable: connection refused' : null,
+            } };
+          } },
+        }), {
+          async restore() {},
+          async ensure() { throw new Error('Private WSL route blocked'); },
+          readSettings: () => ({ idleTimeoutMinutes: null }),
+          async setRetention() {},
+          usesWslNetworking: () => true,
+        });
+        ipcMain.handle('test:embedding-snapshot', (_event, input) => {
+          embeddingState = input;
+          return localEmbeddings.snapshot();
+        });
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
         app.whenReady().then(async () => {
-          const window = new BrowserWindow({ show: false, webPreferences: { backgroundThrottling: false } });
+          const window = new BrowserWindow({ show: false, webPreferences: { preload: ${JSON.stringify(preload)}, backgroundThrottling: false } });
           const evaluate = async code => {
             try { return await window.webContents.executeJavaScript(code); }
             catch (error) { throw new Error('Renderer evaluation failed: ' + code, { cause: error }); }
