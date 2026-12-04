@@ -200,8 +200,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                     return Math.max(...positions)-Math.min(...positions)<1;
                   }),ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");
                   if(performance.now()-start>=5000)finish(new Error('Motion probe exceeded 5000ms'));
-                  // Register after this callback batch so an ongoing Embla loop precedes the observer.
-                  else if(performance.now()-start<300||!stable||!ready)setTimeout(schedule,0);
+                  // Preserve the observer's callback order instead of switching sides of a running loop.
+                  else if(performance.now()-start<300||!stable||!ready)schedule();
                   else finish();
                 }catch(error){finish(error);}
               };
@@ -280,6 +280,14 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             console.log('Same-frame 25px control: '+JSON.stringify({duplicateRate,before:duplicated[0].t,after:duplicated[1].t}));
             assert.ok(duplicateRate<6,'An unpresented same-frame DOM update is not a one-millisecond rendered jump');
             assert.ok(Math.abs(duplicated[1].slides[0].left-duplicated[0].slides[0].left-25)<1,'Keep the pre-input baseline and observe the 25px change on the next rendered frame');
+            const linear=await recordMotion(async()=>evaluate(\`(()=>{
+              const track=document.querySelector(".agent-message-slider");let distance=0;
+              const step=()=>{distance=Math.min(400,distance+64);track.style.translate=-distance+"px";if(distance<400)requestAnimationFrame(step);};
+              requestAnimationFrame(step);
+            })()\`));
+            const linearRate=visibleMotion(linear).speed;
+            console.log('Frame-step calibration: '+JSON.stringify({linearRate}));
+            assert.ok(linearRate<6,'A 64px/frame rAF reference must not gain a false double step from observer reordering: '+JSON.stringify({linearRate,samples:linear}));
             // A preceding rAF callback can stall delivery while the compositor keeps linear motion.
             const hitched=await recordMotion(async()=>{},'hitch');
             assert.ok(hitched.every(sample=>Math.abs(sample.t-sample.frameTime)<.001),
