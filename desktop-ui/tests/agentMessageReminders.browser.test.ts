@@ -27,7 +27,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
       import '/src/renderer/style.css';
       document.addEventListener('emblaInit',event=>{
         window.__transportMoving=false;
-        event.detail.on('scroll',()=>{window.__transportMoving=true;});
+        event.detail.on('scroll',()=>{window.__transportMoving=true;window.__observeMotion?.();});
         event.detail.on('reInit',()=>{window.__transportMoving=false;});
         event.detail.on('settle',()=>queueMicrotask(()=>{window.__transportMoving=false;}));
         event.detail.on('select',()=>{
@@ -148,10 +148,13 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
           async function recordMotion(action,control='input'){
             await evaluate(\`(()=>{let started,startFailed;window.__motionStarted=new Promise((resolve,reject)=>{started=resolve;startFailed=reject;});window.__motion=new Promise((resolve,reject)=>{
               const samples=[],start=performance.now(),track=document.querySelector(".agent-message-slider");
+              const observeRender=['input','jump'].includes(\${JSON.stringify(control)});
+              window.__motionActionDone=false;
               const animation=\${JSON.stringify(control)}==='hitch'?track.animate([{translate:'0px'},{translate:'-240px'}],{duration:200,easing:'linear',fill:'forwards'}):null;
-              let attempts=0,finished=false;
+              let attempts=0,finished=false,baselineFrozen=false;
               const finish=error=>{
                 if(finished)return;finished=true;clearTimeout(deadline);
+                window.__observeMotion=null;
                 animation?.cancel();track.style.translate='';
                 if(error){if(!samples.length)startFailed(error);reject(error);}
                 else resolve(samples);
@@ -166,13 +169,36 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                   viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
                   active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")};
               };
-              const observe=observation=>{
+              const observe=(observation,rendered=false)=>{
                 if(!Number.isFinite(observation.t))throw new Error('Document frame time must be finite');
                 if(samples.length&&observation.t<samples.at(-1).t)throw new Error('Document frame time must not regress');
-                // Retain the first rendered observation, especially the pre-input baseline.
-                if(samples.length&&observation.t===samples.at(-1).t)return false;
+                if(samples.length&&observation.t===samples.at(-1).t){
+                  // Prefer the actual render in this frame, never overwriting the released pre-input baseline.
+                  if(rendered&&(samples.length>1||!baselineFrozen))samples[samples.length-1]=observation;
+                  return false;
+                }
                 samples.push(observation);return true;
               };
+              const capture=(frameTime,callbackTime,legacyX,rendered=false)=>{
+                const observation={...read(frameTime,callbackTime,legacyX),rendered},first=!samples.length;
+                observe(observation,rendered);
+                if(first){
+                  const release=()=>{baselineFrozen=true;started(true);};
+                  if(\${JSON.stringify(control)}==='input')setTimeout(release,0);else release();
+                  if(['duplicate','jump'].includes(\${JSON.stringify(control)})){
+                    track.style.translate=\${JSON.stringify(control)}==='jump'?'720px':'25px';
+                    const duplicate=read(frameTime,performance.now());
+                    if(duplicate.t!==observation.t)throw new Error('Control must update DOM within the same document frame');
+                    observe(duplicate);
+                    if(\${JSON.stringify(control)}==='jump')window.__observeMotion?.();
+                  }
+                }
+              };
+              window.__observeMotion=observeRender?()=>{
+                if(finished)return;
+                try{capture(document.timeline.currentTime,performance.now(),undefined,true);}
+                catch(error){finish(error);}
+              }:null;
               const schedule=()=>{
                 if(finished)return;
                 if(\${JSON.stringify(control)}==='hitch'&&attempts===1)requestAnimationFrame(()=>{const end=performance.now()+75;while(performance.now()<end){}});
@@ -184,21 +210,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                 const callbackTime=performance.now(),legacyX=\${JSON.stringify(control)}==='hitch'?document.querySelector(".agent-message-tile").getBoundingClientRect().left:undefined;
                 // Read in the frame's animation phase; later tasks can expose a synthesized timeline tick.
                 try{
-                  const observation=read(frameTime,callbackTime,legacyX),first=!samples.length;
-                  observe(observation);
-                  if(first){
-                    started(true);
-                    if(['duplicate','jump'].includes(\${JSON.stringify(control)})){
-                      track.style.translate=\${JSON.stringify(control)}==='jump'?'720px':'25px';
-                      const duplicate=read(frameTime,performance.now());
-                      if(duplicate.t!==observation.t)throw new Error('Control must update DOM within the same document frame');
-                      observe(duplicate);
-                    }
-                  }
+                  capture(frameTime,callbackTime,legacyX);
                   const tail=samples.slice(-10),stable=tail.length===10&&samples.at(-1).slides.every(slide=>{
                     const positions=tail.map(sample=>sample.slides.find(value=>value.id===slide.id).left);
                     return Math.max(...positions)-Math.min(...positions)<1;
-                  }),ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");
+                  }),ready=window.__motionActionDone&&!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");
                   if(performance.now()-start>=5000)finish(new Error('Motion probe exceeded 5000ms'));
                   // Preserve the observer's callback order instead of switching sides of a running loop.
                   else if(performance.now()-start<300||!stable||!ready)schedule();
@@ -209,6 +225,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             });})();void 0\`);
             await evaluate('window.__motionStarted');
             await action();
+            await evaluate('window.__motionActionDone=true');
             return evaluate('window.__motion');
           }
           async function motion(gesture,action){
@@ -288,6 +305,18 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             const linearRate=visibleMotion(linear).speed;
             console.log('Frame-step calibration: '+JSON.stringify({linearRate}));
             assert.ok(linearRate<6,'A 64px/frame rAF reference must not gain a false double step from observer reordering: '+JSON.stringify({linearRate,samples:linear}));
+            const stalled=await recordMotion(async()=>evaluate(\`(()=>{
+              const track=document.querySelector(".agent-message-slider");let start,frames=0;
+              const step=time=>{
+                start??=time;const distance=Math.min(400,2*(time-start));track.style.translate=-distance+"px";
+                window.__observeMotion?.();
+                if(++frames===3){const end=performance.now()+75;while(performance.now()<end){}}
+                if(distance<400)requestAnimationFrame(step);
+              };requestAnimationFrame(step);
+            })()\`));
+            const stalledRate=visibleMotion(stalled).speed;
+            console.log('Rendered-frame hitch calibration: '+JSON.stringify({stalledRate}));
+            assert.ok(stalledRate<6,'A rendered 2px/ms reference must not attribute a stalled frame to the next short frame: '+JSON.stringify({stalledRate,samples:stalled}));
             // A preceding rAF callback can stall delivery while the compositor keeps linear motion.
             const hitched=await recordMotion(async()=>{},'hitch');
             assert.ok(hitched.every(sample=>Math.abs(sample.t-sample.frameTime)<.001),
@@ -310,7 +339,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(await evaluate('(()=>{const r='+tile('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'));
             await carouselKey('Home');await resting();
             const wheelPoint=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
-            await motion('horizontal wheel',async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
+            await motion('horizontal wheel',async()=>{for(let i=0;i<3;i++){
+              await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});
+              if(i===0)await evaluate('requestAnimationFrame(()=>{const end=performance.now()+75;while(performance.now()<end){}});void 0');
+              await delay(25);
+            }});
             await magnified();
             await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
             const beforeVertical=await firstLeft();
