@@ -161,6 +161,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                 const viewport=document.querySelector(".agent-message-viewport").getBoundingClientRect();
                 const slides=[...document.querySelectorAll(".agent-message-tile")].map(e=>{const r=e.getBoundingClientRect();return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width};});
                 return{t:document.timeline.currentTime,frameTime,callbackTime,wallTime:performance.now(),legacyX,
+                  animationTime:animation?.currentTime,animationStart:animation?.startTime,animationPending:animation?.pending,
+                  translate:animation?getComputedStyle(track).translate:undefined,
                   viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
                   active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")};
               };
@@ -283,7 +285,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             const hitched=await recordMotion(async()=>{},'hitch');
             const legacyRate=Math.max(...hitched.slice(1).map((s,i)=>Math.max(0,Math.abs(s.legacyX-hitched[i].legacyX)-12)/Math.max(1,s.callbackTime-hitched[i].callbackTime)));
             console.log('Hitch calibration: '+JSON.stringify({legacyRate,visible:visibleMotion(hitched)}));
-            assert.ok(visibleMotion(hitched).speed<6,'Frame-aligned visible motion must tolerate a bounded main-thread hitch');
+            assert.ok(visibleMotion(hitched).speed<6,'Frame-aligned visible motion must tolerate a bounded main-thread hitch: '+JSON.stringify(hitched.map(({slides,...timing})=>({...timing,slides:slides.map(({id,left,right,width})=>({id,left,right,width}))}))));
             const jumped=await recordMotion(async()=>{},'jump');
             const jumpRate=visibleMotion(jumped).speed;
             console.log('Visible jump negative control: '+JSON.stringify({jumpRate}));
