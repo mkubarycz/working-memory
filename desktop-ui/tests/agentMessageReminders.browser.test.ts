@@ -125,6 +125,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             return layout.find(e=>e.active).id;
           }
           function visibleMotion(samples){
+            assert.ok(samples.length>=10,'Motion needs an adequate tail of distinct rendered frames');
+            assert.ok(samples.every(sample=>Number.isFinite(sample.t)),'Document frame times must be finite');
             // Keep each physical edge visible throughout; the offscreen first slide can resize to anchor another card.
             const landmarks=samples[0].slides.flatMap(slide=>['left','right'].map(edge=>({id:slide.id,edge})))
               .filter(({id,edge})=>samples.every(sample=>{
@@ -135,8 +137,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(landmarks.length,'Motion needs a consistent visible card edge, not an offscreen anchor');
             let speed=0;
             for(let i=1;i<samples.length;i++){
-              // Same-frame observations still use the original 1ms floor; no pair is discarded.
-              assert.ok(samples[i].t>=samples[i-1].t,'Document frame time must not regress');
+              assert.ok(samples[i].t>samples[i-1].t,'Every sample must represent a distinct rendered frame');
               for(const {id,edge} of landmarks){
                 const before=samples[i-1].slides.find(slide=>slide.id===id)[edge],after=samples[i].slides.find(slide=>slide.id===id)[edge];
                 speed=Math.max(speed,Math.max(0,Math.abs(after-before)-12)/Math.max(1,samples[i].t-samples[i-1].t));
@@ -145,32 +146,62 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             return {speed,landmarks};
           }
           async function recordMotion(action,control='input'){
-            await evaluate(\`(()=>{let started;window.__motionStarted=new Promise(resolve=>{started=resolve;});window.__motion=new Promise(resolve=>{
+            await evaluate(\`(()=>{let started,startFailed;window.__motionStarted=new Promise((resolve,reject)=>{started=resolve;startFailed=reject;});window.__motion=new Promise((resolve,reject)=>{
               const samples=[],start=performance.now(),track=document.querySelector(".agent-message-slider");
               const animation=\${JSON.stringify(control)}==='hitch'?track.animate([{translate:'0px'},{translate:'-240px'}],{duration:200,easing:'linear',fill:'forwards'}):null;
-              let frame=0;
+              let attempts=0,finished=false;
+              const finish=error=>{
+                if(finished)return;finished=true;clearTimeout(deadline);
+                animation?.cancel();track.style.translate='';
+                if(error){if(!samples.length)startFailed(error);reject(error);}
+                else resolve(samples);
+              };
+              const deadline=setTimeout(()=>finish(new Error('Motion probe exceeded 5000ms with '+samples.length+' distinct rendered frames')),5000);
+              const read=(frameTime,callbackTime,legacyX)=>{
+                const viewport=document.querySelector(".agent-message-viewport").getBoundingClientRect();
+                const slides=[...document.querySelectorAll(".agent-message-tile")].map(e=>{const r=e.getBoundingClientRect();return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width};});
+                return{t:document.timeline.currentTime,frameTime,callbackTime,wallTime:performance.now(),legacyX,
+                  viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
+                  active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")};
+              };
+              const observe=observation=>{
+                if(!Number.isFinite(observation.t))throw new Error('Document frame time must be finite');
+                if(samples.length&&observation.t<samples.at(-1).t)throw new Error('Document frame time must not regress');
+                // Retain the first rendered observation, especially the pre-input baseline.
+                if(samples.length&&observation.t===samples.at(-1).t)return false;
+                samples.push(observation);return true;
+              };
               const schedule=()=>{
-                if(\${JSON.stringify(control)}==='hitch'&&frame===1)requestAnimationFrame(()=>{const end=performance.now()+75;while(performance.now()<end){}});
+                if(finished)return;
+                if(\${JSON.stringify(control)}==='hitch'&&attempts===1)requestAnimationFrame(()=>{const end=performance.now()+75;while(performance.now()<end){}});
+                attempts++;
                 requestAnimationFrame(sample);
               };
               const sample=frameTime=>{
                 const callbackTime=performance.now(),legacyX=\${JSON.stringify(control)}==='hitch'?document.querySelector(".agent-message-tile").getBoundingClientRect().left:undefined;
                 // This task observes the rendered phase after Embla and other rAF callbacks.
                 setTimeout(()=>{
-                  const viewport=document.querySelector(".agent-message-viewport").getBoundingClientRect();
-                  const slides=[...document.querySelectorAll(".agent-message-tile")].map(e=>{const r=e.getBoundingClientRect();return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width};});
-                  samples.push({t:Number(document.timeline.currentTime),frameTime,callbackTime,wallTime:performance.now(),legacyX,
-                    viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
-                    active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")});
-                  if(frame===0)started(true);
-                  if(\${JSON.stringify(control)}==='jump'&&frame===0)track.style.translate='720px';
-                  frame++;
+                  if(finished)return;
+                  try{
+                  const observation=read(frameTime,callbackTime,legacyX),first=!samples.length;
+                  observe(observation);
+                  if(first){
+                    started(true);
+                    if(['duplicate','jump'].includes(\${JSON.stringify(control)})){
+                      track.style.translate=\${JSON.stringify(control)}==='jump'?'720px':'25px';
+                      const duplicate=read(frameTime,performance.now());
+                      if(duplicate.t!==observation.t)throw new Error('Control must update DOM within the same document frame');
+                      observe(duplicate);
+                    }
+                  }
                   const tail=samples.slice(-10),stable=tail.length===10&&samples.at(-1).slides.every(slide=>{
                     const positions=tail.map(sample=>sample.slides.find(value=>value.id===slide.id).left);
                     return Math.max(...positions)-Math.min(...positions)<1;
                   }),ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");
-                  if(performance.now()-start<5000&&(performance.now()-start<300||!stable||!ready))schedule();
-                  else{animation?.cancel();track.style.translate='';resolve(samples);}
+                  if(performance.now()-start>=5000)finish(new Error('Motion probe exceeded 5000ms'));
+                  else if(performance.now()-start<300||!stable||!ready)schedule();
+                  else finish();
+                  }catch(error){finish(error);}
                 },0);
               };
               schedule();
@@ -243,6 +274,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               await toggle('extra-4');await wait('!document.querySelector(".expanded")');await magnified();
             }
             if(scenario==='transport'){
+            const duplicated=await recordMotion(async()=>{},'duplicate');
+            const duplicateRate=visibleMotion(duplicated).speed;
+            console.log('Same-frame 25px control: '+JSON.stringify({duplicateRate,before:duplicated[0].t,after:duplicated[1].t}));
+            assert.ok(duplicateRate<6,'An unpresented same-frame DOM update is not a one-millisecond rendered jump');
+            assert.ok(Math.abs(duplicated[1].slides[0].left-duplicated[0].slides[0].left-25)<1,'Keep the pre-input baseline and observe the 25px change on the next rendered frame');
             // A preceding rAF callback can stall delivery while the compositor keeps linear motion.
             const hitched=await recordMotion(async()=>{},'hitch');
             const legacyRate=Math.max(...hitched.slice(1).map((s,i)=>Math.max(0,Math.abs(s.legacyX-hitched[i].legacyX)-12)/Math.max(1,s.callbackTime-hitched[i].callbackTime)));
@@ -251,6 +287,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             const jumped=await recordMotion(async()=>{},'jump');
             const jumpRate=visibleMotion(jumped).speed;
             console.log('Visible jump negative control: '+JSON.stringify({jumpRate}));
+            assert.ok(Math.abs(jumped[1].slides[0].left-jumped[0].slides[0].left-720)<1,'A same-frame update must not overwrite the baseline or erase the next-frame jump');
             assert.ok(jumpRate>=6,'A deliberate visible positional jump must still fail the unchanged motion limit');
             await frames();
             const initial=await firstLeft();
