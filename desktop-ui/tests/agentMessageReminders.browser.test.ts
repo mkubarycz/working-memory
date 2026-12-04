@@ -124,16 +124,72 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(layout.every(e=>Math.abs(e.width-(e.active?420:240))<1),JSON.stringify(layout));
             return layout.find(e=>e.active).id;
           }
-          async function motion(action){
-            await evaluate('window.__motion=new Promise(resolve=>{const a=[],start=performance.now();const sample=()=>{const t=performance.now();a.push({t,x:document.querySelector(".agent-message-tile").getBoundingClientRect().left,active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")});const tail=a.slice(-10),stable=tail.length===10&&Math.max(...tail.map(s=>s.x))-Math.min(...tail.map(s=>s.x))<1,ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");if(t-start<5000&&(t-start<300||!stable||!ready))requestAnimationFrame(sample);else resolve(a);};sample();});void 0');
+          function visibleMotion(samples){
+            // Keep each physical edge visible throughout; the offscreen first slide can resize to anchor another card.
+            const landmarks=samples[0].slides.flatMap(slide=>['left','right'].map(edge=>({id:slide.id,edge})))
+              .filter(({id,edge})=>samples.every(sample=>{
+                const slide=sample.slides.find(slide=>slide.id===id);
+                return slide&&slide[edge]>=sample.viewport.left&&slide[edge]<=sample.viewport.right
+                  &&slide.bottom>sample.viewport.top&&slide.top<sample.viewport.bottom;
+              }));
+            assert.ok(landmarks.length,'Motion needs a consistent visible card edge, not an offscreen anchor');
+            let speed=0;
+            for(let i=1;i<samples.length;i++){
+              // Same-frame observations still use the original 1ms floor; no pair is discarded.
+              assert.ok(samples[i].t>=samples[i-1].t,'Document frame time must not regress');
+              for(const {id,edge} of landmarks){
+                const before=samples[i-1].slides.find(slide=>slide.id===id)[edge],after=samples[i].slides.find(slide=>slide.id===id)[edge];
+                speed=Math.max(speed,Math.max(0,Math.abs(after-before)-12)/Math.max(1,samples[i].t-samples[i-1].t));
+              }
+            }
+            return {speed,landmarks};
+          }
+          async function recordMotion(action,control='input'){
+            await evaluate(\`(()=>{let started;window.__motionStarted=new Promise(resolve=>{started=resolve;});window.__motion=new Promise(resolve=>{
+              const samples=[],start=performance.now(),track=document.querySelector(".agent-message-slider");
+              const animation=\${JSON.stringify(control)}==='hitch'?track.animate([{translate:'0px'},{translate:'-240px'}],{duration:200,easing:'linear',fill:'forwards'}):null;
+              let frame=0;
+              const schedule=()=>{
+                if(\${JSON.stringify(control)}==='hitch'&&frame===1)requestAnimationFrame(()=>{const end=performance.now()+75;while(performance.now()<end){}});
+                requestAnimationFrame(sample);
+              };
+              const sample=frameTime=>{
+                const callbackTime=performance.now(),legacyX=\${JSON.stringify(control)}==='hitch'?document.querySelector(".agent-message-tile").getBoundingClientRect().left:undefined;
+                // This task observes the rendered phase after Embla and other rAF callbacks.
+                setTimeout(()=>{
+                  const viewport=document.querySelector(".agent-message-viewport").getBoundingClientRect();
+                  const slides=[...document.querySelectorAll(".agent-message-tile")].map(e=>{const r=e.getBoundingClientRect();return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width};});
+                  samples.push({t:Number(document.timeline.currentTime),frameTime,callbackTime,wallTime:performance.now(),legacyX,
+                    viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
+                    active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")});
+                  if(frame===0)started(true);
+                  if(\${JSON.stringify(control)}==='jump'&&frame===0)track.style.translate='720px';
+                  frame++;
+                  const tail=samples.slice(-10),stable=tail.length===10&&samples.at(-1).slides.every(slide=>{
+                    const positions=tail.map(sample=>sample.slides.find(value=>value.id===slide.id).left);
+                    return Math.max(...positions)-Math.min(...positions)<1;
+                  }),ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");
+                  if(performance.now()-start<5000&&(performance.now()-start<300||!stable||!ready))schedule();
+                  else{animation?.cancel();track.style.translate='';resolve(samples);}
+                },0);
+              };
+              schedule();
+            });})();void 0\`);
+            await evaluate('window.__motionStarted');
             await action();
-            const samples=await evaluate('window.__motion');
-            const speed=Math.max(...samples.slice(1).map((s,i)=>Math.max(0,Math.abs(s.x-samples[i].x)-12)/Math.max(1,s.t-samples[i].t)));
-            assert.ok(speed<6,'Native input must not turn a width change into a positional jump: '+JSON.stringify({speed,samples}));
+            return evaluate('window.__motion');
+          }
+          async function motion(gesture,action){
+            const samples=await recordMotion(action);
+            const {speed,landmarks}=visibleMotion(samples);
+            assert.ok(speed<6,'Native '+gesture+' must not turn a width change into a positional jump: '+JSON.stringify({speed,landmarks,samples}));
             const tail=samples.slice(-10);
-            assert.ok(Math.max(...tail.map(s=>s.x))-Math.min(...tail.map(s=>s.x))<1,'Transport must settle without flapping');
+            assert.ok(landmarks.every(({id,edge})=>{
+              const positions=tail.map(sample=>sample.slides.find(slide=>slide.id===id)[edge]);
+              return Math.max(...positions)-Math.min(...positions)<1;
+            }),'Transport must settle without flapping');
             assert.equal(new Set(tail.map(s=>s.active)).size,1,'Native selection must remain stable after settling');
-            console.log('Embla native motion: '+JSON.stringify({maxNormalizedStep:speed,settledLeft:tail.at(-1).x,active:tail.at(-1).active}));
+            console.log('Embla native motion: '+JSON.stringify({gesture,maxNormalizedStep:speed,landmarks,active:tail.at(-1).active}));
           }
           async function visit(id){
             await wait('document.getAnimations().every(a=>a.playState==="finished")');
@@ -187,6 +243,16 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               await toggle('extra-4');await wait('!document.querySelector(".expanded")');await magnified();
             }
             if(scenario==='transport'){
+            // A preceding rAF callback can stall delivery while the compositor keeps linear motion.
+            const hitched=await recordMotion(async()=>{},'hitch');
+            const legacyRate=Math.max(...hitched.slice(1).map((s,i)=>Math.max(0,Math.abs(s.legacyX-hitched[i].legacyX)-12)/Math.max(1,s.callbackTime-hitched[i].callbackTime)));
+            console.log('Hitch calibration: '+JSON.stringify({legacyRate,visible:visibleMotion(hitched)}));
+            assert.ok(visibleMotion(hitched).speed<6,'Frame-aligned visible motion must tolerate a bounded main-thread hitch');
+            const jumped=await recordMotion(async()=>{},'jump');
+            const jumpRate=visibleMotion(jumped).speed;
+            console.log('Visible jump negative control: '+JSON.stringify({jumpRate}));
+            assert.ok(jumpRate>=6,'A deliberate visible positional jump must still fail the unchanged motion limit');
+            await frames();
             const initial=await firstLeft();
             await carouselKey('ArrowRight');await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));
             await resting();assert.equal(await evaluate(viewport+'.scrollLeft'),0,'Embla transport uses transforms, not native horizontal scrolling');
@@ -196,7 +262,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(await evaluate('(()=>{const r='+tile('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'));
             await carouselKey('Home');await resting();
             const wheelPoint=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
-            await motion(async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
+            await motion('horizontal wheel',async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
             await magnified();
             await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
             const beforeVertical=await firstLeft();
@@ -207,17 +273,17 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await magnified();await carouselKey('ArrowRight');
             await wait('[...document.querySelectorAll(".agent-message-tile")].some(e=>e.getAnimations().some(a=>a.playState==="running"))');
             const interrupted=await evaluate('document.querySelector(".is-snapped").dataset.messageId');
-            await motion(async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
+            await motion('wheel during magnification',async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
             assert.notEqual(await magnified(),interrupted,'Wheel input during width transition must advance native selection');
             await magnified();await carouselKey('Home');await magnified();
             await carouselKey('ArrowRight');
             await wait('[...document.querySelectorAll(".agent-message-tile")].some(e=>e.getAnimations().some(a=>a.playState==="running"))');
             const shortDrag=await evaluate('(()=>{const r='+card('approval')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
-            await motion(()=>mouseDrag(shortDrag,-20));
+            await motion('short drag during magnification',()=>mouseDrag(shortDrag,-20));
             assert.equal(await magnified(),'approval','A short interrupted drag keeps its native snap without a reinitialization jump');
             await carouselKey('Home');await magnified();
             const dragPoint=await evaluate('(()=>{const r='+card('extra-0')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
-            await motion(()=>mouseDrag(dragPoint,-300));
+            await motion('title drag',()=>mouseDrag(dragPoint,-300));
             await magnified();
             await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
             assert.equal(await evaluate('document.querySelector(".expanded")'),null,'Dragging a title must not expand it');
