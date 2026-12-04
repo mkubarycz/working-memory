@@ -180,11 +180,10 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                 requestAnimationFrame(sample);
               };
               const sample=frameTime=>{
+                if(finished)return;
                 const callbackTime=performance.now(),legacyX=\${JSON.stringify(control)}==='hitch'?document.querySelector(".agent-message-tile").getBoundingClientRect().left:undefined;
-                // This task observes the rendered phase after Embla and other rAF callbacks.
-                setTimeout(()=>{
-                  if(finished)return;
-                  try{
+                // Read in the frame's animation phase; later tasks can expose a synthesized timeline tick.
+                try{
                   const observation=read(frameTime,callbackTime,legacyX),first=!samples.length;
                   observe(observation);
                   if(first){
@@ -201,10 +200,10 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                     return Math.max(...positions)-Math.min(...positions)<1;
                   }),ready=!window.__transportMoving&&!document.getAnimations().some(a=>a.playState==="running");
                   if(performance.now()-start>=5000)finish(new Error('Motion probe exceeded 5000ms'));
-                  else if(performance.now()-start<300||!stable||!ready)schedule();
+                  // Register after this callback batch so an ongoing Embla loop precedes the observer.
+                  else if(performance.now()-start<300||!stable||!ready)setTimeout(schedule,0);
                   else finish();
-                  }catch(error){finish(error);}
-                },0);
+                }catch(error){finish(error);}
               };
               schedule();
             });})();void 0\`);
@@ -283,6 +282,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(Math.abs(duplicated[1].slides[0].left-duplicated[0].slides[0].left-25)<1,'Keep the pre-input baseline and observe the 25px change on the next rendered frame');
             // A preceding rAF callback can stall delivery while the compositor keeps linear motion.
             const hitched=await recordMotion(async()=>{},'hitch');
+            assert.ok(hitched.every(sample=>Math.abs(sample.t-sample.frameTime)<.001),
+              'Geometry must be captured in its animation frame, not a later task with a near-duplicate document clock');
             const legacyRate=Math.max(...hitched.slice(1).map((s,i)=>Math.max(0,Math.abs(s.legacyX-hitched[i].legacyX)-12)/Math.max(1,s.callbackTime-hitched[i].callbackTime)));
             console.log('Hitch calibration: '+JSON.stringify({legacyRate,visible:visibleMotion(hitched)}));
             assert.ok(visibleMotion(hitched).speed<6,'Frame-aligned visible motion must tolerate a bounded main-thread hitch: '+JSON.stringify(hitched.map(({slides,...timing})=>({...timing,slides:slides.map(({id,left,right,width})=>({id,left,right,width}))}))));

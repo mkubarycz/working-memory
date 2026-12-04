@@ -411,6 +411,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             assert.ok(await evaluate('(() => {const icon='+card('late-alert')+'.querySelector(".message-topic-link .codicon-symbol-key");return icon && getComputedStyle(icon,"::before").content.length>2;})()'),
               'Linked Topics without type metadata retain the standard fallback glyph');
             await nativeClick(target+'.querySelector("summary[aria-label=\\\\"More card actions\\\\"]")');
+            await wait(target+'.querySelector(".menu-items").matches(":popover-open")');
             const openGlyph = await evaluate('(() => {const button='+target+'.querySelector(".show-full-alert"),icons=[...button.querySelectorAll(".codicon")],icon=icons[0],r=icon.getBoundingClientRect(),b=button.getBoundingClientRect();const before=getComputedStyle(icon,"::before");return {count:icons.length,text:button.textContent.trim(),glyph:before.content.codePointAt(1),font:before.fontFamily,after:getComputedStyle(icon,"::after").content,width:r.width,height:r.height,dy:(r.top+r.bottom-b.top-b.bottom)/2,contained:r.left>=b.left+1&&r.right<=b.right-1&&r.top>=b.top+1&&r.bottom<=b.bottom-1};})()');
             assert.equal(openGlyph.count,1);
             assert.equal(openGlyph.text,'Open Topic');
