@@ -208,7 +208,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       optimizeDeps: { include: [
         'svelte', '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
         '@lezer/highlight', '@lezer/markdown', '@codemirror/state', '@codemirror/view',
-        '@codemirror/lang-javascript', '@codemirror/lang-json', 'chrono-node', 'markdown-it', 'turndown', 'zod',
+        '@codemirror/lang-javascript', '@codemirror/lang-json', '@lezer/javascript', '@xyflow/svelte',
+        '@dagrejs/dagre', 'embla-carousel-svelte', 'embla-carousel-wheel-gestures', 'embla-carousel-class-names',
+        'chrono-node', 'markdown-it', 'turndown', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'preferences-browser-fixture',
@@ -226,13 +228,17 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     });
     try {
       await server.listen();
+      await server.transformRequest('/preferences-fixture.js');
+      await server.waitForRequestsIdle();
       const address = server.httpServer?.address();
       if (!address || typeof address === 'string') throw new Error('Preferences fixture did not bind a TCP port.');
       const script = join(directory, 'preferences-test.cjs');
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { once } = require('node:events');
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+        app.on('window-all-closed', () => {});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1400, height: 900 });
           window.webContents.on('console-message', event => console.error(event.message));
@@ -706,13 +712,17 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.equal(await evaluate('window.__preferences.autocompleteCalls'), 0);
           assert.equal(await evaluate('!!document.querySelector("dialog[open], input[aria-label^=New]")'), false);
           console.log('preferences-browser: pinning, Inbox, scoped saves, visibility and native move/copy passed');
-          window.destroy(); app.exit(0);
+          const closed = once(window, 'closed'), destroyed = once(window.webContents, 'destroyed');
+          window.close(); await Promise.all([closed, destroyed]);
+          console.log('preferences-browser: native window and WebContents closed before exit');
+          app.exit(0);
         }).catch(error => { console.error(error); app.exit(1); });
       `);
       const { stdout, stderr } = await promisify(execFile)(executable, [script], {
         timeout: 60_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
       expect(stdout, stderr).toContain('preferences-browser: pinning, Inbox, scoped saves, visibility and native move/copy passed');
+      expect(stdout, stderr).toContain('preferences-browser: native window and WebContents closed before exit');
     } finally {
       await server.close();
       await rm(directory, { recursive: true, force: true });

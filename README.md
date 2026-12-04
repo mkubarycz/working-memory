@@ -117,6 +117,8 @@ login, or backend registry access are needed on the installed computer.
 CI builds Linux ARM64 images for Mac installers and Linux x64 images for
 Windows installers. Local `npm run build` / packaging builds the image using
 Docker first; CI supplies it via `WM_DATA_TIER_IMAGE_ARCHIVE`.
+The CI actions themselves use supported Node 24 runtimes; application build and
+test commands still target Node 22.
 
 Choose **Docker** (the default) or **Podman** under **Settings > System >
 Container Provider**, or in the startup dependency dialog. The selection applies to

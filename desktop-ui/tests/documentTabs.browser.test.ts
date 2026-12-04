@@ -186,7 +186,8 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
         'svelte', '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
         '@lezer/highlight', '@lezer/markdown', '@codemirror/state', '@codemirror/view',
         '@codemirror/lang-javascript', '@codemirror/lang-json', '@xyflow/svelte', '@lezer/javascript',
-        '@dagrejs/dagre', 'chrono-node', 'markdown-it', 'turndown', 'zod',
+        '@dagrejs/dagre', 'embla-carousel-svelte', 'embla-carousel-wheel-gestures', 'embla-carousel-class-names',
+        'chrono-node', 'markdown-it', 'turndown', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'tabs-browser-fixture',
@@ -204,6 +205,8 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
     });
     try {
       await server.listen();
+      await server.transformRequest('/tabs-fixture.js');
+      await server.waitForRequestsIdle();
       const address = server.httpServer?.address();
       if (!address || typeof address === 'string') throw new Error('Tab fixture did not bind a TCP port.');
       const script = join(directory, 'tabs-test.cjs');

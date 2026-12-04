@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const scenarios = [
+  { id: 'reduced', name: 'starts in reduced motion and keeps native selection, repeated Right navigation and inline expansion settled' },
   { id: 'transport', name: 'keeps magnification and native wheel, drag and keyboard transport smooth through interrupted gestures' },
   { id: 'inline', name: 'expands first, middle and last cards inline through repeated Right navigation and responsive resizing' },
   { id: 'structure', name: 'preserves expansion, focus and selectable authored content through removal and reorder' },
@@ -27,7 +28,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
       document.addEventListener('emblaInit',event=>{
         window.__transportMoving=false;
         event.detail.on('scroll',()=>{window.__transportMoving=true;});
-        for(const name of ['settle','reInit'])event.detail.on(name,()=>{window.__transportMoving=false;});
+        event.detail.on('reInit',()=>{window.__transportMoving=false;});
+        event.detail.on('settle',()=>queueMicrotask(()=>{window.__transportMoving=false;}));
+        event.detail.on('select',()=>{
+          if(matchMedia('(prefers-reduced-motion: reduce)').matches)queueMicrotask(()=>{window.__transportMoving=false;});
+        });
       },true);
       const state=$state({
         message:{id:'reminder',agentId:'agent',agentName:'Reminder Agent',title:'Review X, Y, Z',
@@ -62,7 +67,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
     <style>:global(body){overflow:auto;}main{max-width:900px;margin:12px auto;padding:0 8px;}</style>`;
     const server = await createServer({
       configFile: false, root: process.cwd(), logLevel: 'error', cacheDir: join(directory, 'cache'),
-      optimizeDeps: { include: ['svelte','markdown-it','chrono-node','zod'] },
+      optimizeDeps: { include: ['svelte','markdown-it','chrono-node','zod',
+        'embla-carousel-svelte','embla-carousel-wheel-gestures','embla-carousel-class-names'] },
       plugins: [svelte(), {
         name: 'card-actions-fixture',
         resolveId: id => ['/actions.svelte','/actions.js'].includes(id) ? '\0'+id : undefined,
@@ -77,6 +83,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
     try {
       await server.listen();
       await server.transformRequest('/actions.svelte');
+      await server.waitForRequestsIdle();
       const address = server.httpServer?.address();
       if (!address || typeof address === 'string') throw new Error('Fixture did not bind.');
       const script = join(directory, 'actions.cjs');
@@ -155,9 +162,12 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x,y:point.y,button:'left',buttons:0,clickCount:1});
           }
           try{
-            await window.loadURL('http://127.0.0.1:${address.port}/actions');
+            await window.loadURL('about:blank');
             window.webContents.debugger.attach('1.3');
             await command('Emulation.setFocusEmulationEnabled',{enabled:true});
+            await command('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:scenario==='reduced'?'reduce':'no-preference'}]});
+            await window.loadURL('http://127.0.0.1:${address.port}/actions');
+            assert.equal(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'),scenario==='reduced');
             await wait(card('reminder'));
             await wait(viewport+'.getAttribute("aria-busy")==="false"');
             assert.equal(await magnified(),'reminder');
@@ -166,6 +176,16 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(compactGeometry.every(e=>e.height<=112.5+.5&&!e.byline));
             assert.ok(Math.max(...compactGeometry.map(e=>e.height))-Math.min(...compactGeometry.map(e=>e.height))<1);
             assert.ok(await evaluate('[...document.querySelectorAll(".agent-message footer")].every(f=>!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim())'));
+            if(scenario==='reduced'){
+              await carouselKey('ArrowRight');
+              assert.equal(await magnified(),'approval');
+              await carouselKey('ArrowLeft');await resting();assert.equal(await magnified(),'reminder');
+              await visit('extra-4');await toggle('extra-4');
+              await wait(tile('extra-4')+'.classList.contains("expanded")');await resting();
+              assert.ok(await evaluate('(()=>{const r='+tile('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-v.width)<1&&Math.abs(r.left-v.left)<1;})()'));
+              assert.equal(await evaluate('document.getAnimations().some(a=>a.playState==="running")'),false);
+              await toggle('extra-4');await wait('!document.querySelector(".expanded")');await magnified();
+            }
             if(scenario==='transport'){
             const initial=await firstLeft();
             await carouselKey('ArrowRight');await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));

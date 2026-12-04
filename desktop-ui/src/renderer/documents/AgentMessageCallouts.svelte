@@ -58,10 +58,12 @@
     pausedWidths.forEach(animation => { if (animation.playState === 'paused') animation.play(); });
     pausedWidths = [];
   }
-  function settleAppearance(api: EmblaCarouselType): void {
-    // Zero-duration scrolls emit settle before updating selection; avoid reentrant reInit.
+  function settleAppearance(api: EmblaCarouselType, resetMoving = false): void {
+    // Commit after native zero-duration scroll/select/settle ordering completes.
     queueMicrotask(() => {
-      if (carousel !== api || moving || api.rootNode().classList.contains('is-dragging')) return;
+      if (carousel !== api) return;
+      if (resetMoving) moving = false;
+      if (moving || api.rootNode().classList.contains('is-dragging')) return;
       if (resizePending) { resizePending = false; api.reInit(); }
       resumeWidths();
       magnifySnapped(api);
@@ -77,15 +79,14 @@
     api.on('pointerUp', () => { if (!moving) settleAppearance(api); });
     api.on('scroll', () => { moving = true; });
     api.on('settle', () => {
-      moving = false;
-      settleAppearance(api);
+      settleAppearance(api, true);
     });
     api.on('reInit', () => { moving = false; resizePending = false; resumeWidths(); magnifySnapped(api); });
     api.on('select', () => {
       const snaps = api.scrollSnapList();
       // Duplicate end snaps and reduced-motion jumps may not emit settle.
       if (prefersReducedMotion.current || (!moving && snaps[api.selectedScrollSnap()] === snaps[api.previousScrollSnap()])) {
-        settleAppearance(api);
+        settleAppearance(api, prefersReducedMotion.current);
       }
     });
     api.on('destroy', () => { pausedWidths = []; if (carousel === api) carousel = undefined; });
