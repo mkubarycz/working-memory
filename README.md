@@ -1494,8 +1494,9 @@ URLs inside code, image destinations, and link definitions are not standalone
 click targets.
 
 GFM pipe tables render as tables in **Live**, including cell formatting and
-links. Click table text or move the caret into a table to edit its original
-Markdown; moving outside renders it again. Wide tables scroll horizontally.
+links. Tab to a rendered link and press Enter to open it without changing or
+saving the Markdown. Click other table text or move the caret into a table to
+edit its original Markdown; moving outside renders it again. Wide tables scroll horizontally.
 Rendering, focusing, and switching between **Live** and **Source** do not
 rewrite or save the source. Fenced examples and invalid tables remain text.
 

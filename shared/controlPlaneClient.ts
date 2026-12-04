@@ -1326,9 +1326,11 @@ export class ControlPlaneClient {
     if (!value || typeof value !== 'object' || !('result' in value) || !('message' in value)) {
       throw new ControlPlaneClientError('Malformed placement card response. Update the selected backend.');
     }
+    const result = topicPlacementSchema.parse(value.result);
+    const message = value.message === null ? null : ControlPlaneClient.parseAgentMessageEnvelope(value.message);
     return {
-      result: topicPlacementSchema.parse(value.result),
-      message: value.message === null ? null : ControlPlaneClient.parseAgentMessageEnvelope(value.message),
+      result,
+      message: message && message.deleted_at !== undefined && message.deleted_at !== null ? null : message,
       ...('decision' in value && (value.decision === 'publish' || value.decision === 'accept') ? { decision: value.decision } : {}),
     };
   }

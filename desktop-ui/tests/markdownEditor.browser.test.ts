@@ -31,7 +31,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     ].join('\n');
     const topic: TopicVM = {
       kind: 'topic', id: 'markdown-fixture', title: 'Markdown preview', status: 'open',
-      topicType: 'user-story', typeMeta: null, body: table,
+      topicType: 'user-story', typeMeta: null, body: `Introduction.\n\n${table}`,
       createdAt: 1, updatedAt: 1, resourceVersion: 1, editable: true,
       parents: [], children: [], workstreams: [], focusedWorkstreams: [], agentMessages: [],
     };
@@ -119,7 +119,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { once } = require('node:events');
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+        app.on('window-all-closed', () => {});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1100, height: 1000 });
           const evaluate = code => window.webContents.executeJavaScript(code);
@@ -130,6 +132,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           const url = ${JSON.stringify(url)};
           const title = ${JSON.stringify(title)};
           const table = ${JSON.stringify(table)};
+          const keyboardSource = 'Introduction.\\n\\n' + table;
           const html = '<p><a href="' + url + '">' + title.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</a></p>';
           const errors = [];
           window.webContents.on('console-message', (_event, _level, message) => errors.push(message));
@@ -139,7 +142,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               if (await evaluate(code)) return;
               await new Promise(resolve => setTimeout(resolve, 20));
             }
-            throw new Error('Timed out: ' + code + '\\n' + errors.join('\\n'));
+            const focus = await evaluate("({ tag: document.activeElement?.tagName, id: document.activeElement?.id, className: document.activeElement?.className })");
+            throw new Error('Timed out: ' + code + '\\nFocus: ' + JSON.stringify(focus) + '\\n' + errors.join('\\n'));
           }
           async function reset(body) {
             await evaluate('window.__markdownTest.reset(' + JSON.stringify(body) + ')');
@@ -175,7 +179,34 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             window.webContents.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1 });
             window.webContents.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1 });
           }
+          try {
           await window.loadURL('http://127.0.0.1:${address.port}/markdown-test.html');
+          await wait("document.querySelector('.editor .cm-live-table table')");
+          window.webContents.focus();
+          await evaluate("document.querySelector('.editor #tab-related').focus()");
+          window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+          window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+          await wait("document.activeElement === document.querySelector('.editor .cm-content')");
+          window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+          window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+          await wait("document.activeElement === document.querySelector('.editor .cm-live-table a')");
+          assert.equal(await evaluate('window.__markdownTest.editor().state.doc.toString()'), keyboardSource);
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 0);
+          window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+          window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+          await new Promise(resolve => setTimeout(resolve, 750));
+          const keyboardResult = await evaluate(\`({
+            opens: window.__markdownTest.opens,
+            body: window.__markdownTest.body(),
+            editorSource: window.__markdownTest.editor().state.doc.toString(),
+            saves: window.__markdownTest.saves,
+          })\`);
+          assert.deepEqual(keyboardResult, {
+            opens: ['https://example.com/docs'], body: keyboardSource, editorSource: keyboardSource, saves: [],
+          });
+          console.log('markdown-keyboard: native Tab/Tab/Enter opened exactly once; source unchanged; zero input/save callbacks after 750ms');
+          await reset(table);
+          await evaluate('window.__markdownTest.opens.length = 0');
           await wait("document.querySelector('.editor .cm-live-table table')");
           assert.deepEqual(await evaluate("[...document.querySelectorAll('.editor .cm-live-table th')].map(cell => cell.textContent)"), ['Name', 'Details']);
           assert.equal(await evaluate("document.querySelector('.editor .cm-live-table strong').textContent"), 'Example');
@@ -380,6 +411,16 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait("document.querySelector('.editor [role=alert]')?.textContent.includes('Clipboard conversion failed')");
           assert.equal(await evaluate('window.__markdownTest.body()'), sourceMode);
           console.log('markdown-browser: tables, links, rich paste, selection, undo, source and images passed');
+          } finally {
+            const contents = window.webContents;
+            const closed = once(window, 'closed');
+            const destroyed = once(contents, 'destroyed');
+            window.close();
+            await Promise.all([closed, destroyed]);
+            assert.equal(contents.isDestroyed(), true);
+            assert.equal(window.isDestroyed(), true);
+          }
+          console.log('markdown-browser: native window and WebContents closed before exit');
           app.quit();
         }).catch(error => { console.error(error); app.exit(1); });
       `);
@@ -387,6 +428,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         timeout: 30_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
       expect(stdout).toContain('markdown-browser: tables, links, rich paste, selection, undo, source and images passed');
+      expect(stdout).toContain('markdown-keyboard: native Tab/Tab/Enter opened exactly once; source unchanged; zero input/save callbacks after 750ms');
+      expect(stdout).toContain('markdown-browser: native window and WebContents closed before exit');
     } finally {
       await server.close();
       await rm(directory, { recursive: true, force: true });

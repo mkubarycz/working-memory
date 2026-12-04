@@ -27,6 +27,9 @@
     if (event.key === 'Escape' && menu?.open) {
       event.preventDefault(); event.stopPropagation(); close();
     } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+      const target = event.target;
+      if (target instanceof HTMLElement
+        && (target.isContentEditable || target.matches('input, textarea, select'))) return;
       event.preventDefault();
       event.stopPropagation();
       if (!menu || disabled) return;

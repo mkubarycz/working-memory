@@ -95,7 +95,9 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
           const card=id=>'document.querySelector(\\'.agent-message[data-agent-message-id="'+id+'"]\\')';
           const frames=()=>evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
           const key=async name=>{const keys={Escape:['Escape','Escape',27,''],Space:[' ','Space',32,' '],
-            ArrowRight:['ArrowRight','ArrowRight',39,''],ArrowLeft:['ArrowLeft','ArrowLeft',37,''],Home:['Home','Home',36,''],End:['End','End',35,'']};const k=keys[name];
+            ArrowRight:['ArrowRight','ArrowRight',39,''],ArrowLeft:['ArrowLeft','ArrowLeft',37,''],
+            ArrowUp:['ArrowUp','ArrowUp',38,''],ArrowDown:['ArrowDown','ArrowDown',40,''],
+            Home:['Home','Home',36,''],End:['End','End',35,'']};const k=keys[name];
             for(const type of ['keyDown','keyUp'])await command('Input.dispatchKeyEvent',{type,key:k[0],code:k[1],windowsVirtualKeyCode:k[2],...(type==='keyDown'?{text:k[3]}:{})});await frames();};
           const click=label=>evaluate('(()=>{const e=[...document.querySelectorAll("button")].find(b=>(b.getAttribute("aria-label")||b.textContent.trim())==='+JSON.stringify(label)+');e.focus();e.click();})()');
           async function menu(id){
@@ -275,7 +277,21 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await wait('document.querySelector("dialog time")');await evaluate('document.querySelector("dialog form").requestSubmit()');
             await wait('!document.querySelector("dialog[open]")');
             await menu('approval');
-            await evaluate('(()=>{const i='+card('approval')+'.querySelector("input");i.value="Reviewer";i.dispatchEvent(new Event("input",{bubbles:true}));})()');
+            await evaluate('(()=>{const i='+card('approval')+'.querySelector("input");i.value="Reviewer";i.dispatchEvent(new Event("input",{bubbles:true}));i.focus();i.setSelectionRange(4,4);})()');
+            await key('Home');
+            assert.equal(await evaluate('document.activeElement==='+card('approval')+'.querySelector("input")'),true);
+            assert.equal(await evaluate(card('approval')+'.querySelector("input").selectionStart'),0);
+            await key('End');
+            assert.equal(await evaluate('document.activeElement==='+card('approval')+'.querySelector("input")'),true);
+            assert.equal(await evaluate(card('approval')+'.querySelector("input").selectionStart'),8);
+            for(const name of ['ArrowUp','ArrowDown']){
+              await key(name);
+              assert.equal(await evaluate('document.activeElement==='+card('approval')+'.querySelector("input")'),true);
+              assert.equal(await evaluate(card('approval')+'.querySelector("input").value'),'Reviewer');
+            }
+            await key('Escape');await wait('!document.querySelector("[role=menu]:popover-open")');
+            assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'),'More card actions');
+            await menu('approval');
             await click('Record approved');await wait('window.__actions.decisions.length===1');
             assert.equal(await evaluate('window.__actions.approval.status'),'open','A communication decision never closes a message or authorizes execution');
             await evaluate(card('reminder')+'.querySelector(".message-title").focus()');await key('Space');

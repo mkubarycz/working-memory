@@ -322,8 +322,9 @@ class TableWidget extends WidgetType {
     return event.target instanceof Element
       && (!event.target.closest('td, th')
         || Boolean(event.target.closest('.markdown-image-open'))
-        || (Boolean(this.openLink) && event instanceof MouseEvent && isPlainPrimaryClick(event)
-          && Boolean(event.target.closest('a[href]'))));
+        || (Boolean(event.target.closest('a[href]'))
+          && (event instanceof KeyboardEvent
+            || (Boolean(this.openLink) && event instanceof MouseEvent && isPlainPrimaryClick(event)))));
   }
 }
 
