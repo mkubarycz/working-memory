@@ -30,7 +30,7 @@
   import type { TopicBacklogVM } from './documents/types';
   import { backlogMoveActions } from './topicBacklog';
   import { attachTreeConnector } from './treeConnector';
-  import { setNodeAndChildrenExpanded, setSubtreeExpanded, type ExpandableTreeNode } from './treeExpansion';
+  import { parseWorkstreamExpansion, setNodeAndChildrenExpanded, setSubtreeExpanded, type ExpandableTreeNode } from './treeExpansion';
   import { workstreamColorClass } from './workstreamColor';
   import { workstreamDropIndex } from './workstreamReorder';
   import { planTopicTransfer, type TopicDragSource, type TopicTransferRequest } from './topicTransfer';
@@ -83,7 +83,7 @@
     onSearch,
     onDiscoverEnvironments, onSwitchEnvironment, onManageInstances,
   }: Props = $props();
-  let seeded = $state(false);
+  const initializedWorkstreams = new Set<string>();
   let menu = $state<RowMenu | null>(null);
   let sectionsElement = $state<HTMLDivElement | null>(null);
   let sectionHeights = $state<ActiveSectionHeights | null>(null);
@@ -117,12 +117,14 @@
 
   $effect(() => {
     if (backlog) return;
-    if (seeded || sections.length === 0) return;
-    seeded = true;
+    const storageKey = workstreamExpansionStorageKey();
+    const preferences = parseWorkstreamExpansion(storageKey ? localStorage.getItem(storageKey) : null);
     for (const section of sections) {
       if (section.section === 'progress') {
         for (const workstream of section.workstreams) {
-          setSubtreeExpanded(expanded, workstream, true);
+          if (initializedWorkstreams.has(workstream.id)) continue;
+          initializedWorkstreams.add(workstream.id);
+          if (preferences[workstream.id] !== false) setSubtreeExpanded(expanded, workstream, true);
         }
       }
     }
@@ -166,6 +168,18 @@
   function toggleWorkstream(workstream: PanelWorkstream): void {
     if (expanded.has(workstream.id)) expanded.delete(workstream.id);
     else setNodeAndChildrenExpanded(expanded, workstream);
+    const storageKey = workstreamExpansionStorageKey();
+    if (storageKey) {
+      const preferences = parseWorkstreamExpansion(localStorage.getItem(storageKey));
+      preferences[workstream.id] = expanded.has(workstream.id);
+      localStorage.setItem(storageKey, JSON.stringify(preferences));
+    }
+  }
+
+  function workstreamExpansionStorageKey(): string | null {
+    return !backlog && selectedEnvironment?.id
+      ? `working-memory.desktop.workstream-expansion:v1:${selectedEnvironment.id}`
+      : null;
   }
 
   async function toggleEnvironmentMenu(event: MouseEvent): Promise<void> {

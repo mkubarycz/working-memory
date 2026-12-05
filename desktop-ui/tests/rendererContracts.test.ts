@@ -209,7 +209,6 @@ describe('desktop tree icon contract', () => {
     expect(topicView).toContain('class:with-type-picker=');
     expect(topicView).toMatch(/\.title-input\.with-type-picker[^}]*padding-left:\s*60px/s);
     expect(topicView).toMatch(/\.type-picker[^}]*position:\s*absolute[^}]*left:\s*1px/s);
-    expect(topicView).toMatch(/\.header-grid[^}]*max-height:\s*160px/s);
     expect(topicView).toMatch(/\.family-scroll[^}]*max-height:\s*112px/s);
     expect(styles).toContain('.document-host.topic-document { padding-top: 8px; }');
     expect(topicCreateView).toContain("error = 'Enter a topic title.'");

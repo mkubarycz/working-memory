@@ -14,22 +14,21 @@ function message(index: number, extra: Partial<AgentMessageVM> = {}): AgentMessa
 const context = { kind: 'topic', routeKind: 'topic' as const, identifier: 'topic-uuid', title: 'Topic' };
 
 describe('canonical agent message timeline', () => {
-  it('shows deadline timing at the exact second boundary and suppresses overdue styling after acknowledgement/resolution', () => {
+  it('shows deadline timing at the exact second boundary and suppresses overdue styling after closing', () => {
     const reminder = message(0, { category: 'reminder', dueAt: 1000 });
     expect(reminderTiming(reminder, 940_000)).toEqual({ text: 'Due in 1 minute', overdue: false });
     expect(reminderTiming(reminder, 1000_000)).toEqual({ text: 'Due now', overdue: true });
     expect(reminderTiming(reminder, 1060_000)).toEqual({ text: 'Due 1 minute ago', overdue: true });
-    expect(reminderTiming({ ...reminder, status: 'acknowledged' }, 1060_000)).toEqual({ text: 'Acknowledged', overdue: false });
-    expect(reminderTiming({ ...reminder, status: 'resolved' }, 1060_000)).toEqual({ text: 'Resolved', overdue: false });
+    expect(reminderTiming({ ...reminder, status: 'resolved' }, 1060_000)).toEqual({ text: 'Closed', overdue: false });
     expect(reminderTiming(message(0))).toBeNull();
     expect(() => reminderTiming({ ...reminder, dueAt: undefined })).toThrow(/deadline/);
   });
 
-  it('keeps open reminders discoverable in deadline order without including acknowledged/resolved history', () => {
+  it('keeps open reminders discoverable in deadline order without including closed history', () => {
     const rows = mergeMessageRows([], [
       message(1, { category: 'reminder', dueAt: 2000 }),
       message(2, { category: 'reminder', dueAt: 1000 }),
-      message(3, { category: 'reminder', dueAt: 500, status: 'acknowledged' }),
+      message(3, { category: 'reminder', dueAt: 500, status: 'resolved' }),
       message(4, { category: 'reminder', dueAt: 100, status: 'resolved' }),
       message(5),
     ]);
@@ -126,18 +125,13 @@ describe('canonical agent message timeline', () => {
     expect(toolMode('ws-agent-message-read')).toBe('read');
   });
   it('offers message-only lifecycle actions, including explicit reopen for every retained historical state', () => {
-    expect(messageStatusActions('open')).toEqual([
-      { label: 'Acknowledge', status: 'acknowledged' }, { label: 'Resolve', status: 'resolved' },
-    ]);
-    expect(messageStatusActions('acknowledged')).toEqual([
-      { label: 'Resolve', status: 'resolved' }, { label: 'Reopen', status: 'open' },
-    ]);
+    expect(messageStatusActions('open')).toEqual([{ label: 'Close card', status: 'resolved' }]);
     expect(messageStatusActions('resolved')).toEqual([{ label: 'Reopen', status: 'open' }]);
   });
   it('merges more than five messages chronologically with stable disjoint keys and retains lifecycle history', () => {
     const run = { key: 'message-2', startedAt: 2000 } as ChatRun;
     const messages = Array.from({ length: 8 }, (_, index) => message(index));
-    messages[1].status = 'acknowledged';
+    messages[1].status = 'resolved';
     messages[2].status = 'resolved';
     const rows = mergeMessageRows([run], [...messages].reverse());
     expect(rows).toHaveLength(9);
@@ -194,7 +188,7 @@ describe('canonical agent message timeline', () => {
     expect(offsets).toEqual([0, 100, 200]);
     expect(loaded).toHaveLength(205);
     expect(loaded.filter(messageNeedsAttention).map((item) => item.id)).toEqual(['message-200']);
-    expect(messageNeedsAttention(message(1, { status: 'acknowledged', attention: true }))).toBe(false);
+    expect(messageNeedsAttention(message(1, { status: 'resolved', attention: true }))).toBe(false);
   });
 
   it('rejects repeated pages and guards stale environment completion before publishing', async () => {

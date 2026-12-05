@@ -14,7 +14,7 @@ import {
   WidgetType,
   type DecorationSet,
 } from '@codemirror/view';
-import { unescapeMarkdown } from './markdown';
+import { renderMarkdown, unescapeMarkdown } from './markdown';
 
 const HIDDEN_MARKS = new Set([
   'CodeMark',
@@ -284,17 +284,69 @@ class ListMarkerWidget extends WidgetType {
   }
 }
 
-function buildDecorations(state: EditorState): DecorationSet {
+class TableWidget extends WidgetType {
+  constructor(
+    private readonly html: string,
+    private readonly openLink?: (href: string) => void,
+  ) {
+    super();
+  }
+
+  eq(other: TableWidget): boolean {
+    return this.html === other.html && this.openLink === other.openLink;
+  }
+
+  toDOM(view: EditorView): HTMLElement {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'cm-live-table';
+    wrapper.innerHTML = this.html;
+    wrapper.addEventListener('load', () => view.requestMeasure(), true);
+    wrapper.addEventListener('error', () => view.requestMeasure(), true);
+    wrapper.addEventListener('mousedown', (event) => {
+      if (this.openLink && isPlainPrimaryClick(event)
+        && event.target instanceof Element && event.target.closest('a[href]')) {
+        event.preventDefault();
+      }
+    });
+    wrapper.addEventListener('click', (event) => {
+      const link = event.target instanceof Element ? event.target.closest('a[href]') : null;
+      if (!(link instanceof HTMLAnchorElement)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (isPlainPrimaryClick(event)) this.openLink?.(link.getAttribute('href') ?? '');
+    });
+    return wrapper;
+  }
+
+  ignoreEvent(event: Event): boolean {
+    return event.target instanceof Element
+      && (!event.target.closest('td, th')
+        || Boolean(event.target.closest('.markdown-image-open'))
+        || (Boolean(event.target.closest('a[href]'))
+          && (event instanceof KeyboardEvent
+            || (Boolean(this.openLink) && event instanceof MouseEvent && isPlainPrimaryClick(event)))));
+  }
+}
+
+function buildDecorations(
+  state: EditorState,
+  attachmentBaseUrl: string,
+  openLink?: (href: string) => void,
+): DecorationSet {
   const decorations: Range<Decoration>[] = [];
   const activeLines = activeLineStarts(state);
   const decoratedHeadingLines = new Set<number>();
   let definitions: Map<string, string> | null = null;
+  let tableReferences: string | undefined;
   const lookupDefinitions = () => (definitions ??= markdownLinkDefinitions(state));
 
   for (let lineNumber = 1; lineNumber <= state.doc.lines; lineNumber += 1) {
     const line = state.doc.line(lineNumber);
     const marker = parseListMarker(line.text);
     if (!marker) continue;
+    let parent: SyntaxNode | null = syntaxTree(state).resolveInner(line.from + marker.to, 1);
+    while (parent && parent.name !== 'Table') parent = parent.parent;
+    if (parent) continue;
     decorations.push(
       Decoration.line({
         class: [
@@ -318,6 +370,35 @@ function buildDecorations(state: EditorState): DecorationSet {
 
   syntaxTree(state).iterate({
     enter(node) {
+      if (node.name === 'Table') {
+        if (!selectionTouchesRange(state, node.from, node.to)) {
+          if (tableReferences === undefined) {
+            const references: string[] = [];
+            syntaxTree(state).iterate({
+              enter(reference) {
+                if (reference.name !== 'LinkReference') return;
+                references.push(state.doc.sliceString(reference.from, reference.to));
+                return false;
+              },
+            });
+            tableReferences = references.join('\n');
+          }
+          const rows: string[] = [];
+          for (let row = node.node.firstChild; row; row = row.nextSibling) {
+            if (row.name === 'TableHeader' || row.name === 'TableDelimiter' || row.name === 'TableRow') {
+              rows.push(state.doc.sliceString(row.from, row.to));
+            }
+          }
+          decorations.push(Decoration.replace({
+            block: true,
+            widget: new TableWidget(
+              renderMarkdown(`${rows.join('\n')}\n\n${tableReferences}`, attachmentBaseUrl),
+              openLink,
+            ),
+          }).range(node.from, node.to));
+        }
+        return false;
+      }
       const line = state.doc.lineAt(node.from);
       const headingClass = HEADING_CLASSES[node.name];
       if (headingClass && !decoratedHeadingLines.has(line.from)) {
@@ -358,29 +439,53 @@ function buildDecorations(state: EditorState): DecorationSet {
   return Decoration.set(decorations, true);
 }
 
-export const liveMarkdownPreview = StateField.define<DecorationSet>({
-  create: buildDecorations,
-  update: (decorations, transaction) => (
-    transaction.docChanged
-      || transaction.selection
-      || transaction.effects.some((effect) => effect.is(activateLivePreview))
-      || transaction.effects.some((effect) => effect.is(resetLivePreview))
-      ? buildDecorations(transaction.state)
-      : decorations
-  ),
-  provide: (field) => [
-    EditorView.decorations.from(field),
-    EditorView.atomicRanges.of((view) => {
-      const atomic: Range<Decoration>[] = [];
-      view.state.field(field).between(0, view.state.doc.length, (from, to, value) => {
-        if (value.spec.atomic === true) atomic.push(value.range(from, to));
-      });
-      return Decoration.set(atomic, true);
-    }),
-  ],
-});
+export function liveMarkdownPreview(attachmentBaseUrl = '', openLink?: (href: string) => void) {
+  const build = (state: EditorState) => buildDecorations(state, attachmentBaseUrl, openLink);
+  return StateField.define<DecorationSet>({
+    create: build,
+    update: (decorations, transaction) => (
+      transaction.docChanged
+        || transaction.selection
+        || syntaxTree(transaction.startState) !== syntaxTree(transaction.state)
+        || transaction.effects.some((effect) => effect.is(activateLivePreview))
+        || transaction.effects.some((effect) => effect.is(resetLivePreview))
+        ? build(transaction.state)
+        : decorations
+    ),
+    provide: (field) => [
+      EditorView.decorations.from(field),
+      EditorView.atomicRanges.of((view) => {
+        const atomic: Range<Decoration>[] = [];
+        view.state.field(field).between(0, view.state.doc.length, (from, to, value) => {
+          if (value.spec.atomic === true) atomic.push(value.range(from, to));
+        });
+        return Decoration.set(atomic, true);
+      }),
+    ],
+  });
+}
 
 export const liveMarkdownTheme = EditorView.baseTheme({
+  '.cm-live-table': {
+    maxWidth: '100%',
+    contain: 'inline-size',
+    overflowX: 'auto',
+    whiteSpace: 'normal',
+    margin: '0.5em 0',
+  },
+  '.cm-live-table table': {
+    borderCollapse: 'collapse',
+    width: 'max-content',
+    overflowWrap: 'normal',
+  },
+  '.cm-live-table th, .cm-live-table td': {
+    padding: '4px 10px',
+    border: '1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35))',
+  },
+  '.cm-live-table th': {
+    background: 'var(--vscode-editorWidget-background, rgba(128, 128, 128, 0.08))',
+    fontWeight: '600',
+  },
   '.cm-live-heading-1': {
     fontSize: '1.55em',
     fontWeight: '700',
@@ -404,7 +509,7 @@ export const liveMarkdownTheme = EditorView.baseTheme({
   '.cm-live-emphasis': {
     fontStyle: 'italic',
   },
-  '.cm-live-link': {
+  '.cm-live-link, .cm-live-table a': {
     color: 'var(--vscode-textLink-foreground)',
     textDecoration: 'underline',
     textUnderlineOffset: '2px',
@@ -412,7 +517,7 @@ export const liveMarkdownTheme = EditorView.baseTheme({
   '.cm-live-link-target': {
     cursor: 'pointer',
   },
-  '.cm-live-monospace': {
+  '.cm-live-monospace, .cm-live-table code': {
     borderRadius: '3px',
     padding: '0.08em 0.25em',
     backgroundColor: 'var(--vscode-textCodeBlock-background, rgba(128, 128, 128, 0.1))',

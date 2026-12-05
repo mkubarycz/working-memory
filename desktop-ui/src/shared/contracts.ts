@@ -514,6 +514,7 @@ export interface DesktopApi extends HostTaskDesktopApi, InstanceIdentityApi, Flo
   setEmbeddingRetention(minutes: number | null): Promise<import('./embeddings').EmbeddingDashboard>;
   getRelatedTopics(id: string): Promise<import('../../../control-plane/src/embeddingContract').RelatedTopics>;
   suggestTopicPlacement(id: string): Promise<import('../../../control-plane/src/topicPlacementContract').TopicPlacement>;
+  refreshPlacementCard(id: string, expectedResourceVersion: number, choice?: import('../../../control-plane/src/agentMessageCardContract').PlacementCardChoice): Promise<import('../../../shared/controlPlaneClient').PlacementCardRefresh>;
   applyTopicPlacement(input: import('../../../control-plane/src/topicPlacementContract').TopicPlacementApply): Promise<void>;
   getContainerProvider(): Promise<'docker' | 'podman'>;
   setContainerProvider(provider: 'docker' | 'podman'): Promise<void>;

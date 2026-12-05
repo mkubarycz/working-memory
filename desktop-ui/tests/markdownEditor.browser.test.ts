@@ -11,16 +11,27 @@ import { fileURLToPath } from 'node:url';
 import type { TopicVM } from '../src/renderer/documents/types';
 
 it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'opens bare URLs and pastes rich links in Live and Source without changing plain paste or images',
+  'renders editable Live tables and preserves source, links, rich paste and images',
   async () => {
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
     const directory = await realpath(await mkdtemp(join(tmpdir(), 'working-memory-markdown-browser-')));
     const url = 'https://example.com/incidents/details/123456789/summary';
     const title = 'Incident 123456789 : <Declared Outage><Example Customer>An operation requires exclusive access.';
+    const table = [
+      '| Name | Details |',
+      '| :--- | ---: |',
+      '| **Example** | [Docs](https://example.com/docs) and `a\\|b` |',
+      '| _Other_ | left\\|right <img src=x onerror=alert(1)> |',
+      '| [Reference][docs] | Ready |',
+      '',
+      'Tail',
+      '',
+      '[docs]: https://example.com/reference',
+    ].join('\n');
     const topic: TopicVM = {
       kind: 'topic', id: 'markdown-fixture', title: 'Markdown preview', status: 'open',
-      topicType: 'user-story', typeMeta: null, body: `${url}\n\nTail`,
+      topicType: 'user-story', typeMeta: null, body: `Introduction.\n\n${table}`,
       createdAt: 1, updatedAt: 1, resourceVersion: 1, editable: true,
       parents: [], children: [], workstreams: [], focusedWorkstreams: [], agentMessages: [],
     };
@@ -76,7 +87,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       optimizeDeps: { include: [
         'svelte', 'turndown', 'markdown-it', '@codemirror/state', '@codemirror/view',
         '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
-        '@lezer/highlight', '@lezer/markdown',
+        '@lezer/highlight', '@lezer/markdown', 'chrono-node', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'markdown-browser-fixture',
@@ -108,7 +119,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { once } = require('node:events');
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+        app.on('window-all-closed', () => {});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1100, height: 1000 });
           const evaluate = code => window.webContents.executeJavaScript(code);
@@ -118,6 +131,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           });
           const url = ${JSON.stringify(url)};
           const title = ${JSON.stringify(title)};
+          const table = ${JSON.stringify(table)};
+          const keyboardSource = 'Introduction.\\n\\n' + table;
           const html = '<p><a href="' + url + '">' + title.replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</a></p>';
           const errors = [];
           window.webContents.on('console-message', (_event, _level, message) => errors.push(message));
@@ -127,7 +142,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               if (await evaluate(code)) return;
               await new Promise(resolve => setTimeout(resolve, 20));
             }
-            throw new Error('Timed out: ' + code + '\\n' + errors.join('\\n'));
+            const focus = await evaluate("({ tag: document.activeElement?.tagName, id: document.activeElement?.id, className: document.activeElement?.className })");
+            throw new Error('Timed out: ' + code + '\\nFocus: ' + JSON.stringify(focus) + '\\n' + errors.join('\\n'));
           }
           async function reset(body) {
             await evaluate('window.__markdownTest.reset(' + JSON.stringify(body) + ')');
@@ -153,7 +169,133 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               return event.defaultPrevented;
             })()\`);
           }
+          async function click(selector) {
+            const point = await evaluate(\`(() => {
+              const target = document.querySelector(\${JSON.stringify(selector)});
+              target.scrollIntoView({ block: 'center' });
+              const rect = target.getBoundingClientRect();
+              return { x: Math.round(rect.left + 12), y: Math.round(rect.top + rect.height / 2) };
+            })()\`);
+            window.webContents.sendInputEvent({ type: 'mouseDown', ...point, button: 'left', clickCount: 1 });
+            window.webContents.sendInputEvent({ type: 'mouseUp', ...point, button: 'left', clickCount: 1 });
+          }
+          try {
           await window.loadURL('http://127.0.0.1:${address.port}/markdown-test.html');
+          await wait("document.querySelector('.editor .cm-live-table table')");
+          window.webContents.focus();
+          await evaluate("document.querySelector('.editor #tab-related').focus()");
+          window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+          window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+          await wait("document.activeElement === document.querySelector('.editor .cm-content')");
+          window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Tab' });
+          window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Tab' });
+          await wait("document.activeElement === document.querySelector('.editor .cm-live-table a')");
+          assert.equal(await evaluate('window.__markdownTest.editor().state.doc.toString()'), keyboardSource);
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 0);
+          window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Enter' });
+          window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Enter' });
+          await new Promise(resolve => setTimeout(resolve, 750));
+          const keyboardResult = await evaluate(\`({
+            opens: window.__markdownTest.opens,
+            body: window.__markdownTest.body(),
+            editorSource: window.__markdownTest.editor().state.doc.toString(),
+            saves: window.__markdownTest.saves,
+          })\`);
+          assert.deepEqual(keyboardResult, {
+            opens: ['https://example.com/docs'], body: keyboardSource, editorSource: keyboardSource, saves: [],
+          });
+          console.log('markdown-keyboard: native Tab/Tab/Enter opened exactly once; source unchanged; zero input/save callbacks after 750ms');
+          await reset(table);
+          await evaluate('window.__markdownTest.opens.length = 0');
+          await wait("document.querySelector('.editor .cm-live-table table')");
+          assert.deepEqual(await evaluate("[...document.querySelectorAll('.editor .cm-live-table th')].map(cell => cell.textContent)"), ['Name', 'Details']);
+          assert.equal(await evaluate("document.querySelector('.editor .cm-live-table strong').textContent"), 'Example');
+          assert.equal(await evaluate("document.querySelector('.editor .cm-live-table em').textContent"), 'Other');
+          assert.equal(await evaluate("document.querySelector('.editor .cm-live-table code').textContent"), 'a|b');
+          assert(await evaluate("document.querySelector('.editor .cm-live-table').textContent.includes('left|right <img src=x onerror=alert(1)>')"));
+          assert.equal(await evaluate("document.querySelectorAll('.editor .cm-live-table img').length"), 0);
+          assert.equal(await evaluate("getComputedStyle(document.querySelector('.editor .cm-live-table th')).textAlign"), 'left');
+          assert.equal(await evaluate("getComputedStyle(document.querySelectorAll('.editor .cm-live-table th')[1]).textAlign"), 'right');
+          assert(await evaluate(\`(() => {
+            const header = document.querySelector('.editor .cm-live-table th').getBoundingClientRect();
+            const cell = document.querySelector('.editor .cm-live-table td').getBoundingClientRect();
+            return header.width > 0 && Math.abs(header.left - cell.left) < 1 && Math.abs(header.width - cell.width) < 1;
+          })()\`));
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 0);
+          await evaluate('window.__markdownTest.editor().focus()');
+          assert.equal(await evaluate('window.__markdownTest.editor().state.doc.toString()'), table);
+          await evaluate("document.querySelector('.editor #tab-source').click()");
+          await wait("document.querySelector('.editor textarea')");
+          assert.equal(await evaluate("document.querySelector('.editor textarea').value"), table);
+          await evaluate("document.querySelector('.editor #tab-hybrid').click()");
+          await wait("document.querySelector('.editor .cm-live-table table')");
+          assert.equal(await evaluate('window.__markdownTest.body()'), table);
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 0);
+
+          await click('.editor .cm-live-table a');
+          await wait('window.__markdownTest.opens.length === 1');
+          assert.deepEqual(await evaluate('window.__markdownTest.opens'), ['https://example.com/docs']);
+          assert.equal(await evaluate("document.querySelectorAll('.editor .cm-live-table table').length"), 1);
+          assert.equal(await evaluate("document.querySelectorAll('.editor .cm-live-table a')[1].getAttribute('href')"), 'https://example.com/reference');
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 0);
+          await click('.editor .cm-live-table td');
+          await wait("!document.querySelector('.editor .cm-live-table')");
+          assert(await evaluate("document.querySelector('.editor .cm-content').textContent.includes('**Example**')"));
+          assert.equal(await evaluate('window.__markdownTest.body()'), table);
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 0);
+          await evaluate('window.__markdownTest.select(' + table.indexOf('Example') + ', ' + (table.indexOf('Example') + 7) + ')');
+          await window.webContents.insertText('Changed');
+          const changedTable = table.replace('Example', 'Changed');
+          await wait('window.__markdownTest.body() === ' + JSON.stringify(changedTable));
+          await evaluate('window.__markdownTest.select(window.__markdownTest.body().indexOf("Tail"))');
+          await wait("document.querySelector('.editor .cm-live-table strong')?.textContent === 'Changed'");
+          assert(await evaluate('window.__markdownTest.undo()'));
+          assert.equal(await evaluate('window.__markdownTest.body()'), table);
+          await evaluate('window.__markdownTest.select(window.__markdownTest.body().indexOf("Tail"))');
+          await wait("document.querySelector('.editor .cm-live-table strong')?.textContent === 'Example'");
+          assert(await evaluate('window.__markdownTest.redo()'));
+          assert.equal(await evaluate('window.__markdownTest.body()'), changedTable);
+          await evaluate('window.__markdownTest.select(window.__markdownTest.body().indexOf("Tail"))');
+          await wait("document.querySelector('.editor .cm-live-table strong')?.textContent === 'Changed'");
+          assert.deepEqual(await evaluate('window.__markdownTest.saves.map(patch => patch.body)'), [changedTable, table, changedTable]);
+          for (let i = 0; i < 2; i++) {
+            window.webContents.sendInputEvent({ type: 'keyDown', keyCode: 'Up' });
+            window.webContents.sendInputEvent({ type: 'keyUp', keyCode: 'Up' });
+          }
+          await wait("!document.querySelector('.editor .cm-live-table')");
+          assert.equal(await evaluate('window.__markdownTest.body()'), changedTable);
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 3);
+
+          const literal = '~~~markdown\\n' + table.slice(0, table.indexOf('\\n\\nTail'))
+            + '\\n~~~\\n\\n| Not | a table |\\n| Missing | separator |';
+          await reset(literal);
+          assert.equal(await evaluate("document.querySelectorAll('.editor .cm-live-table').length"), 0);
+          assert.equal(await evaluate('window.__markdownTest.body()'), literal);
+          const columns = Array.from({ length: 12 }, (_, i) => 'Column' + i);
+          const wide = '| ' + columns.join(' | ') + ' |\\n| ' + columns.map(() => '---').join(' | ')
+            + ' |\\n| ' + columns.map(() => 'widevalue'.repeat(12)).join(' | ') + ' |\\n\\nTail';
+          await reset(wide);
+          await wait("document.querySelector('.editor .cm-live-table table')");
+          const layout = await evaluate(\`(() => {
+            const wrapper = document.querySelector('.editor .cm-live-table');
+            return {
+              scrollWidth: wrapper.scrollWidth, clientWidth: wrapper.clientWidth,
+              contentWidth: document.querySelector('.editor .cm-content').getBoundingClientRect().width,
+              editorWidth: document.querySelector('.editor .hybrid-editor').getBoundingClientRect().width,
+              overflowX: getComputedStyle(wrapper).overflowX,
+            };
+          })()\`);
+          assert(layout.scrollWidth > layout.clientWidth, JSON.stringify(layout));
+          assert(await evaluate(\`(() => {
+            const wrapper = document.querySelector('.editor .cm-live-table');
+            const editor = document.querySelector('.editor .hybrid-editor');
+            wrapper.scrollLeft = wrapper.scrollWidth;
+            return wrapper.scrollLeft > 0 && wrapper.getBoundingClientRect().right <= editor.getBoundingClientRect().right + 1;
+          })()\`));
+          assert.equal(await evaluate('window.__markdownTest.body()'), wide);
+          assert.equal(await evaluate('window.__markdownTest.saves.length'), 3);
+          await reset(url + '\\n\\nTail');
+          await evaluate('window.__markdownTest.saves.length = 0; window.__markdownTest.opens.length = 0');
           await wait("document.querySelector('.cm-live-link-target')");
           assert.equal(await evaluate("document.querySelector('.cm-live-link-target').title"), url);
           assert.equal(await evaluate("document.querySelector('.readonly a').getAttribute('href')"), url);
@@ -268,14 +410,26 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert(await failedPaste('.editor .cm-content'));
           await wait("document.querySelector('.editor [role=alert]')?.textContent.includes('Clipboard conversion failed')");
           assert.equal(await evaluate('window.__markdownTest.body()'), sourceMode);
-          console.log('markdown-browser: links, rich paste, selection, undo, source and images passed');
+          console.log('markdown-browser: tables, links, rich paste, selection, undo, source and images passed');
+          } finally {
+            const contents = window.webContents;
+            const closed = once(window, 'closed');
+            const destroyed = once(contents, 'destroyed');
+            window.close();
+            await Promise.all([closed, destroyed]);
+            assert.equal(contents.isDestroyed(), true);
+            assert.equal(window.isDestroyed(), true);
+          }
+          console.log('markdown-browser: native window and WebContents closed before exit');
           app.quit();
         }).catch(error => { console.error(error); app.exit(1); });
       `);
       const { stdout } = await promisify(execFile)(executable, [script], {
         timeout: 30_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
-      expect(stdout).toContain('markdown-browser: links, rich paste, selection, undo, source and images passed');
+      expect(stdout).toContain('markdown-browser: tables, links, rich paste, selection, undo, source and images passed');
+      expect(stdout).toContain('markdown-keyboard: native Tab/Tab/Enter opened exactly once; source unchanged; zero input/save callbacks after 750ms');
+      expect(stdout).toContain('markdown-browser: native window and WebContents closed before exit');
     } finally {
       await server.close();
       await rm(directory, { recursive: true, force: true });

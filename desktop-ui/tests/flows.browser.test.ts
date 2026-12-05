@@ -866,9 +866,9 @@ async function runFlowBrowser(duplicatesOnly: boolean, popupOnly = false, emptyC
         await wait("document.querySelector('[aria-label=\\"Connection name\\"]')?.value==='Untitled connection'");
         await evaluate("{const input=document.querySelector('[aria-label=\\"Queue concurrency\\"]');input.value='3';input.dispatchEvent(new Event('input',{bubbles:true}));}");
         await evaluate("document.querySelector('[aria-label=\\"Save Connection\\"]').click()");
-        await wait("window.__flowTest.savedConnection?.concurrency===3");
+        await wait("window.__flowTest.savedConnection?.concurrency===3 && Array.from(document.querySelectorAll('.connection-editor button')).some(button=>button.textContent.trim()==='Import Google client JSON'&&!button.disabled)");
         await click('Import Google client JSON');
-        await wait("document.body.innerText.includes('Desktop OAuth client imported securely')");
+        await wait("window.__flowTest.importedClient===window.__flowTest.savedConnection.id && document.body.innerText.includes('Desktop OAuth client imported securely') && Array.from(document.querySelectorAll('.connection-editor button')).some(button=>button.textContent.trim()==='Connect Gmail'&&!button.disabled)");
         await click('Connect Gmail');
         await wait("window.__flowTest.connectedAccount?.clientId==='fixture.apps.googleusercontent.com'");
         await wait("document.body.innerText.includes('Account connected.')");

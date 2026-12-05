@@ -270,7 +270,7 @@
 {/if}
 {#if dragError}<p role="alert">{dragError}</p>{/if}
 
-<AgentMessageCallouts agentMessages={ws.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl}
+<AgentMessageCallouts view="workstream" agentMessages={ws.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl}
   onOpenMessage={onOpenAgentMessage} />
 
 {#snippet treeNode(node: TreeTopicVM)}

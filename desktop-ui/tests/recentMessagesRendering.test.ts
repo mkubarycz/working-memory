@@ -65,7 +65,7 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
   }
 
   it.each(['topic', 'Workstream'])('omits all AgentMessages from %s Recent messages without removing global history', (kind) => {
-    const messages = (['open', 'acknowledged', 'resolved'] as const).map((status, index) =>
+    const messages = (['open', 'resolved'] as const).map((status, index) =>
       message(index, { category: 'reminder', dueAt: 1_000_000, status,
         relations: [{ kind, id: 'selected' }] }));
     messages.push(message(9, { relations: [{ kind, id: 'selected' }] }));
@@ -88,21 +88,21 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
       agentMessages: [reminder], expanded: true,
     }) }).body;
     expect(html).toContain(reminder.title);
-    expect(html).toContain('Acknowledge');
+    expect(html).toContain('Close card');
   });
 
-  it('shows the requester above the friendly deadline without category/severity/status clutter', () => {
+  it('shows the requester and friendly deadline in a footer without category/severity/status clutter', () => {
     vi.spyOn(Date, 'now').mockReturnValue(1_000_000_000);
     try {
       const reminder = message(1, { category: 'reminder', dueAt: 1_000_000 - 180 });
       const html = render(AgentMessageCard, { props: { message: reminder, onSetStatus: noop } }).body;
-      const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
-      expect(header).toContain('Due 3 minutes ago');
-      expect(header.indexOf('Review Agent')).toBeLessThan(header.indexOf('message-time'));
-      expect(header).toContain(`datetime="${new Date(reminder.dueAt! * 1000).toISOString()}"`);
+      const footer = html.slice(html.indexOf('<footer'), html.indexOf('</footer>'));
+      expect(footer).toContain('Due 3 minutes ago');
+      expect(footer.indexOf('Review Agent')).toBeLessThan(footer.indexOf('message-time'));
+      expect(footer).toContain(`datetime="${new Date(reminder.dueAt! * 1000).toISOString()}"`);
       expect(html).not.toContain('Overdue by');
       expect(html.match(/Review Agent/g)).toHaveLength(1);
-      expect(header).not.toContain('reminder · info');
+      expect(footer).not.toContain('reminder · info');
     } finally { vi.restoreAllMocks(); }
   });
 
@@ -110,44 +110,32 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     vi.spyOn(Date, 'now').mockReturnValue(1_000_000_000);
     try {
       for (const category of ['completion', 'request', 'approval', 'error', 'reminder'] as const) {
-        for (const status of ['open', 'acknowledged', 'resolved'] as const) {
+        for (const status of ['open', 'resolved'] as const) {
           const value = message(1, { category, status, createdAt: 1_000_000 - 180,
             ...(category === 'reminder' ? { dueAt: 1_000_000 + 480 } : {}) });
           const html = render(AgentMessageCard, { props: {
             message: value, onSetStatus: noop, compact,
           } }).body;
-          const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
-          const label = header.match(/<time\b[^>]*>([\s\S]*?)<\/time>/)?.[1];
-          expect(label).toBe(status === 'resolved' ? 'Resolved' : status === 'acknowledged' ? 'Acknowledged'
-            : category === 'reminder' ? 'Due in 8 minutes' : 'Received 3 minutes ago');
+          const footer = html.slice(html.indexOf('<footer'), html.indexOf('</footer>'));
+          const label = footer.match(/<time\b[^>]*>([\s\S]*?)<\/time>/)?.[1];
+          expect(label).toBe(status === 'resolved' ? 'Closed'
+            : category === 'reminder' ? 'Due in 8 minutes' : '3 minutes ago');
           const timestamp = category === 'reminder' ? value.dueAt! : value.createdAt;
-          expect(header).toContain(`datetime="${new Date(timestamp * 1000).toISOString()}"`);
+          expect(footer).toContain(`datetime="${new Date(timestamp * 1000).toISOString()}"`);
         }
       }
     } finally { vi.restoreAllMocks(); }
   });
 
-  it.each([false, true])('highlights only the next lifecycle action (compact=%s)', (compact) => {
-    for (const [status, primary] of [
-      ['open', 'Acknowledge'], ['acknowledged', 'Resolve'], ['resolved', undefined],
-    ] as const) {
+  it.each([false, true])('offers only open/closed lifecycle and no expand icon (compact=%s)', (compact) => {
+    for (const status of ['open', 'resolved'] as const) {
       const html = render(AgentMessageCard, { props: {
         message: message(1, { status }), onSetStatus: noop, compact,
       } }).body;
-      const primaryButtons = (html.match(/<button\b[^>]*>/g) ?? [])
-        .filter((button) => /\bprimary-action\b/.test(button));
-      expect(primaryButtons).toHaveLength(primary ? 1 : 0);
-      if (primary) expect(primaryButtons[0]).toContain(`aria-label="${primary}"`);
-      expect(html).not.toContain('handshake-icon');
-      if (status === 'open') expect(html).toContain('codicon-verified');
-      if (status !== 'resolved') expect(html).toContain('codicon-archive');
-      const header = html.slice(html.indexOf('<header'), html.indexOf('</header>'));
-      const afterHeader = html.slice(html.indexOf('</header>'));
-      for (const action of status === 'open' ? ['Acknowledge', 'Resolve']
-        : status === 'acknowledged' ? ['Resolve', 'Reopen'] : ['Reopen']) {
-        expect(compact ? header : afterHeader).toContain(`aria-label="${action}"`);
-        expect(compact ? afterHeader : header).not.toContain(`aria-label="${action}"`);
-      }
+      expect(html).toContain(`aria-label="${status === 'open' ? 'Close card' : 'Reopen'}"`);
+      expect(html).not.toContain('Acknowledge');
+      expect(html).not.toContain('codicon-expand-all');
+      expect(html).not.toContain('codicon-collapse-all');
     }
   });
 
@@ -158,19 +146,19 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
       agentMessages: [reminder, ordinary], onSetAgentMessageStatus: noop,
     } }).body;
     expect(html).toContain('agent-message-slider');
-    expect(html).toContain('Show full alert');
+    expect(html).toContain('aria-expanded="false"');
     expect(html).not.toContain('Full reminder action');
     expect(html).not.toContain('aria-label="Full agent message"');
     expect(html).not.toContain('agent-message-stage');
     expect(html.match(/<article\b/g)).toHaveLength(2);
-    expect(html).not.toContain(ordinary.description);
+    expect(html).toContain(ordinary.description);
     expect(html).toContain(ordinary.title);
-    expect(html.match(/class="show-full-alert\b/g)).toHaveLength(2);
+    expect(html.match(/class="card-preview\b/g)).toHaveLength(2);
   });
 
-  it('renders Workstream navigation with first Topic/+N, explicit fallbacks and no expansion controls or full text', () => {
+  it('renders Workstream navigation with first Topic/+N and common expand/close controls without initial full text', () => {
     const messages = [
-      message(1, { topicReferences: [{ id: 'first', title: 'First authored Topic' },
+      message(1, { topicReferences: [{ id: 'first', title: 'First authored Topic', topicType: 'bug-type', icon: 'bug' },
         { id: 'second', title: 'Second Topic' }, { id: 'third', title: null }] }),
       message(2, { topics: [], topicReferences: [] }),
       message(3, { topicReferences: [{ id: 'missing', title: null, unavailableReason: 'Topic is missing or not readable.' },
@@ -180,6 +168,7 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
       agentMessages: messages, onSetAgentMessageStatus: noop, onOpenMessage: noop,
     } }).body;
     expect(html).toContain('First authored Topic');
+    expect(html).toContain('codicon-bug');
     expect(html).toContain('+2 more');
     expect(html).toContain('2 more linked Topics');
     expect(html).toContain('title="Second Topic\nUnavailable Topic (third)"');
@@ -189,16 +178,38 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     expect(html).toContain('Open Agent Message: Canonical 2 (Workstream-wide)');
     expect(html).toContain('Open Agent Message: Canonical 3 (Topic unavailable)');
     expect(html).not.toContain('Show full alert');
-    expect(html).not.toContain('aria-expanded=');
-    for (const value of messages) expect(html).not.toContain(value.description);
-    expect(html).toContain('aria-label="Acknowledge"');
+    expect(html).toContain('aria-expanded="false"');
+    expect(html).toContain('Close card');
+    for (const value of messages) expect(html).toContain(value.description);
+    expect(html).not.toContain('aria-label="Acknowledge"');
   });
 
-  it('renders expanded callout content and a minimize control inside the original article', () => {
+  it('renders only the timestamp when compact, restoring the agent only in expanded or full nonembedded cards', () => {
+    const value = message(1, { topicReferences: [{ id: 'first', title: 'Untyped Topic' }] });
+    const card = (extra = {}) => render(AgentMessageCard, { props: {
+      message: value, onSetStatus: noop, compact: true, ...extra,
+    } }).body;
+    const footer = (html: string) => html.match(/<footer\b[^>]*>.*?<\/footer>/s)?.[0] ?? '';
+    expect(footer(card())).toContain('message-time');
+    expect(footer(card())).not.toContain('message-from');
+    expect(footer(card())).not.toContain(value.agentName);
+    expect(footer(card())).not.toContain('|');
+    expect(footer(card({ detailsExpanded: true }))).toContain(value.agentName);
+    expect(footer(card({ detailsExpanded: true, embedded: true }))).not.toContain('message-from');
+    expect(card({ onOpenMessage: noop })).toContain('codicon-symbol-key');
+    const standalone = render(AgentMessageCard, { props: { message: value, onSetStatus: noop } }).body;
+    expect(standalone).toContain('message-meta');
+    expect(standalone).toContain('Received');
+    expect(footer(standalone)).toContain(value.agentName);
+    expect(footer(render(AgentMessageCard, { props: { message: value, onSetStatus: noop, embedded: true } }).body)).not.toContain('message-from');
+  });
+
+  it('renders expanded callout content and keyboard disclosure without an extra expand/minimize control', () => {
     const value = message(1, {
       title: 'The full authored title', description: '**Full authored body**',
       recommendedAction: '[Review this](https://example.com/review)',
     });
+
     const html = render(AgentMessageCard, { props: {
       message: value, onSetStatus: noop, compact: true, detailsExpanded: true, onShowDetails: noop,
     } }).body;
@@ -207,13 +218,11 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     expect(article).toContain(value.title);
     expect(article).toContain('<strong>Full authored body</strong>');
     expect(article).toContain('href="https://example.com/review"');
-    expect(article).toContain('aria-label="Minimize alert"');
-    expect(article).toContain('codicon-collapse-all');
-    expect(article.match(/aria-expanded="true"/g)).toHaveLength(2);
+    expect(article).not.toContain('aria-label="Minimize alert"');
+    expect(article).not.toContain('codicon-collapse-all');
+    expect(article.match(/aria-expanded="true"/g)).toHaveLength(1);
     const header = article.slice(article.indexOf('<header'), article.indexOf('</header>'));
-    expect(header).toContain('aria-label="Acknowledge"');
-    expect(header).toContain('aria-label="Resolve"');
-    expect(header).toContain('aria-label="Minimize alert"');
+    expect(header).toContain('aria-label="Close card"');
     expect(article.slice(article.indexOf('</header>'))).not.toContain('aria-label="Minimize alert"');
     expect(article).not.toContain('minimize-alert');
     const target = article.match(/aria-controls="([^"]+)"/)?.[1];
@@ -221,6 +230,36 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     expect(article).toContain(`id="${target}"`);
     expect(article).not.toContain('aria-label="Show full alert"');
     expect(article).not.toContain('agent-message-stage');
+  });
+
+  it('shortens only the compact placement caption while retaining its full title for access and expansion', () => {
+    const value = message(1, { title: 'Full authored placement recommendation', category: 'request',
+      card: { type: 'placement', result: { state: 'ready', sourceVersion: 1, limited: false, suggestions: [] } } });
+    const heading = (expanded: boolean) => {
+      const html = render(AgentMessageCard, { props: {
+        message: value, onSetStatus: noop, compact: true, detailsExpanded: expanded, onShowDetails: noop,
+      } }).body;
+      return html.match(/<button class="message-title[^>]*>.*?<\/button>/s)?.[0] ?? '';
+    };
+    const compact = heading(false);
+    expect(compact).toContain(`title="${value.title}"`);
+    expect(compact).toContain(`aria-label="${value.title}"`);
+    expect(compact.replace(/<[^>]*>/g, '').trim()).toBe('Placement');
+    expect(heading(true).replace(/<[^>]*>/g, '').trim()).toBe(value.title);
+  });
+
+  it('hides resolved placement cards from the active strip while retaining typed history and Reopen', () => {
+    const value = message(1, { category: 'request', status: 'resolved',
+      card: { type: 'placement', result: { state: 'ready', sourceVersion: 1, limited: false, suggestions: [] } } });
+    const active = render(AgentMessageCallouts, { props: {
+      agentMessages: [value], onSetAgentMessageStatus: noop,
+    } }).body;
+    expect(active).not.toContain('<article');
+    const history = render(AgentMessageCard, { props: { message: value, onSetStatus: noop } }).body;
+    expect(history).toContain('No new placement justified');
+    expect(history).toContain('aria-label="Reopen"');
+    expect(history).toContain('working-memory://open/topic/selected');
+    expect(history).not.toContain('aria-label="Acknowledge"');
   });
 
   it('resolves AgentMessage attachment references in description and recommended action on both surfaces', () => {
@@ -247,7 +286,7 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     } }).body;
     expect(callouts).not.toContain(expectedDescription);
     expect(callouts).not.toContain(expectedAction);
-    expect(callouts).toContain('Show full alert');
+    expect(callouts).toContain('aria-expanded="false"');
 
     const timeline = render(MessageTimeline, { props: {
       ...props([run(1)]), agentMessages: [value], expanded: true, attachmentBaseUrl,
@@ -324,10 +363,10 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     expect(expanded).toContain('class="cancel"');
   });
 
-  it('expands canonical history with resolved/acknowledged rows, safe Markdown and explicit reopen, never execution controls', () => {
+  it('expands canonical open/closed history with safe Markdown and explicit reopen, never execution controls', () => {
     const messages = [
       message(0, { status: 'resolved', description: '**History** <script>execute()</script>' }),
-      message(1, { status: 'acknowledged' }), message(2, { category: 'approval', attention: true }),
+      message(1, { status: 'open' }), message(2, { category: 'approval', attention: true }),
     ];
     const html = render(MessageTimeline, { props: props([run(3)], { agentMessages: messages, expanded: true }) }).body;
     expect(html).toContain('<strong>History</strong>');
@@ -337,11 +376,11 @@ describe('rendered recent messages (Svelte server rendering, not browser layout)
     expect(html.match(/class="message-from"/g)).toHaveLength(3);
     expect(html.match(/>Review Agent</g)).toHaveLength(3);
     expect(html.match(/class="message-avatar assistant-avatar"[^>]*>RA</g)).toHaveLength(3);
-    expect(html).toContain('acknowledged');
+    expect(html).not.toContain('acknowledged');
     expect(html).toContain('Response 3');
     const approval = render(AgentMessageCard, { props: { message: messages[2], onSetStatus: noop } }).body;
-    expect(approval).toContain('Acknowledge');
-    expect(approval).toContain('Resolve');
+    expect(approval).not.toContain('Acknowledge');
+    expect(approval).toContain('Close card');
     expect(approval).not.toContain('class="confirm"');
     expect(approval).not.toContain('class="cancel"');
     expect(approval).toContain('working-memory://open/agent-message/canonical-2');

@@ -44,9 +44,12 @@ For   **topics**, topic types, Agent Messages, and related control-plane documen
   and focus pins, including Inbox and other Backlog Workstreams; it does not clone
   documents. Move removes the source and consumes prior Backlog Workstream
   memberships as ordinary assignment does. Both preserve hierarchy, topic types,
-  statuses, and authored content. New Workstream suggests an editable name and
-  creates an In Progress workstream only on confirmation. Cancel makes no changes;
-  a failed transfer retries against the already-created workstream. **Remove from
+  statuses, and authored content. New Workstream immediately creates an In Progress
+  workstream named `<topic title> Workstream`, without a naming prompt or AI wait.
+  Only the generated name is shortened to fit 120 characters, keeping the
+  ` Workstream` suffix and leaving the topic unchanged. Failures show retry
+  controls; retries, including reselecting the same move/copy action, reuse an
+  already-created destination. Standalone workstream creation is unchanged. **Remove from
   workstream** removes only the selected topic's membership in the actual source
   workstream, not its other memberships or parent links.
 - **Link targets:** hover over an internal or external link to see its target
@@ -114,6 +117,8 @@ login, or backend registry access are needed on the installed computer.
 CI builds Linux ARM64 images for Mac installers and Linux x64 images for
 Windows installers. Local `npm run build` / packaging builds the image using
 Docker first; CI supplies it via `WM_DATA_TIER_IMAGE_ARCHIVE`.
+The CI actions themselves use supported Node 24 runtimes; application build and
+test commands still target Node 22.
 
 Choose **Docker** (the default) or **Podman** under **Settings > System >
 Container Provider**, or in the startup dependency dialog. The selection applies to
@@ -798,24 +803,69 @@ or pinning. Child creation uses the parent's workstream when there is exactly
 one; otherwise it asks for an open workstream before opening the normal form.
 Search and Related topics share the result component, topic actions and workstream picker.
 
-Saved topics lazily load an advisory placement by default, without blocking the
+Saved topics without a family lazily load an advisory placement by default, without blocking the
 document. **Settings > Features > Automatic topic placement suggestions** turns
-automatic requests off instance-wide; **Suggest Placement** / **Refresh placement**
-still works manually. Search and Embeddings must be enabled separately. Older
-backends retain manual suggestions until upgraded to the Features v4 contract;
-the v1-v3 endpoint shapes are unchanged.
+automatic requests off instance-wide. **Topic actions > Refresh placement**, or the
+placement card's overflow **Refresh**, opens a read-only manual review. Search and
+Embeddings must be enabled separately.
+Shared placement cards require an updated backend; an unsupported backend is reported
+explicitly rather than replaced with desktop-local state. The existing read-only
+suggestion API and older Features endpoint shapes are unchanged.
+When an automatic suggestion is waiting for indexing, the visible saved topic
+rechecks up to five times with increasing delays (about one minute plus request
+time). A completed index can therefore reveal the recommendation without a manual
+refresh. If indexing stays pending, the panel explicitly says automatic checks
+stopped; manual **Refresh** remains available. Disabled features or request errors stop
+recovery. Changing the topic, version, environment, saved state or visibility
+cancels the old recovery; returning to a visible saved topic starts fresh when
+automatic suggestions are enabled. Requests do not overlap within the panel,
+and pending recovery does not change indexing settings or relax complete-index
+freshness requirements.
 Working Memory compares the topic's
 indexed embeddings with readable topics and workstreams and proposes a parent
 and workstream, showing only the highest-ranked eligible recommendation with normal
-topic/workstream links. For saved topics without a family tree, placement replaces the
-empty family-tree cell beside the status/attributes section in an equal-width split.
-Existing family trees have **Suggest parent / workstream**, opening the same placement
-component in a popup. **Refresh**, **Apply** and **Bug Report** sit at the top right;
+topic/workstream links. Placement is an optional typed `AgentMessage` card in the same
+strip as regular messages, not a separate header box. **Related**, next to
+**Live** and **Source** (or read-only **Preview**), contains Family and Related Topics.
+The metadata header keeps the status control without a visible Status caption.
+A single Workstream remains a link; multiple memberships use the first name and a
+caret opening all clickable memberships, including focus markers. Updated stays
+visible; its caret reveals Created immediately below. Full timestamp tooltips remain.
+Placement cards expose **Accept**, **Close card** and a three-dot menu;
+**Refresh** and **Bug Report** live in that menu. No card type can add more than three
+top-level toolbar controls. Ancillary navigation, Snooze and decisions use overflow.
 placement actions are compact icon-only buttons sharing the header feedback button's
 outlined pink-accent style, with action names in tooltips and accessible labels.
-the placement body contains only the proposed parent/workstream. Supporting evidence
+Compact placement cards show the actual Parent/Workstream proposal at normal font
+size, without duplicating source context. No parent recommended never means remove
+an existing parent. Placement cards are excluded from Workstream strips by their
+shared type configuration, not by deleting or globally filtering the messages.
+The expanded body contains the proposal and operation state. Supporting evidence
 is shown in the bug-report dialog and included in the report explanation. Bug-report
 privacy/delivery details are collapsed rather than four default paragraphs.
+The entire environment shares placement card history and dismissal. An unresolved
+card updates in place; unchanged dismissed advice stays dismissed after reopening,
+reloading or switching desktops. Changed targets or material displayed confidence
+create a new card after dismissal, not a resurrection. Incidental versions, timestamps,
+renames and score jitter do not cause recurrence. Pending retries are not persisted
+as new messages. Empty results are shown honestly without inventing a recommendation.
+Manual review uses read-only `wm-topic-suggest-placement` and does not create or
+update a card. **Accept** applies exactly the captured, version-guarded recommendation
+and retires any active placement card. **Minimize** and the review popup's **Close**
+both publish a visible compact card, then dismiss the popup; they do not resolve it.
+This explicit publication can create a new card for previously dismissed unchanged
+advice. Empty results also appear in review: Accept explains why it is unavailable,
+while Minimize/Close can publish an honest no-advice card. Pending/error previews
+never create cards. Errors keep review available, with explicit refresh/cancel recovery.
+Clicking a card still expands details inline, not in this manual review popup.
+`wm-topic-refresh-placement-card` is an atomic mutation requiring Content read/create/update;
+its explicit `decision: publish|accept` takes the captured ready `preview`, validates
+source/target versions and never silently substitutes freshly recalculated advice.
+The optional JSON `card` descriptor
+defaults to standard presentation when absent, needs no SQL migration or historical
+document rewrite, and stores no executable actions. The registered application agent
+attributes generated placement messages. Old readers retain human-readable Markdown;
+old strict backends must be upgraded before accepting typed cards.
 Already-authored Parent and Workstream relationships show a neutral **Current**
 indicator, not an uncertain confidence level or arrow. A new Parent can still be
 recommended in the current Workstream; Apply only adds missing relationships.
@@ -1165,9 +1215,9 @@ A completion instead uses `category: "completion", attention: false`, with
 the review/merge PR linked in `description`. An approval request uses
 `category: "approval"` and describes the decision, not an executable payload.
 
-Lifecycle is `open → acknowledged → resolved`, with explicit reopening.
-Acknowledged/resolved entries remain history rather than disappearing.
-Acknowledgement, resolution, or message content never approves or executes a
+Lifecycle is open or closed (`resolved` internally), with explicit reopening.
+Closed entries remain history rather than being deleted.
+Closing or message content never approves or executes a
 tool; existing trusted confirmation controls remain authoritative. Messages do
 not change topic/workstream lifecycle, and topic closure always requires the
 user's explicit approval for that particular change.
@@ -1218,42 +1268,95 @@ errors) share compact, horizontally scrolling cards in their linked
 topic/workstream. They are not duplicated in those documents' Recent messages,
 which retain conversation history and trusted tool confirmations. The global
 Log retains all message history, with open reminders above other messages.
-Preview cards expose all available lifecycle, Snooze, and approval decision
-actions as icon buttons with tooltips and accessible labels. Expanded details
-pair the same icons with text. Acknowledge uses a completion seal, Resolve an archive box,
-Reopen a return arrow, and Snooze a clock. Approval decisions still require a
-recorder name and do not authorize execution.
-The next lifecycle action uses a pink outline and icon with no background fill:
-Acknowledge for open messages,
-then Resolve for acknowledged messages. Resolved messages have no highlighted
-action; Reopen remains secondary.
+Open standard cards need only Close, plus an overflow menu when ancillary actions
+exist. Placement cards use Accept, Close and overflow. There is no acknowledgement
+step or separate expand icon. Approval decisions still require a recorder name,
+remain available in overflow, and never authorize execution.
 Workstream cards (including a selected Backlog Workstream) show the first linked
-Topic's title, with **+N more** for other unique linked Topics in authored order.
-The title, Topic link, open icon, or card background opens that first Topic and
+Topic's type icon and title, with **+N more** for other unique linked Topics in authored order.
+The Topic link or overflow Open Topic action opens that first Topic and
 reveals the specific alert there, reusing an existing tab without moving it.
 New destinations open as permanent tabs immediately to the right of the selected
 tab, preserving the Workstream and any unrelated preview tab.
-Workstream cards never expand inline. Messages without Topic associations are
+Clicking a card or its keyboard-accessible title expands/collapses inline details
+on Topic and Workstream strips. Links and actions retain their own behavior and
+are not intercepted by disclosure.
+Messages without Topic associations are
 marked **Workstream-wide** and open their own Agent Message page. An unavailable
 first Topic is explicitly marked **Topic unavailable**; opening the card falls
 back to its Agent Message, not another linked Topic.
-On a Topic page, clicking a card's title or **Show full alert** (expand icon) expands that same
+The stable Embla carousel handles horizontal drag, swipe, wheel and resize with
+fixed 240px compact card layouts, capped by the available width. A standard inner-card
+scale effect follows actual native scroll progress relative to the native snaps:
+the focal card is full scale and neighbors range down to 94%. There is no independent
+focus animation, physical width growth, sibling displacement or trailing growth reserve.
+Scale is applied directly after native scroll rendering, not to the moving track and
+not to the selected destination announced ahead of it. Equal contained end snaps can
+share full scale; when all cards fit at the only snap, they all remain full scale.
+Reduced motion disables scale emphasis. There is no looping or autoplay.
+Vertical wheel gestures still scroll the page.
+Vigorous horizontal wheel/trackpad flicks can cross multiple snaps before native
+coasting settles; they are not capped to a single viewport of input movement.
+Focus the carousel to use Left/Right or Home/End; links, forms and text selection
+retain their normal behavior, and dragging does not activate a card or its actions.
+With inline details open, horizontal mouse-wheel/trackpad input, mouse dragging,
+or viewport navigation keys first shrink the card, then continue navigation.
+Cards moving left shrink from the right with the left edge held; cards moving
+right shrink from the left with the right edge held, until normal carousel bounds
+take over. The strip keeps that edge for continued navigation rather than
+recentering at handoff. Horizontal intent closes details even at the first or
+last snap; native bounds can constrain the requested fixed edge from the first
+frame. Navigation then moves only as space permits. If every compact card fits,
+they remain visible without adding empty scroll space or inventing movement.
+Input received while opening or shrinking can be consumed by that transition,
+so a flick begun with details open or opening may travel fewer cards afterward. Remaining
+genuine wheel packets and held mouse movement continue through native input;
+there is no momentum-history replay. A mouse drag released before readiness, or
+without further movement after readiness, requests a native step if space permits.
+Vertical reading, controls, links and text selection do not trigger this collapse.
+Touchscreen swipes retain their existing native behavior and do not yet
+automatically collapse inline details.
+While a disclosure changes width, Accept, Close and the action menu are briefly
+disabled and any open action menu closes. They restore when resizing completes.
+This is a temporary interaction policy, not a fix for the underlying hit-testing
+uncertainty. The title and carousel navigation remain active; non-title
+background clicks are ignored during this interval to prevent blocked action
+clicks from reopening details.
+Collapsed cards share the tallest natural layout height; painted width and height
+shrink together with the modest scale and never exceed that layout. The native
+layout gap is 10px; painted gaps naturally range from 10px to 24.4px rather than
+repacking the strip. Each has a bounded content preview and a small timestamp-only footnote
+at the bottom right; the agent name and separator are absent from compact markup.
+Expanded and full nonembedded cards retain the wrapping agent/time byline.
+Action icons stay beside the title.
+Compact placement cards use the short **Placement** caption and tighter vertical
+spacing to retain the original compact height budget. Their full message title
+remains in the tooltip, accessible name and expanded view.
+Clicking a card's title or noninteractive content expands that same
 card to the available slider width, showing the full title, Markdown body, and
-recommended action without a second detail box. The button becomes
-**Minimize alert** (collapse icon) at the top of the card; it or the title
-collapses the card again. Lifecycle actions sit beside the expand/minimize
-or Workstream open icon in the upper-right header; there is no bottom minimize
-control. Only one card expands at a time; neighboring cards
-stay compact. Expansion and collapse animate unless reduced motion is enabled.
-Reading or minimizing a card does not acknowledge or resolve it. Reminder cards show the
-requester in gray above friendly deadlines such as "Due in 8 minutes" or
-"Due 3 minutes ago"; other open messages show their relative received time instead.
-Acknowledged and resolved messages show "Acknowledged" or "Resolved" in that
-position, consistently across message categories and compact/expanded views.
+recommended action without a second detail box;
+the same title/card interaction collapses it again. Lifecycle actions remain in
+the upper-right toolbar/overflow; there is no expand or bottom minimize icon.
+Only one card expands at a time, unscaled and filling the available carousel width;
+neighboring cards stay compact. Expansion and collapse animate unless reduced motion is enabled.
+**Close card** resolves the shared AgentMessage and hides it from active strips;
+it never closes a Topic or deletes history. Message history retains **Reopen**.
+Regular cards retain reminder/decision actions through overflow, while placement
+cards use typed Accept/Refresh/Bug Report actions. Captured source/parent/workstream
+versions and backend relationship guards remain authoritative. Refreshing never auto-applies
+different advice. No card dismissal state is stored in desktop local storage.
+Reading or minimizing a card does not resolve it. Metadata, where present, is a
+smaller readable bottom-right footnote in normal flow; agent and time wrap without
+overlapping the preview or expanded body. Other collapsed cards keep their existing
+metadata omission. Regular cards show a short safe authored-text preview; placement
+cards show Parent/Workstream. Stored Markdown is never rewritten by preview extraction.
+The requester remains gray beside friendly deadlines such as "Due in 8 minutes" or
+"Due 3 minutes ago"; other open messages show just their relative age, such as
+"2 minutes ago", without a "Received" prefix.
+Closed messages show "Closed" in that position across message categories.
 The exact timestamp remains in the tooltip. Scheduled
 reminders have a gray left border; overdue reminders have a red left border.
-Acknowledging stops
-attention until explicitly reopened. Resolving retains completed history.
+Closing stops attention and retains completed history.
 Reopening an already-due reminder immediately restores attention. None of these
 actions changes topic/workstream status.
 
@@ -1272,11 +1375,24 @@ preserves authored Markdown and attribution. Agents can use
 `ws-agent-message-snooze {id, expectedResourceVersion, due_at}` with a future
 deadline, or edit `due_at` through the canonical update tool. Snooze uses the
 existing Content Update permission. Editing the deadline alone preserves
-the current lifecycle; Snooze explicitly reopens an acknowledged reminder.
+the current lifecycle; Snooze explicitly reopens a closed reminder.
 Recurring reminders and OS notifications
 are not part of this feature.
 
 ### Upgrade and compatibility
+
+The named `agent-message-open-closed` resource migration runs transactionally from
+`openStore`, independently of historical SQL migrations. It changes acknowledged
+AgentMessages to open, including preserved deleted history, without changing IDs,
+authored title/body, attribution, deletion state or authored timestamps. Every
+converted resource receives a new monotonic version so surviving changefeed cursors
+see it. Due open reminders regain attention; future/deleted reminders do not.
+The migration is idempotent and rolls back its rows/counter/marker on failure.
+Back up the environment before upgrading. No worker should run this against a live
+instance as a repair. New acknowledged records are rejected, and the deprecated
+`ws-agent-message-acknowledge` operation returns an explicit retirement error rather
+than pretending to acknowledge or close anything. Host-task result acknowledgements
+are a separate protocol and are unchanged.
 
 The control-plane resource store runs its Agent Message conversion automatically
 on opening an isolated or installed store (`resource_migrations`,
@@ -1408,6 +1524,13 @@ URLs and `www.` addresses are clickable too and continue to display their URL.
 URLs inside code, image destinations, and link definitions are not standalone
 click targets.
 
+GFM pipe tables render as tables in **Live**, including cell formatting and
+links. Tab to a rendered link and press Enter to open it without changing or
+saving the Markdown. Click other table text or move the caret into a table to
+edit its original Markdown; moving outside renders it again. Wide tables scroll horizontally.
+Rendering, focusing, and switching between **Live** and **Source** do not
+rewrite or save the source. Fenced examples and invalid tables remain text.
+
 Working Memory links, including existing `http://127.0.0.1:7718/open/...`
 links, open directly in the current app and selected environment without a
 browser round trip. External web links still open in the default browser.
@@ -1443,6 +1566,11 @@ workstream view, without the Send to Queue/In Progress buttons. Enable or disabl
 **Backlog Workstream** in other workstream views. These workstreams appear only in
 these navigation tabs, not in the ordinary rail or backlog sections. The setting
 retains its existing persisted `pinned` field; topic focus pins are separate.
+
+Ordinary left-rail workstream expansion and collapse are remembered across app
+and renderer restarts, separately for each environment. Previously unseen
+In Progress workstreams start expanded. Topic branch expansion and the Backlog
+page's expansion state remain session-only.
 
 When an existing topic gains an ordinary new workstream assignment (including
 move/tab drops and approved placement suggestions), it leaves all its prior

@@ -10,7 +10,6 @@
   import ReportSessionBugDialog from './ReportSessionBugDialog.svelte';
   import { createSessionBugReportOperationCollector } from './sessionBugReportOperation';
   import ReportChatBugDialog from './ReportChatBugDialog.svelte';
-  import MoveToNewWorkstreamDialog from './MoveToNewWorkstreamDialog.svelte';
   import type { TopicVM } from './documents/types';
   import ContainerAppDetail from './ContainerAppDetail.svelte';
   import HostTasks from './HostTasks.svelte';
@@ -130,7 +129,7 @@
   import { focusChatRunTarget } from './chatRunFocus';
   import { RAIL_LAYOUT, parseStoredRailWidth, parseStoredChatRailCollapsed, resizeRail, resolveRailWidths } from './railLayout';
   import { planWorkstreamReorder } from './workstreamReorder';
-  import { topicTransferRefreshTargets, type TopicDragSource, type TopicTransferRequest } from './topicTransfer';
+  import { newWorkstreamTitleForTopic, transferTopicToNewWorkstream, topicTransferRefreshTargets, type NewWorkstreamTransferDraft, type TopicDragSource, type TopicTransferRequest } from './topicTransfer';
   import type { ActiveResourceDrag } from './resourceDrag';
   import type { WorkstreamSection } from '../../../shared/panelData';
   import type { RailSide, RailWidths } from './railLayout';
@@ -215,7 +214,10 @@
   let reportingChatRun = $state<ChatRun | null>(null);
   const reportChatSnapshot = $derived(reportingChatRun
     ? latestChatRun(reportingChatRun, scopedConversationRuns) : null);
-  let movingToNewWorkstream = $state<(TopicDragSource & { move: boolean }) | null>(null);
+  let movingToNewWorkstream = $state<NewWorkstreamTransferDraft | null>(null);
+  let pendingNewWorkstreamTransfers = $state<NewWorkstreamTransferDraft[]>([]);
+  let newWorkstreamTransferBusy = $state(false);
+  let newWorkstreamTransferError = $state('');
   let unreadEnvironment = $state<string | null>(null);
   let liveUpdateError = $state('');
   let historyInitialized = false;
@@ -1703,6 +1705,9 @@
     documentSaves.clear();
     documentChanges.clear();
     movingToNewWorkstream = null;
+    pendingNewWorkstreamTransfers = [];
+    newWorkstreamTransferBusy = false;
+    newWorkstreamTransferError = '';
     searchState = createSearchViewState();
     deferredDocumentRefreshes.clear();
     documentRefreshRequests.clear();
@@ -2376,9 +2381,46 @@
       void startTopicCreation(workstream, card?.label ?? workstream, parent);
     },
     onAddWorkstream: () => void startTopicCreation('', '', undefined, true),
-    onMoveToNewWorkstream: (source: TopicDragSource, move: boolean) => { movingToNewWorkstream = { ...source, move }; },
+    onMoveToNewWorkstream: (source: TopicDragSource, move: boolean) => { void transferToNewWorkstream(source, move); },
     onOpenTopicBacklog: openTopicBacklog,
   });
+
+  async function transferToNewWorkstream(source: TopicDragSource, move: boolean): Promise<void> {
+    if (newWorkstreamTransferBusy) return;
+    newWorkstreamTransferBusy = true;
+    newWorkstreamTransferError = '';
+    const generation = environmentGeneration;
+    let draft = pendingNewWorkstreamTransfers.find(candidate =>
+      candidate.id === source.id && candidate.sourceWorkstream === source.sourceWorkstream && candidate.move === move);
+    if (!draft) {
+      pendingNewWorkstreamTransfers.push({ ...source, move, title: '', targetWorkstream: '' });
+      draft = pendingNewWorkstreamTransfers[pendingNewWorkstreamTransfers.length - 1];
+    }
+    movingToNewWorkstream = draft;
+    try {
+      await documentSaves.flushAll();
+      if (generation !== environmentGeneration) return;
+      if (!draft.targetWorkstream) {
+        const topic = await window.workingMemory.openResource('topic', draft.id);
+        if (generation !== environmentGeneration) return;
+        if (topic.kind !== 'topic') throw new Error('The selected resource is not a topic.');
+        draft.title = newWorkstreamTitleForTopic(topic.title);
+      }
+      await transferTopicToNewWorkstream(draft, window.workingMemory, async request => {
+        if (generation !== environmentGeneration) throw new Error('The selected environment changed before transfer.');
+        if (!await transferActiveTopic(request)) throw new Error(activeError || 'The topic could not be transferred.');
+      });
+      if (generation !== environmentGeneration) return;
+      pendingNewWorkstreamTransfers = pendingNewWorkstreamTransfers.filter(candidate => candidate !== draft);
+      movingToNewWorkstream = null;
+    } catch (reason) {
+      if (generation === environmentGeneration) {
+        newWorkstreamTransferError = reason instanceof Error ? reason.message : String(reason);
+      }
+    } finally {
+      if (generation === environmentGeneration) newWorkstreamTransferBusy = false;
+    }
+  }
 
   async function transferActiveTopic(request: TopicTransferRequest): Promise<boolean> {
     activeLoading = true;
@@ -3018,6 +3060,19 @@
         <button onclick={() => void startDocumentChanges()}>Retry</button>
       </div>
     {/if}
+    {#if movingToNewWorkstream}
+      {@const draft = movingToNewWorkstream}
+      <div class="instance-connection-notice live-update-error" class:document-error={!!newWorkstreamTransferError}
+        role={newWorkstreamTransferError ? 'alert' : 'status'} aria-label="New workstream transfer">
+        {#if newWorkstreamTransferBusy}
+          {draft.move ? 'Moving' : 'Copying'} topic tree to new workstream...
+        {:else if newWorkstreamTransferError}
+          {newWorkstreamTransferError}
+          <button onclick={() => void transferToNewWorkstream(draft, draft.move)}>Retry {draft.move ? 'Move' : 'Copy'}</button>
+          <button onclick={() => { movingToNewWorkstream = null; newWorkstreamTransferError = ''; }}>Dismiss</button>
+        {/if}
+      </div>
+    {/if}
     <div class="stage-content" use:collapseChatOnInteraction={() => (scopePreviewExpanded = false)}>
     {#if activeDocument}
       <div class="document-stage">
@@ -3557,17 +3612,6 @@
         conversationBlocked={runBlocked(reportChatSnapshot)}
         localRequestActive={activeChatContexts.includes(chatContextKey(chatContextForScope(reportChatSnapshot.scope)))}
         onClose={() => { reportingChatRun = null; }} />
-    {/if}
-    {#if movingToNewWorkstream}
-      <MoveToNewWorkstreamDialog
-        source={movingToNewWorkstream}
-        move={movingToNewWorkstream.move}
-        beforeMove={() => documentSaves.flushAll()}
-        onMove={async (request) => {
-          if (!await transferActiveTopic(request)) throw new Error(activeError || 'The topic could not be transferred.');
-        }}
-        onClose={() => { movingToNewWorkstream = null; }}
-      />
     {/if}
   </main>
 

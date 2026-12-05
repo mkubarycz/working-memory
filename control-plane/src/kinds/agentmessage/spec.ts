@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { SYSTEM_IMPORT_AGENT_ID } from '../agent/spec.js';
+import { agentMessageCardSchema } from '../../agentMessageCardContract.js';
 
 export const AGENT_MESSAGE_KIND = 'AgentMessage';
 export const agentMessageProvenance = z.object({
@@ -23,9 +24,10 @@ export const agentMessageSpec = z.object({
   title: z.string().refine((value) => value.trim().length > 0, 'A meaningful nonblank title is required.').describe('Required meaningful Markdown title; preserved as authored source.'),
   description: z.string().refine((value) => value.trim().length > 0, 'A meaningful nonblank body is required.').describe('Required Markdown body; never rewritten by rendering or migration.'),
   category: z.enum(['request', 'approval', 'error', 'completion', 'reminder']).describe('Purpose: request for a human decision; approval request for human review (NEVER execution authority); error explaining a failure; completion/PR information without attention; one-time reminder requiring due_at and recommended_action.'),
-  due_at: z.number().int().positive().max(8_640_000_000_000).optional().describe('Reminder-only deadline in Unix seconds. Required for reminders. The control plane activates attention when an open reminder is due; acknowledgement/resolution stop attention.'),
+  card: agentMessageCardSchema.optional().describe('Optional typed presentation. Omitted means a standard message; actions are trusted UI code, never persisted executable configuration.'),
+  due_at: z.number().int().positive().max(8_640_000_000_000).optional().describe('Reminder-only deadline in Unix seconds. Required for reminders. The control plane activates attention when an open reminder is due; closing stops attention.'),
   severity: z.enum(['info', 'warning', 'error']).default('info'),
-  status: z.enum(['open', 'acknowledged', 'resolved']).default('open'),
+  status: z.enum(['open', 'resolved']).default('open').describe('Open or closed (resolved). Acknowledgement is retired; existing acknowledged records migrate to open.'),
   attention: z.boolean().default(false).describe('Opt in only for an open message needing a human decision/intervention. Completion and PR notices normally remain false.'),
   recommended_action: z.string().default('').describe('Suggested human next step; informational, never an executable authorization.'),
   topics: z.array(z.string().min(1)).default([]).describe('Distinct Topic document IDs. New/changed links must be live; unchanged historical links are retained even if their Topic is gone. Does not change topic lifecycle.'),

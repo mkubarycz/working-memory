@@ -95,14 +95,13 @@ describe('canonical agent message panels', () => {
     relations: [], dedupe_key: null, created_by: 'agent', created_at: 1, updated_at: 2, resourceVersion: 1,
   };
 
-  it('deduplicates workstream attention badges and excludes acknowledged, resolved and non-attention records', () => {
+  it('deduplicates workstream attention badges and excludes closed and non-attention records', () => {
     const panels = buildWorkstreamPanels({
       available: true,
       workstreams: [workstream('active', 'progress')],
       topics: [topic('one', ['active']), topic('two', ['active'])],
       agentMessages: [
         message, message,
-        { ...message, id: 'ack', status: 'acknowledged', severity: 'error' },
         { ...message, id: 'resolved', status: 'resolved', severity: 'error' },
         { ...message, id: 'completion', category: 'completion', attention: false, severity: 'error' },
       ],

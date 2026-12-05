@@ -4,482 +4,496 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 
 it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'lazily suggests one styled placement, guards stale requests, and retains manual retry and explicit CAS apply',
+  'reviews placement without writes, publishes only explicit choices, and delivers compact cards, menus, footer previews and metadata navigation',
   async () => {
     const executable: unknown = createRequire(import.meta.url)('electron');
-    if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
-    const directory = join(process.cwd(), `.placement-browser-${randomUUID()}`);
-    await mkdir(directory);
-    const fixture = `
-      import { mount } from 'svelte';
-      import Harness from '/placement-harness.svelte';
-      import '/src/renderer/style.css';
-      import '@vscode/codicons/dist/codicon.css';
-      mount(Harness, {target: document.getElementById('app')});
-    `;
-    const harness = `<script>
-      import Placement from '/src/renderer/documents/TopicPlacement.svelte';
+    if (typeof executable !== 'string') throw new Error('Electron is unavailable.');
+    const directory = await mkdtemp(join(tmpdir(), 'working-memory-placement-review-'));
+    const module = (path: string) => JSON.stringify('/@fs/' + join(process.cwd(), '..', path).replaceAll('\\', '/'));
+    const fixture = `<script>
       import TopicView from '/src/renderer/documents/TopicView.svelte';
-      const state = $state({
-        phase: 'ready', applied: [], refreshes: 0, calls: 0, autoLoad: true, saved: true, legacy: false,
-        parentLevel: 'high', workstreamLevel: 'low', parentRelationship: 'proposed', workstreamRelationship: 'proposed', workstreamTitle: 'WM 2.2',
-        id: 'topic', version: 3, environment: 'first', editable: true,
-        pause: true, releases: [], failSuggest: false, failApply: false, opened: [], responseVersion: null,
-        fullView: false, draft: false, search: true, saves: [], parents: [], children: [], reports: [], status: 'open', shared: []
-      });
-      window.__placementTest = state;
-      window.workingMemory = {
-        async suggestTopicPlacement(id) {
-          state.calls++;
-          const value = { state: ['ready', 'fallback', 'empty'].includes(state.phase) ? 'ready' : state.phase,
-            sourceVersion: state.responseVersion ?? state.version, limited: false,
-            suggestions: state.phase === 'ready' || state.phase === 'fallback' ? [{
-              parent: state.phase === 'fallback' ? null : {id: 'parent', title: 'Recommended parent', resourceVersion: 5},
-              workstream: {id: 'ws', title: state.workstreamTitle, resourceVersion: 7},
-              similarity: 0.1, confidence: {level: 'medium', reason: 'Authored neighborhood support: 2 of 2 similar organized topics. Not a probability.'},
-              parentConfidence: state.legacy || state.phase === 'fallback' || state.parentRelationship === 'current' ? null : {level: state.parentLevel, reason: 'Parent supporting passage and document evidence; not a probability.'},
-              workstreamConfidence: state.legacy || state.workstreamRelationship === 'current' ? null : {level: state.workstreamLevel, reason: 'Weak workstream content evidence; independent of parent membership.'},
-              parentRelationship: state.legacy || state.phase === 'fallback' ? null : state.parentRelationship,
-              workstreamRelationship: state.legacy ? null : state.workstreamRelationship,
-              excerpt: 'Matched authored content', evidence: 'parent-membership'
-            }, {
-              parent: {id: 'second', title: 'Lower-ranked parent', resourceVersion: 8},
-              workstream: {id: 'second-ws', title: 'Lower-ranked workstream', resourceVersion: 9},
-              similarity: 0.7, confidence: {level: 'medium', reason: 'Less similar'},
-              parentConfidence: {level: 'medium', reason: 'Moderate parent evidence'},
-              workstreamConfidence: {level: 'low', reason: 'Weak workstream evidence'},
-              excerpt: 'Second excerpt', evidence: 'parent-membership'
-            }] : [] };
-          if (state.pause) {
-            state.pause = false;
-            await new Promise(resolve => state.releases.push(resolve));
+      import WorkstreamView from '/src/renderer/documents/WorkstreamView.svelte';
+      import {toAgentMessageVM} from ${module('shared/viewModels/agentMessageVms.ts')};
+      import {placementMeaning} from ${module('control-plane/src/agentMessageCardContract.ts')};
+      import '/src/renderer/style.css';
+      document.addEventListener('emblaInit',event=>{
+        if(!event.detail.rootNode().matches('.agent-message-viewport'))return;
+        const root=event.detail.rootNode();
+        window.__placementApi=event.detail;window.__placementReInits=0;window.__placementClickCapture=[];window.__placementMouseTargets=[];window.__placementResize=null;
+        const witness=click=>{
+          const target=click.target.closest('button,summary');
+          if(target&&root.contains(target))window.__placementClickCapture.push({label:target.getAttribute('aria-label')||target.className,
+            detail:click.detail,trusted:click.isTrusted,prevented:click.defaultPrevented,phase:click.eventPhase});
+        };
+        const attach=()=>{root.removeEventListener('click',witness,true);root.addEventListener('click',witness,true);};
+        window.__attachPlacementCapture=attach;attach();
+        event.detail.on('reInit',()=>{window.__placementReInits++;attach();});
+        event.detail.on('resize',()=>{
+          const card=root.querySelector('.agent-message.placement-card');if(!card)return;
+          const controls=Object.fromEntries([...card.querySelectorAll('button[aria-label],summary[aria-label]')].map(button=>{
+            const rect=button.getBoundingClientRect(),label=button.getAttribute('aria-label'),probe=window.__placementReleaseProbe;
+            return[label,{x:rect.left+4,y:rect.top+rect.height/2,right:rect.right,top:rect.top,disabled:!!button.disabled,
+              hit:probe?.label===label?button.contains(document.elementFromPoint(probe.x,probe.y)):null}];
+          }));
+          const toolbar=card.querySelector('.header-controls'),menu=toolbar.querySelector('details');
+          window.__placementResize={at:performance.now(),width:card.getBoundingClientRect().width,available:root.clientWidth,
+            shrinking:root.classList.contains('shrinking-details'),reInits:window.__placementReInits,controls,
+            actionsBusy:toolbar.getAttribute('aria-busy')==='true',
+            rowBlocked:[...root.querySelectorAll('.header-controls')].every(group=>group.getAttribute('aria-busy')==='true'&&[...group.querySelectorAll(':scope > button')].every(button=>button.disabled)),
+            menuBlocked:!!menu?.inert&&menu.querySelector('summary').getAttribute('aria-disabled')==='true',
+            menuOpen:!!menu?.open||!!menu?.querySelector('[popover]')?.matches(':popover-open')};
+          if(card.closest('.agent-message-tile').getAnimations().some(animation=>animation.playState==='running')){
+            window.__busyWidthFrames??=[];window.__busyWidthFrames.push(window.__placementResize);
           }
-          if (state.failSuggest) throw new Error('Placement service unavailable');
-          return value;
-        },
-        async applyTopicPlacement(input) {
-          state.applied.push(input);
-          if (state.failApply) throw new Error('Conflict: parent changed. Suggest placement again.');
-        },
-        async createSearchBugReport(input) {
-          state.reports.push(input);
-          return { id: 'report', title: 'Placement bug report', body: 'Supporting evidence: ' + input.search.supportingEvidence };
-        },
-        async getPublicFeedbackSettings() { return { enabled: true, state: 'connected', destination: 'https://feedback.example/api' }; },
-        async prepareFeedback() { return { destination: 'feedback.example', context: { desktop: { version: 'fixture', build: 'fixture' }, backend: { version: 'fixture' } } }; },
-        async sendFeedback(_id, requestId) { return { status: 'queued', requestId, destination: 'feedback.example', uploadedAt: new Date().toISOString() }; }
+        });
+        for(const type of ['pointerdown','mousedown','mouseup'])document.addEventListener(type,mouse=>{
+          if(!mouse.isTrusted||mouse.button!==0)return;
+          const button=mouse.target.closest('button');
+          window.__placementMouseTargets.push({type,label:button?.getAttribute('aria-label')||button?.className,
+            inPlacement:!!button?.closest('.agent-message.placement-card')&&root.contains(button),
+            target:mouse.target.tagName,targetClass:String(mouse.target.className),x:mouse.clientX,y:mouse.clientY,
+            trusted:mouse.isTrusted,at:performance.now(),reInits:window.__placementReInits,
+            inCarousel:root.contains(mouse.target),actionsBusy:!!root.querySelector('.header-controls[aria-busy=true]'),
+            resizeAt:window.__placementResize?.at,scrollLeft:root.scrollLeft,shrinking:root.classList.contains('shrinking-details')});
+        },true);
+      },true);
+      const state=$state({
+        id:'source',version:3,body:'# Stored **Markdown**',title:'Saved Topic',status:'open',editable:true,saved:true,draft:false,
+        environment:'first',auto:false,shown:true,view:'topic',width:900,hidden:false,phase:'ready',reads:0,writes:0,automatic:0,
+        parent:'parent',parentTitle:'Suggested parent',target:'target',targetTitle:'Delivery',targetVersion:7,
+        messages:[],next:1,revision:20,applied:[],saves:[],nav:[],reports:[],hold:false,releases:[],failPublish:false,
+        memberships:[{id:'alpha',title:'Alpha',agentMessageCount:0,agentMessageSeverity:null}],focused:[],
+        clock:false,inFlight:0,maxInFlight:0
+      });
+      window.__review=state;
+      Object.defineProperty(document,'hidden',{get:()=>state.hidden});
+      const realSetTimeout=window.setTimeout.bind(window),realClearTimeout=window.clearTimeout.bind(window);
+      const timers=new Map();let now=0,timer=-1;
+      window.setTimeout=(callback,delay,...args)=>{
+        if(!state.clock||delay<1000)return realSetTimeout(callback,delay,...args);
+        const id=timer--;timers.set(id,{at:now+delay,callback:()=>callback(...args)});return id;
       };
-    </script>
-    {#if state.fullView}
-      <TopicView topic={{
-        kind: 'topic', id: state.id, title: 'Saved topic', body: '# Stored source', resourceVersion: state.version,
-        editable: state.editable, topicType: 'topic', typeMeta: null, topicTypes: [], status: state.status,
-        parents: state.parents, children: state.children, workstreams: [], focusedWorkstreams: [], agentMessages: [], createdAt: 0, updatedAt: 0
-      }} saveState={state.saved ? 'saved' : 'pending'} draft={state.draft}
-        placementAutoLoad={state.search && state.autoLoad} placementEnvironment={state.environment}
-        onSaveTopic={patch => state.saves.push(patch)}
-        onOpenTopic={id => state.opened.push(id)} onOpenWorkstream={id => state.opened.push(id)}
-        onSetAgentMessageStatus={() => { throw new Error('Unexpected status mutation'); }}
-        onTopicAdded={async () => { state.refreshes++; }} />
-    {:else}
-    <h1>Saved topic renders immediately</h1>
-    <Placement id={state.id} title="New topic" resourceVersion={state.version} editable={state.editable}
-      autoLoad={state.autoLoad} environment={state.environment} saved={state.saved}
-      onOpenTopic={id => state.opened.push(id)} onOpenWorkstream={id => state.opened.push(id)}
-      onApplied={async () => { state.refreshes++; }} />
-    {/if}
-    `;
-    const vite = await createServer({
-      configFile: false, root: process.cwd(), logLevel: 'error',
-      cacheDir: join(directory, 'vite-cache'), optimizeDeps: { include: [
-        'svelte', 'zod', 'markdown-it', 'turndown', 'chrono-node',
-        '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
-        '@codemirror/state', '@codemirror/view', '@lezer/highlight', '@lezer/markdown',
-      ] },
-      plugins: [
-        svelte(),
-        { name: 'placement-fixture', configureServer(server) {
-          server.middlewares.use((req, res, next) => {
-            if (req.url !== '/placement-test') { next(); return; }
-            res.setHeader('Content-Type', 'text/html');
-            res.end('<div id="app"></div><script type="module" src="/placement-fixture.js"></script>');
-          });
-        }, resolveId(id) {
-          if (id === '/placement-fixture.js') return '\0placement-fixture';
-          if (id === '/placement-harness.svelte') return id;
+      window.clearTimeout=id=>{if(!timers.delete(id))realClearTimeout(id);};
+      state.advance=async milliseconds=>{
+        const end=now+milliseconds;
+        for(;;){const next=[...timers].filter(([,v])=>v.at<=end).sort((a,b)=>a[1].at-b[1].at)[0];if(!next)break;
+          timers.delete(next[0]);now=next[1].at;next[1].callback();await new Promise(r=>realSetTimeout(r,0));}
+        now=end;await new Promise(r=>realSetTimeout(r,0));
+      };
+      const result=()=>({state:state.phase==='error'?'ready':state.phase==='empty'?'ready':state.phase,
+        sourceVersion:state.version,limited:false,suggestions:state.phase==='ready'?[{
+          parent:state.parent?{id:state.parent,title:state.parentTitle,resourceVersion:state.targetVersion}:null,
+          workstream:{id:state.target,title:state.targetTitle,resourceVersion:state.targetVersion},
+          similarity:.8,confidence:{level:'high',reason:'Captured evidence'},
+          parentConfidence:state.parent?{level:'high',reason:'Parent content'}:null,
+          workstreamConfidence:{level:'medium',reason:'Workstream content'},
+          parentRelationship:state.parent?'proposed':null,workstreamRelationship:'proposed',
+          excerpt:'Matched authored content',evidence:state.parent?'parent-membership':'workstream-semantic'
+        }]:[]});
+      const publish=(id,value,force)=>{
+        let current=state.messages.findLast(m=>m.environment===state.environment&&m.topics[0]===id&&m.card?.type==='placement');
+        if(!force&&current?.status==='resolved'&&placementMeaning(current.card.result)===placementMeaning(value))return current;
+        if(!force&&!current&&!value.suggestions.length)return null;
+        if(!force&&current?.status==='resolved'&&!value.suggestions.length)return current;
+        if(!current||current.status==='resolved'){
+          current={id:'placement-'+state.next++,agent_id:'placement-agent',agent_name:'Working Memory placement',
+            title:value.suggestions.length?'Placement suggestion':'No placement recommended',description:'Shared advice',
+            category:'request',severity:'info',status:'open',attention:false,recommended_action:'Review the captured advice',
+            topics:[id],relations:[],dedupe_key:'topic-placement:'+id,created_by:'system',created_at:10,updated_at:10,
+            resourceVersion:++state.revision,environment:state.environment,card:{type:'placement',result:value}};
+          state.messages.push(current);
+        }else{current.card={type:'placement',result:value};current.resourceVersion=++state.revision;}
+        return current;
+      };
+      window.workingMemory={
+        onResourceDragResult:()=>()=>{},
+        getRelatedTopics:async()=>({state:'ready',limited:false,results:[]}),
+        suggestTopicPlacement:async()=>{
+          state.inFlight++;state.maxInFlight=Math.max(state.maxInFlight,state.inFlight);
+          try{
+          state.reads++;const value=result();if(state.hold){state.hold=false;await new Promise(r=>state.releases.push(r));}
+          if(state.phase==='error')throw new Error('Preview service unavailable');
+          return value;
+          }finally{state.inFlight--;}
         },
-        load(id) {
-          if (id === '\0placement-fixture') return fixture;
-          if (id === '/placement-harness.svelte') return harness;
-        } },
-      ],
-      server: { host: '127.0.0.1', port: 0 }, appType: 'custom',
+        refreshPlacementCard:async(id,version,choice)=>{
+          state.inFlight++;state.maxInFlight=Math.max(state.maxInFlight,state.inFlight);
+          try{
+          if(version!==state.version)throw new Error('Conflict: the topic changed. Refresh preview.');
+          if(!choice){
+            if(state.phase==='error')throw new Error('Automatic placement unavailable');
+            state.automatic++;const value=result();
+            return {result:value,message:value.state==='ready'?$state.snapshot(publish(id,value,false)):null};
+          }
+          state.writes++;
+          const value=choice.preview;
+          if(state.failPublish)throw new Error('Permission denied while publishing');
+          if(value.suggestions.some(s=>s.workstream.resourceVersion!==state.targetVersion))throw new Error('Conflict: the workstream changed');
+          if(choice.decision==='accept'){
+            if(!value.suggestions.length)throw new Error('No recommendation to accept');
+            state.applied.push($state.snapshot(value.suggestions[0]));
+            for(const m of state.messages)if(m.environment===state.environment&&m.topics[0]===id&&m.card?.type==='placement'&&m.status==='open'){
+              m.status='resolved';m.resourceVersion=++state.revision;
+            }
+            state.version++;
+            return {result:value,message:null,decision:'accept'};
+          }
+          return {result:value,message:$state.snapshot(publish(id,value,true)),decision:'publish'};
+          }finally{state.inFlight--;}
+        },
+        setAgentMessageStatus:async(id,status)=>{
+          const m=state.messages.find(m=>m.id===id);m.status=status;m.resourceVersion=++state.revision;
+        },
+        createSearchBugReport:async input=>{state.reports.push(input);return{id:'report',title:'Report',body:input.description};},
+        getPublicFeedbackSettings:async()=>({enabled:true,state:'connected',destination:'https://feedback.example/api'}),
+        prepareFeedback:async()=>({destination:'feedback.example',context:{desktop:{version:'fixture'},backend:{version:'fixture'}}}),
+        sendFeedback:async(_id,requestId)=>({status:'queued',requestId,destination:'feedback.example',uploadedAt:new Date().toISOString()})
+      };
+      state.addStandard=()=>{
+        state.messages.unshift({id:'standard',agent_id:'agent',agent_name:'A readable but deliberately long agent display name for wrapping checks',
+          title:'Review the source',description:'**Useful authored preview** with a [safe link](https://example.com).\\n\\n'+
+            'Expanded authored content remains selectable and naturally wrapped. '.repeat(60),
+          category:'reminder',due_at:Math.floor(Date.now()/1000)+600,status:'open',severity:'info',attention:false,
+          topics:[state.id],relations:[],created_at:10,updated_at:10,resourceVersion:++state.revision,environment:state.environment});
+      };
+      const messages=$derived(state.messages.filter(m=>m.environment===state.environment&&m.topics.includes(state.id)).map(toAgentMessageVM));
+      const openTopic=id=>state.nav.push('topic:'+id),openWorkstream=id=>state.nav.push('workstream:'+id);
+      const status=(id,value)=>window.workingMemory.setAgentMessageStatus(id,value);
+      const snooze=async(id,dueAt)=>{const m=state.messages.find(m=>m.id===id);m.due_at=dueAt;m.status='open';m.resourceVersion=++state.revision;};
+    </script>
+    <svelte:document onclick={event=>{const a=event.target.closest('a');if(a){event.preventDefault();state.nav.push(a.href);}}}/>
+    <main style:max-width="{state.width}px">
+    {#if state.shown}
+      {#if state.view==='topic'}
+        <TopicView topic={{kind:'topic',id:state.id,title:state.title,body:state.body,status:state.status,
+          resourceVersion:state.version,editable:state.editable,topicType:'type',typeMeta:null,topicTypes:[],
+          parents:[],children:[],workstreams:state.memberships,focusedWorkstreams:state.focused,agentMessages:messages,
+          createdAt:1,updatedAt:2}}
+          draft={state.draft} saveState={state.saved?'saved':'pending'} placementAutoLoad={state.auto}
+          placementEnvironment={state.environment} showRelatedTopics
+          onSaveTopic={patch=>{state.saves.push(patch);if(patch.body!==undefined)state.body=patch.body;}}
+          onOpenTopic={openTopic} onOpenWorkstream={openWorkstream} onSetAgentMessageStatus={status}
+          onSnooze={snooze} onApplied={async()=>{}} onTopicAdded={async()=>{}}/>
+      {:else}
+        <WorkstreamView ws={{kind:'workstream',id:'ws',title:'Workstream',status:'progress',editable:true,
+          createdAt:1,updatedAt:2,resourceVersion:1,closure:null,topics:[],tree:[],agentMessages:messages}}
+          saveState="saved" onSave={patch=>state.saves.push(patch)} onOpenTopic={openTopic}
+          onOpenAgentMessage={m=>openTopic(m.topics[0])} onAddTopic={()=>{}} onInvoke={()=>{}}
+          onTogglePin={()=>{}} onSetAgentMessageStatus={status} onSnooze={snooze}/>
+      {/if}
+    {/if}
+    </main>
+    <style>:global(body){overflow:auto;}main{margin:12px auto;padding:0 8px;}</style>`;
+    const vite = await createServer({
+      configFile: false, root: process.cwd(), logLevel: 'error', cacheDir: join(directory, 'cache'),
+      optimizeDeps: { include: ['svelte','zod','markdown-it','chrono-node','turndown'] },
+      plugins: [svelte(), {
+        name: 'placement-review-fixture',
+        resolveId: id => ['/review.svelte','/review.js'].includes(id) ? '\0'+id : undefined,
+        load: id => id === '\0/review.svelte' ? fixture : id === '\0/review.js'
+          ? 'import{mount}from"svelte";import View from"/review.svelte";mount(View,{target:document.getElementById("app")});' : undefined,
+        configureServer(server) { server.middlewares.use((req,res,next)=>{
+          if(req.url!=='/review'){next();return;}res.setHeader('content-type','text/html');
+          res.end('<div id="app"></div><script type="module" src="/review.js"></script>');
+        }); },
+      }], server: { host: '127.0.0.1', port: 0 }, appType: 'custom',
     });
     try {
       await vite.listen();
-      const address = vite.httpServer!.address();
-      if (!address || typeof address === 'string') throw new Error('Browser fixture address unavailable.');
-      const main = join(directory, 'main.cjs');
-      await writeFile(main, `
-        const { app, BrowserWindow } = require('electron');
-        const assert = require('node:assert/strict');
-        app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
-        app.whenReady().then(async () => {
-          const window = new BrowserWindow({show: false, width: 1100, height: 800, webPreferences: {contextIsolation: false}});
-          window.webContents.on('console-message', event => console.error(event.message));
-          const evaluate = async text => {
-            try { return await window.webContents.executeJavaScript(text); }
-            catch (error) { throw new Error('Renderer evaluation failed: ' + text, { cause: error }); }
-          };
-          const wait = async text => {
-            for (let i = 0; i < 400; i++) {
-              if (await evaluate(text)) return;
-              await new Promise(resolve => setTimeout(resolve, 25));
+      await vite.transformRequest('/review.svelte');
+      const address = vite.httpServer?.address();
+      if (!address || typeof address === 'string') throw new Error('Fixture did not bind.');
+      const script = join(directory, 'review.cjs');
+      await writeFile(script, `
+        const{app,BrowserWindow}=require('electron');const assert=require('node:assert/strict');const{once}=require('node:events');
+        app.setPath('userData',${JSON.stringify(join(directory,'profile'))});
+        app.whenReady().then(async()=>{
+          const window=new BrowserWindow({show:false,width:1000,height:800,useContentSize:true,webPreferences:{offscreen:true,backgroundThrottling:false}});
+          window.webContents.on('console-message',event=>console.error(event.message));
+          const evaluate=async code=>{try{return await window.webContents.executeJavaScript(code);}catch(e){throw new Error('Evaluation: '+code,{cause:e});}};
+          const delay=ms=>new Promise(r=>setTimeout(r,ms));
+          const wait=async code=>{const end=Date.now()+7000;while(Date.now()<end){if(await evaluate(code))return;await delay(20);}throw new Error('Timed out: '+code+'\\n'+await evaluate('location.href+" "+document.documentElement.outerHTML.slice(0,2000)'));};
+          const frames=()=>evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
+          const key=async name=>{const keys={Enter:['Enter','Enter',13,'\\r'],Space:[' ','Space',32,' '],Escape:['Escape','Escape',27,''],ArrowDown:['ArrowDown','ArrowDown',40,'']};const[k,c,v,text]=keys[name];
+            for(const type of ['keyDown','keyUp'])await window.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type,key:k,code:c,windowsVirtualKeyCode:v,...(type==='keyDown'?{text}:{})});await frames();};
+          const button=(label,scope='document')=>scope+'.querySelector('+JSON.stringify('[aria-label="'+label+'"]')+')';
+          const click=label=>evaluate('(()=>{const e='+button(label)+';e.focus();e.click();})()');
+          const popup='document.querySelector(".placement-review")';
+          const popupClick=label=>evaluate(button(label,popup)+'.click()');
+          const settled=async()=>{await wait('document.getAnimations().every(a=>a.playState==="finished")&&!document.querySelector(".header-controls[aria-busy=true]")');await frames();};
+          async function headerReview(){
+            await click('Topic actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=\\\\\\"Refresh placement\\\\\\"]")');
+            await click('Refresh placement');await wait('document.querySelector(".placement-review:modal")');
+          }
+          async function protectedControlDrag(label,phase,interaction='drag'){
+            const target=button(label,'document.querySelector(".agent-message.placement-card")');
+            const dx=interaction==='click'?0:22;
+            await evaluate('window.__attachPlacementCapture()');
+            const before=phase==='right-pinned-close'
+              ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length,actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
+              :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{x:r.left+4,y:r.top+r.height/2,right:r.right,top:r.top,reInits:window.__placementReInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length};})()');
+            await evaluate('void(window.__placementReleaseProbe={label:'+JSON.stringify(label)+',x:'+(before.x+dx)+',y:'+before.y+'})');
+            await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x:before.x,y:before.y,button:'left',buttons:1,clickCount:1});
+            if(phase==='right-pinned-close'){
+              if(interaction==='drag')await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:before.x+dx,y:before.y,button:'left',buttons:1});
+              before.afterMoveReInit=await evaluate('window.__placementReInits');
+              await wait('window.__placementResize.reInits>'+before.afterMoveReInit);
+            }else{
+              for(let i=1;i<=3;i++){await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:before.x+22*i/3,y:before.y,button:'left',buttons:1});await delay(12);}
+              await frames();
             }
-            throw new Error('Timed out: ' + text + '\\n' + await evaluate('document.body.innerText')
-              + '\\n' + await evaluate('JSON.stringify(performance.getEntriesByType("resource").filter(e=>e.responseStatus>=400).map(e=>({name:e.name,status:e.responseStatus})))'));
-          };
-          const button = label => '[...document.querySelectorAll("button")].find(b => (b.getAttribute("aria-label") || b.textContent.trim()) === ' + JSON.stringify(label) + ')';
-          try {
-            await window.loadURL('http://127.0.0.1:${address.port}/placement-test');
-            await wait('window.__placementTest?.calls === 1 && document.querySelector(".topic-placement")');
-            assert.equal(await evaluate('document.querySelector("h1").textContent'), 'Saved topic renders immediately');
-            assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
-            assert.equal(await evaluate('window.__placementTest.applied.length'), 0);
-            await evaluate('window.__placementTest.releases.shift()()');
-            await wait('document.querySelector("article")');
-            assert.equal(await evaluate('document.querySelectorAll("article").length'), 1);
-            assert.equal(await evaluate('document.querySelectorAll("input[type=radio]").length'), 0);
-            assert.equal(await evaluate('document.body.innerText.includes("Lower-ranked")'), false);
-            assert.equal(await evaluate('!!document.querySelector(".topic-link .codicon-symbol-key")'), true);
-            assert.equal(await evaluate('!!document.querySelector(".ws-chip .codicon-briefcase")'), true);
-            assert.equal(await evaluate('document.querySelector("article details")'), null);
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".relation-label")].map(label=>label.textContent.trim())'), ['Parent', 'Workstream']);
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['High', 'Low']);
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.title)'), [
-              'Parent supporting passage and document evidence; not a probability.', 'Weak workstream content evidence; independent of parent membership.'
-            ]);
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.getAttribute("aria-label"))'), [
-              'Parent confidence: High. Parent supporting passage and document evidence; not a probability.',
-              'Workstream confidence: Low. Weak workstream content evidence; independent of parent membership.'
-            ]);
-            const alignedConfidence = '(() => { const badges=[...document.querySelectorAll(".placement-confidence")]; return badges.length===2 && Math.abs(badges[0].getBoundingClientRect().left-badges[1].getBoundingClientRect().left)<=1 && Math.abs(badges[0].querySelector(".confidence-level").getBoundingClientRect().left-badges[1].querySelector(".confidence-level").getBoundingClientRect().left)<=1; })()';
-            assert.equal(await evaluate(alignedConfidence), true);
-            const confidenceArrows = '[...document.querySelectorAll(".placement-confidence")].map(b => { const icon=b.querySelector(".codicon"); if(!icon)return null; const r=icon.getBoundingClientRect(); return { codepoint:getComputedStyle(icon,"::before").content.codePointAt(1), visible:icon.checkVisibility() && r.width>0 && r.height>0 && document.fonts.check("16px codicon"), hidden:icon.getAttribute("aria-hidden") }; })';
-            const highLowArrows = [
-              {codepoint:0xeaa1,visible:true,hidden:'true'}, {codepoint:0xea9a,visible:true,hidden:'true'}
-            ];
-            assert.deepEqual(await evaluate(confidenceArrows), highLowArrows);
-            const assertAlignedArrows = async () => {
-              const bounds = await evaluate('[...document.querySelectorAll(".placement-confidence .codicon")].map(icon=>{const {left,right}=icon.getBoundingClientRect();return {left,right,center:(left+right)/2};})');
-              assert.equal(bounds.length, 2);
-              for (const edge of ['left', 'right', 'center']) assert.ok(Math.abs(bounds[0][edge]-bounds[1][edge])<=1, edge + ': ' + JSON.stringify(bounds));
-            };
-            await assertAlignedArrows();
-            const assertAlignedResources = async () => {
-              const bounds = await evaluate('[[".topic-link .codicon",".ws-chip .codicon"],[".topic-title",".ws-chip-title"]].map(selectors=>selectors.map(s=>document.querySelector(".topic-placement "+s).getBoundingClientRect().left))');
-              for (const [index, pair] of bounds.entries()) assert.ok(Math.abs(pair[0]-pair[1])<=1, (index===0 ? 'Resource icons: ' : 'Resource titles: ') + JSON.stringify(bounds));
-            };
-            await assertAlignedResources();
-            const confidenceWeights = '[...document.querySelectorAll(".confidence-level")].map(b=>Number(getComputedStyle(b).fontWeight))';
-            const [highWeight, lowWeight] = await evaluate(confidenceWeights);
-            assert.ok(highWeight>lowWeight);
-            const visibleConfidence = '[...document.querySelectorAll(".placement-confidence")].every(b => { const r=b.getBoundingClientRect(), row=b.closest(".placement-relation").getBoundingClientRect(); return b.checkVisibility() && r.width>0 && row.width>0 && row.height>0 && r.left>=row.left && r.right<=row.right; })';
-            const assertCurrentRelationships = async () => {
-              for (const width of [1100, 600]) {
-                window.setBounds({width});
-                await wait(width === 600 ? 'window.innerWidth < 720' : 'window.innerWidth >= 720');
-                await evaluate('window.__placementTest.workstreamRelationship = "current"; ' + button('Refresh') + '.click()');
-                await wait('document.querySelectorAll(".placement-confidence")[1]?.textContent.trim() === "Current"');
-                assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['High', 'Current']);
-                assert.deepEqual(await evaluate(confidenceArrows), [highLowArrows[0], null]);
-                assert.deepEqual(await evaluate(confidenceWeights), [highWeight, lowWeight]);
-                assert.equal(await evaluate('document.querySelectorAll(".placement-confidence")[1].getAttribute("aria-label")'), 'Workstream relationship: Current. This workstream relationship is already authored. It is not an uncertain recommendation.');
-                assert.equal(await evaluate(alignedConfidence), true);
-                assert.equal(await evaluate(visibleConfidence), true);
-                await assertAlignedResources();
-                await evaluate('window.__placementTest.workstreamRelationship = "proposed"; window.__placementTest.parentRelationship = "current"; window.__placementTest.workstreamLevel = "medium"; ' + button('Refresh') + '.click()');
-                await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "Current"');
-                assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Current', 'Medium']);
-                assert.deepEqual(await evaluate(confidenceArrows), [null, null]);
-                assert.deepEqual(await evaluate(confidenceWeights), [lowWeight, lowWeight]);
-                assert.equal(await evaluate('document.querySelector(".placement-confidence").getAttribute("aria-label").startsWith("Parent relationship: Current.")'), true);
-                assert.equal(await evaluate(alignedConfidence), true);
-                assert.equal(await evaluate(visibleConfidence), true);
-                await assertAlignedResources();
-                await evaluate('window.__placementTest.parentRelationship = "proposed"; window.__placementTest.workstreamLevel = "low"; ' + button('Refresh') + '.click()');
-                await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "High"');
-              }
-              window.setBounds({width: 1100});
-              await wait('window.innerWidth >= 720');
-            };
-            assert.equal(await evaluate(visibleConfidence), true);
-            assert.equal(await evaluate('document.body.innerText.includes("Matched authored content")'), false);
-            const iconOnlyActions = '(() => { const icons={"Refresh":"refresh","Apply":"check","Bug Report":"bug","Suggest parent / workstream":"type-hierarchy","Close placement suggestions":"close"}; return [...document.querySelectorAll(".placement-action-button,.popup-action-button")].every(button => { const icon=button.querySelector(".codicon"); return button.textContent.trim()==="" && button.title!=="" && icon?.classList.contains("codicon-"+icons[button.getAttribute("aria-label")]) && icon.getAttribute("aria-hidden")==="true" && button.getBoundingClientRect().width===30 && button.getBoundingClientRect().height===30 && getComputedStyle(icon,"::before").content!=="none"; }); })()';
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".popup-actions button")].map(b=>b.getAttribute("aria-label"))'), ['Refresh', 'Apply', 'Bug Report']);
-            assert.equal(await evaluate(iconOnlyActions), true);
-            assert.equal(await evaluate('document.querySelector(".popup-actions").getBoundingClientRect().left > document.querySelector(".popup-heading h2").getBoundingClientRect().left'), true);
-            await evaluate('document.querySelector(".topic-link").click(); document.querySelector(".ws-chip").click()');
-            assert.deepEqual(await evaluate('[...window.__placementTest.opened]'), ['parent', 'ws']);
-            await new Promise(resolve => setTimeout(resolve, 100));
-            assert.equal(await evaluate('window.__placementTest.calls'), 1);
-            assert.equal(await evaluate('window.__placementTest.applied.length'), 0);
-            // Feature-off suppresses automatic requests but not explicit retry.
-            await evaluate('window.__placementTest.autoLoad = false');
-            await wait('!document.querySelector("article")');
-            assert.equal(await evaluate('window.__placementTest.calls'), 1);
-            await evaluate('window.__placementTest.phase = "disabled"');
-            await evaluate(button('Refresh') + '.click()');
-            await wait('document.querySelector(".topic-placement").innerText.includes("Search and Embeddings must be enabled")');
-            await evaluate('window.__placementTest.phase = "pending"; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector(".topic-placement").innerText.includes("waiting")');
-            assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
-            await evaluate('window.__placementTest.phase = "empty"; ' + button('Refresh') + '.click()');
-            await wait('document.body.innerText.includes("No new placement justified by authored evidence")');
-            assert.equal(await evaluate('document.body.innerText.includes("No parent recommended")'), true);
-            assert.equal(await evaluate('document.querySelector(".topic-placement .topic-link")'), null);
-            assert.equal(await evaluate('document.querySelector(".topic-placement .placement-confidence")'), null);
-            assert.equal(await evaluate(button('Apply') + '.disabled'), true);
-            await evaluate('window.__placementTest.failSuggest = true; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("[role=alert]")?.innerText.includes("service unavailable")');
-            await evaluate('window.__placementTest.failSuggest = false; window.__placementTest.phase = "ready"; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("article")?.innerText.includes("Recommended parent")');
-            await evaluate('window.__placementTest.responseVersion = 2; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("[role=alert]")?.innerText.includes("topic changed")');
-            assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
-            await evaluate('window.__placementTest.responseVersion = null; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("article")');
-            await evaluate('window.__placementTest.editable = false');
-            await wait(button('Apply') + '.disabled === true');
-            await evaluate('window.__placementTest.editable = true');
-            await wait(button('Apply') + '.disabled === false');
-            await evaluate('window.__placementTest.failApply = true; ' + button('Apply') + '.click()');
-            await wait('document.querySelector("[role=alert]")?.innerText.includes("parent changed")');
-            assert.deepEqual(await evaluate('JSON.parse(JSON.stringify(window.__placementTest.applied[0]))'), {
-              id: 'topic', expectedResourceVersion: 3,
-              parent: {id: 'parent', resourceVersion: 5}, workstream: {id: 'ws', resourceVersion: 7}
-            });
-            await evaluate(button('Bug Report') + '.click()');
-            await wait('document.querySelector("dialog[open]")');
-            assert.ok(await evaluate('document.querySelector("dialog .supporting-evidence").innerText.includes("Matched authored content")'));
-            assert.ok(await evaluate('document.querySelector("dialog .supporting-evidence").innerText.includes("Recommended parent")'));
-            assert.equal(await evaluate('document.querySelector("dialog .report-details").open'), false);
-            assert.equal(await evaluate('document.querySelectorAll("dialog > p").length'), 0);
-            assert.equal(await evaluate('document.querySelector("dialog .warning").innerText.includes("no local-network fallback")'), true);
-            await evaluate('(()=>{const t=document.querySelector("dialog textarea");t.value="Wrong parent recommendation";t.dispatchEvent(new Event("input",{bubbles:true}));})()');
-            await evaluate(button('Send bug report') + '.click()');
-            await wait('window.__placementTest.reports.length === 1 && document.querySelector("dialog [role=status]")');
-            assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Matched authored content")'));
-            assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Authored neighborhood support: 2 of 2")'));
-            assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Parent similarity: 0.10")'));
-            assert.ok(await evaluate('window.__placementTest.reports[0].search.supportingEvidence.includes("Evidence: parent belongs to this workstream.")'));
-            await evaluate('document.querySelector("dialog").dispatchEvent(new Event("cancel", {cancelable: true}))');
-            await wait('!document.querySelector("dialog")');
-            await evaluate('window.__placementTest.failApply = false; ' + button('Apply') + '.click()');
-            await wait('window.__placementTest.refreshes === 1');
-            assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
-            const callsAfterApply = await evaluate('window.__placementTest.calls');
-            await new Promise(resolve => setTimeout(resolve, 100));
-            assert.equal(await evaluate('window.__placementTest.calls'), callsAfterApply);
-            // Workstream-only fallback remains an explicit usable placement.
-            await evaluate('window.__placementTest.phase = "fallback"; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector("article")?.innerText.includes("No parent recommended")');
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Low']);
-            assert.equal(await evaluate('document.querySelector(".topic-placement .topic-link")'), null);
-            assert.equal(await evaluate('document.querySelector(".placement-confidence").title'), 'Weak workstream content evidence; independent of parent membership.');
-            assert.equal(await evaluate('[...document.querySelectorAll(".placement-confidence")].some(b=>b.getAttribute("aria-label").startsWith("Parent confidence:"))'), false);
-            await evaluate(button('Apply') + '.click()');
-            await wait('window.__placementTest.refreshes === 2');
-            assert.equal(await evaluate('window.__placementTest.applied.at(-1).parent'), null);
-            await evaluate('window.__placementTest.legacy = true; window.__placementTest.phase = "ready"; ' + button('Refresh') + '.click()');
-            await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "Unavailable"');
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Unavailable', 'Unavailable']);
-            assert.equal(await evaluate('document.querySelector(".placement-confidence").title.includes("Update the backend and refresh placement")'), true);
-            assert.deepEqual(await evaluate(confidenceArrows), [null, null]);
-            assert.deepEqual(await evaluate(confidenceWeights), [lowWeight, lowWeight]);
-            await evaluate('window.__placementTest.legacy = false; window.__placementTest.parentLevel = "medium"; window.__placementTest.workstreamTitle = "A much longer workstream title ".repeat(12); ' + button('Refresh') + '.click()');
-            await wait('document.querySelector(".placement-confidence")?.textContent.trim() === "Medium"');
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-confidence")].map(b=>b.textContent.trim())'), ['Medium', 'Low']);
-            assert.equal(await evaluate('document.querySelector(".placement-confidence").getAttribute("aria-label").startsWith("Parent confidence: Medium.")'), true);
-            assert.equal(await evaluate(alignedConfidence), true);
-            await assertAlignedResources();
-            assert.deepEqual(await evaluate(confidenceArrows), [null, {codepoint:0xea9a,visible:true,hidden:'true'}]);
-            const [mediumWeight] = await evaluate(confidenceWeights);
-            assert.equal(mediumWeight, lowWeight);
-            assert.ok(highWeight>mediumWeight);
-            await evaluate('window.__placementTest.parentLevel = "high"');
-            // A saved-source revision, environment or topic change invalidates pending responses.
-            for (const change of ['version++', 'environment = "second"', 'id = "other-topic"']) {
-              await evaluate('window.__placementTest.phase = "ready"; window.__placementTest.pause = true; ' + button('Refresh') + '.click()');
-              await wait('window.__placementTest.releases.length === 1');
-              await evaluate('window.__placementTest.' + change);
-              await wait('!document.querySelector("article") && !document.querySelector(".topic-placement").innerText.includes("Suggesting")');
-              await evaluate('window.__placementTest.releases.shift()()');
-              await new Promise(resolve => setTimeout(resolve, 75));
-              assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
+            const release=phase==='right-pinned-close'
+              ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,shrinking:window.__placementResize.shrinking,currentShrinking:document.querySelector(".agent-message-viewport").classList.contains("shrinking-details"),actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
+              :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{hit:e.contains(document.elementFromPoint('+(before.x+22)+','+before.y+')),right:r.right,top:r.top,reInits:window.__placementReInits,shrinking:false};})()');
+            await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:before.x+dx,y:before.y,button:'left',buttons:0,clickCount:1});
+            await frames();
+            const result=await evaluate('({applied:window.__review.applied.length,status:window.__review.messages.find(message=>message.card?.type==="placement").status,captures:window.__placementClickCapture.slice('+before.captures+'),targets:window.__placementMouseTargets.slice('+before.targets+')})');
+            console.log('Placement control drag protection: '+JSON.stringify({label,phase,interaction,before,release,...result}));
+            if(phase!=='right-pinned-close')assert.ok(release.hit,'The genuine mouse release must still hit the action button, not miss it incidentally: '+JSON.stringify({label,phase,before,release}));
+            if(phase==='right-pinned-close'){
+              assert.ok(result.targets.some(mouse=>mouse.type==='pointerdown'&&mouse.trusted&&mouse.inCarousel&&mouse.actionsBusy),'The real native press must begin while row actions are unavailable: '+JSON.stringify({label,before,release,...result}));
+              assert.ok(release.shrinking&&release.reInits>before.afterMoveReInit&&Math.abs(release.right-before.right)<1&&Math.abs(release.top-before.top)<1,'Exercise a stable right-pinned button with a native resize reset while held: '+JSON.stringify({before,release}));
             }
-            // Switching auto-load off during a request rejects its late result.
-            await evaluate('window.__placementTest.pause = true; window.__placementTest.autoLoad = true');
-            await wait('window.__placementTest.releases.length === 1');
-            await evaluate('window.__placementTest.autoLoad = false');
-            await wait('!document.querySelector(".topic-placement").innerText.includes("Suggesting")');
-            await evaluate('window.__placementTest.releases.shift()()');
-            await new Promise(resolve => setTimeout(resolve, 75));
-            assert.equal(await evaluate('document.querySelectorAll("article").length'), 0);
-            await evaluate(button('Refresh') + '.click()');
-            await wait('document.querySelector("article")');
-            // Unsaved edits never auto-fetch or enable Apply.
-            const beforeUnsaved = await evaluate('window.__placementTest.calls');
-            await evaluate('window.__placementTest.saved = false; window.__placementTest.autoLoad = true');
-            await wait(button('Refresh') + '.disabled === true');
-            assert.equal(await evaluate('window.__placementTest.calls'), beforeUnsaved);
-            await evaluate('window.__placementTest.saved = true');
-            await wait('window.__placementTest.calls === ' + (beforeUnsaved + 1) + ' && document.querySelector("article")');
-            assert.equal(await evaluate('window.__placementTest.applied.length'), 3);
-            // Validate the real saved-topic integration, including readiness gating and draft exclusion.
-            const beforeTopicView = await evaluate('window.__placementTest.calls');
-            await evaluate('window.__placementTest.pause = true; window.__placementTest.editable = false; window.__placementTest.fullView = true');
-            await wait('window.__placementTest.calls === ' + (beforeTopicView + 1) + ' && window.__placementTest.releases.length === 1');
-            assert.equal(await evaluate('document.querySelector("h1.title").textContent'), 'Saved topic');
-            assert.equal(await evaluate('document.querySelector(".feedback-button")'), null);
-            assert.equal(await evaluate('Array.from(document.querySelectorAll("button")).some(button => button.getAttribute("aria-label") === "Send Feedback")'), false);
-            await evaluate(button('Bug Report') + '.focus()');
-            assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'), 'Bug Report');
-            assert.equal(await evaluate('getComputedStyle(' + button('Apply') + ').opacity'), '0.48');
-            assert.equal(await evaluate('document.body.innerText.includes("Stored source")'), true);
-            assert.equal(await evaluate('window.__placementTest.saves.length'), 0);
-            await evaluate('window.__placementTest.releases.shift()()');
-            await wait('document.querySelector("article")');
-            assert.equal(await evaluate(button('Apply') + '.disabled'), true);
-            assert.equal(await evaluate('document.querySelector(".topic-placement").parentElement.classList.contains("header-grid")'), true);
-            assert.equal(await evaluate('document.querySelector(".family")'), null);
-            assert.equal(await evaluate('Math.abs(document.querySelector(".attrs").getBoundingClientRect().width - document.querySelector(".topic-placement").getBoundingClientRect().width) <= 1'), true);
-            assert.equal(await evaluate(alignedConfidence), true);
-            await assertAlignedArrows();
-            await assertAlignedResources();
-            assert.equal(await evaluate('(()=>{const section=document.querySelector(".topic-placement");return Math.abs(document.querySelector(".popup-actions").getBoundingClientRect().right - (section.getBoundingClientRect().right - parseFloat(getComputedStyle(section).paddingRight))) <= 1;})()'), true);
-            window.setBounds({width: 600});
-            await wait('window.innerWidth < 720');
-            assert.equal(await evaluate('document.querySelector(".topic-placement").getBoundingClientRect().top >= document.querySelector(".attrs").getBoundingClientRect().bottom'), true);
-            assert.equal(await evaluate(visibleConfidence), true);
-            assert.equal(await evaluate(alignedConfidence), true);
-            assert.deepEqual(await evaluate(confidenceArrows), highLowArrows);
-            await assertAlignedArrows();
-            await assertAlignedResources();
-            window.setBounds({width: 1100});
-            await wait('window.innerWidth >= 720');
-            await assertCurrentRelationships();
-            await evaluate(button('Bug Report') + '.click()');
-            await wait('document.querySelector("dialog:modal .supporting-evidence")');
-            assert.equal(await evaluate('document.querySelector("dialog:modal .warning").innerText.includes("no local-network fallback")'), true);
-            await evaluate('(()=>{const t=document.querySelector("dialog textarea");t.value="Inline placement evidence";t.dispatchEvent(new Event("input",{bubbles:true}));})()');
-            await evaluate(button('Send bug report') + '.click()');
-            await wait('window.__placementTest.reports.length === 2 && document.querySelector("dialog [role=status]")');
-            assert.equal(await evaluate('window.__placementTest.reports[1].search.supportingEvidence.includes("Matched authored content")'), true);
-            await evaluate(button('Done') + '.click()');
-            await wait('!document.querySelector("dialog")');
-            const beforeSearchOff = await evaluate('window.__placementTest.calls');
-            await evaluate('window.__placementTest.search = false; window.__placementTest.version++');
-            await wait('!document.querySelector("article")');
-            assert.equal(await evaluate('window.__placementTest.calls'), beforeSearchOff);
-            await evaluate(button('Refresh') + '.click()');
-            await wait('window.__placementTest.calls === ' + (beforeSearchOff + 1) + ' && document.querySelector("article")');
-            const beforeFamily = await evaluate('window.__placementTest.calls');
-            await evaluate('window.__placementTest.autoLoad=false; window.__placementTest.parents=[{id:"existing",title:"Existing parent",agentMessageCount:0}]');
-            await wait('document.querySelector(".family") && !document.querySelector(".topic-placement")');
-            assert.equal(await evaluate(iconOnlyActions), true);
-            assert.equal(await evaluate('window.__placementTest.calls'), beforeFamily);
-            assert.equal(await evaluate('Math.abs(document.querySelector(".attrs").getBoundingClientRect().width - 2 * document.querySelector(".family").getBoundingClientRect().width) <= 2'), true);
-            await evaluate('window.__placementTest.pause=true; ' + button('Suggest parent / workstream') + '.click()');
-            await wait('document.querySelector(".placement-dialog:modal .topic-placement") && window.__placementTest.releases.length === 1');
-            assert.equal(await evaluate('document.querySelector(".family").innerText.includes("Existing parent")'), true);
-            await evaluate('window.__placementTest.releases.shift()()');
-            await wait('document.querySelector(".placement-dialog article")');
-            assert.equal(await evaluate('document.querySelectorAll(".placement-dialog.popup-dialog > .popup-frame > .popup-heading > .popup-actions").length'),1);
-            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-dialog .popup-actions button")].map(b=>b.getAttribute("aria-label"))'),['Refresh','Apply','Bug Report','Close placement suggestions']);
-            assert.equal(await evaluate('getComputedStyle(document.querySelector(".placement-dialog .popup-actions button:last-child")).color'),'rgb(189, 31, 102)');
-            assert.equal(await evaluate(iconOnlyActions), true);
-            assert.equal(await evaluate('document.querySelectorAll(".topic-placement").length'), 1);
-            assert.equal(await evaluate('window.__placementTest.calls'), beforeFamily + 1);
-            assert.equal(await evaluate(button('Apply') + '.disabled'), true);
-            await assertAlignedResources();
-            window.setBounds({width: 600});
-            await wait('window.innerWidth < 720');
-            assert.equal(await evaluate('getComputedStyle(document.querySelector(".placement-dialog")).backgroundColor === getComputedStyle(document.querySelector(".placement-dialog .topic-placement")).backgroundColor'), true);
-            assert.equal(await evaluate('document.querySelector(".placement-dialog").getBoundingClientRect().width <= window.innerWidth'), true);
-            assert.equal(await evaluate(visibleConfidence), true);
-            assert.equal(await evaluate(alignedConfidence), true);
-            assert.deepEqual(await evaluate(confidenceArrows), highLowArrows);
-            await assertAlignedArrows();
-            await assertAlignedResources();
-            window.setBounds({width: 1100});
-            await wait('window.innerWidth >= 720');
-            await evaluate(button('Bug Report') + '.click()');
-            await wait('document.querySelector("dialog:not(.placement-dialog):modal .supporting-evidence")');
-            assert.equal(await evaluate('document.querySelector("dialog:not(.placement-dialog) .warning").innerText.includes("no local-network fallback")'), true);
-            await evaluate('(()=>{const t=document.querySelector("dialog:not(.placement-dialog) textarea");t.value="Popup placement evidence";t.dispatchEvent(new Event("input",{bubbles:true}));})()');
-            await evaluate(button('Send bug report') + '.click()');
-            await wait('window.__placementTest.reports.length === 3 && document.querySelector("dialog:not(.placement-dialog) [role=status]")');
-            assert.equal(await evaluate('window.__placementTest.reports[2].search.supportingEvidence.includes("Recommended parent")'), true);
-            await evaluate(button('Done') + '.click()');
-            await wait('!document.querySelector("dialog:not(.placement-dialog)")');
-            assert.equal(await evaluate('window.__placementTest.calls'), beforeFamily + 1);
-            await evaluate("document.querySelector('[aria-label=\\"Close placement suggestions\\"]').click()");
-            await wait('!document.querySelector(".placement-dialog")');
-            await evaluate('window.__placementTest.pause=true; ' + button('Suggest parent / workstream') + '.click()');
-            await wait('window.__placementTest.releases.length === 1 && document.querySelector(".placement-dialog:modal")');
-            await evaluate("document.querySelector('[aria-label=\\"Close placement suggestions\\"]').click()");
-            await wait('!document.querySelector(".placement-dialog")');
-            await evaluate('window.__placementTest.releases.shift()()');
-            await new Promise(resolve => setTimeout(resolve, 75));
-            assert.equal(await evaluate('document.querySelector(".topic-placement")'), null);
-            assert.equal(await evaluate('window.__placementTest.applied.length'), 3);
-            await evaluate('window.__placementTest.editable=true; ' + button('Suggest parent / workstream') + '.click()');
-            await wait('document.querySelector(".placement-dialog article")');
-            assert.equal(await evaluate('document.querySelectorAll(".topic-placement").length'), 1);
-            assert.equal(await evaluate('window.__placementTest.calls'), beforeFamily + 3);
-            await evaluate('window.__placementTest.failApply=true; ' + button('Apply') + '.click()');
-            await wait('document.querySelector(".placement-dialog [role=alert]")?.textContent.includes("parent changed")');
-            assert.equal(await evaluate('window.__placementTest.applied.at(-1).expectedResourceVersion === window.__placementTest.version'), true);
-            await evaluate('window.__placementTest.failApply=false; ' + button('Apply') + '.click()');
-            await wait('!document.querySelector(".placement-dialog") && window.__placementTest.refreshes === 3');
-            assert.equal(await evaluate('window.__placementTest.applied.length'), 5);
-            assert.equal(await evaluate('document.querySelector(".family").innerText.includes("Existing parent")'), true);
-            assert.equal(await evaluate('document.querySelector("select[aria-label=Status]").value'), 'open');
-            assert.equal(await evaluate('document.body.innerText.includes("Stored source")'), true);
-            await evaluate(button('Suggest parent / workstream') + '.click()');
-            await wait('document.querySelector(".placement-dialog article")');
-            await assertCurrentRelationships();
-            await evaluate('window.__placementTest.parents=[]');
-            await wait('!document.querySelector(".placement-dialog") && document.querySelector(".topic-placement")');
-            await evaluate('window.__placementTest.parents=[{id:"existing",title:"Existing parent",agentMessageCount:0}]');
-            await wait('document.querySelector(".family") && !document.querySelector(".topic-placement")');
-            assert.equal(await evaluate('document.querySelector(".placement-dialog")'), null);
-            await evaluate('window.__placementTest.parents=[]; window.__placementTest.children=[{id:"child",title:"Existing child",agentMessageCount:0}]');
-            await wait('document.querySelector(".family")?.innerText.includes("Existing child")');
-            await evaluate('window.__placementTest.pause=true; ' + button('Suggest parent / workstream') + '.click()');
-            await wait('window.__placementTest.releases.length === 1 && document.querySelector(".placement-dialog:modal")');
-            await evaluate('window.__placementTest.status="closed"; window.__placementTest.version++');
-            await wait('!document.querySelector(".placement-dialog") && document.querySelector("select[aria-label=Status]").value === "closed"');
-            await evaluate('window.__placementTest.releases.shift()()');
-            await new Promise(resolve => setTimeout(resolve, 75));
-            assert.equal(await evaluate('document.querySelector(".topic-placement")'), null);
-            assert.equal(await evaluate('window.__placementTest.applied.length'), 5);
-            await evaluate('window.__placementTest.draft = true');
-            await wait('!document.querySelector(".topic-placement")');
-            assert.equal(await evaluate('window.__placementTest.saves.length'), 0);
-            window.destroy(); app.exit(0);
-          } catch (error) { console.error(error); window.destroy(); app.exit(1); }
+            assert.equal(result.applied,0,'Dragging must not Accept');
+            assert.equal(result.status,'open','Dragging must not Close');
+            if(phase==='right-pinned-close'){
+              assert.ok(before.actionsBusy&&release.actionsBusy&&before.rowBlocked&&release.rowBlocked&&before.menuBlocked&&release.menuBlocked&&!before.menuOpen&&!release.menuOpen,'Every row action and an already-open menu must remain unavailable throughout resizing');
+              if(label!=='More card actions')assert.ok(before.disabled&&release.disabled,'Native action buttons must be disabled, not merely miss a hit test');
+              assert.ok(!await evaluate('!!document.querySelector(".agent-message-tile.expanded")||!!document.querySelector(".menu-items:popover-open")'),'Blocked action attempts must not reopen details or activate a menu');
+            }else{
+              assert.ok(['mousedown','mouseup'].every(type=>result.targets.some(mouse=>mouse.type===type&&mouse.label===label&&mouse.inPlacement&&mouse.trusted)),'Both real native press and release must target the action button: '+JSON.stringify({label,phase,before,release,...result}));
+              assert.ok(result.captures.some(click=>click.label===label&&click.detail>0&&click.trusted&&click.prevented&&click.phase===1),'The later same-root capture witness must run after drag suppression, allowing native cleanup: '+JSON.stringify({label,phase,before,release,...result}));
+            }
+          }
+          try{
+            await window.loadURL('about:blank');
+            window.webContents.debugger.attach('1.3');
+            await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+            await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});
+            await window.loadURL('http://127.0.0.1:${address.port}/review');
+            assert.equal(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'),false);
+            await wait('document.getElementById("tab-source")');
+            assert.deepEqual(await evaluate('({width:innerWidth,height:innerHeight})'),{width:1000,height:800});
+            assert.equal(await evaluate('document.querySelector(".topic-metadata").innerText.match(/Status|Workstreams/)'),null);
+            assert.equal(await evaluate('document.querySelector(".topic-metadata select[aria-label=Status]")!==null'),true);
+            assert.equal(await evaluate('document.querySelector(".head-meta").innerText.startsWith("Updated")'),true);
+            assert.equal(await evaluate('[...document.querySelectorAll(".head-meta [role=menuitem]")].some(e=>e.checkVisibility())'),false);
+            await click('Topic dates');await wait('document.querySelector(".head-meta .menu-items:popover-open")');
+            const dates=await evaluate('(()=>{const s=document.querySelector(".head-meta summary").getBoundingClientRect(),c=document.querySelector(".head-meta [role=menuitem]").getBoundingClientRect();return{below:c.top>=s.bottom,visible:c.height>0,tooltip:document.querySelector(".head-meta [role=menuitem]").title};})()');
+            assert.ok(dates.below&&dates.visible&&dates.tooltip.startsWith('Created'));
+            await key('Escape');assert.equal(await evaluate('document.activeElement.getAttribute("aria-label")'),'Topic dates');
+            await evaluate('document.querySelector(".ws-chip").click()');
+            assert.equal(await evaluate('window.__review.nav.at(-1)'),'workstream:alpha');
+            await evaluate('window.__review.memberships=[{id:"alpha",title:"Alpha",agentMessageCount:0},{id:"beta",title:"Beta",agentMessageCount:0}];window.__review.focused=[{id:"beta",title:"Beta"}]');
+            await evaluate(button('Workstreams')+'.focus()');await key('ArrowDown');
+            await wait('document.querySelector("[role=menu][aria-label=Workstreams]:popover-open")');
+            assert.deepEqual(await evaluate('[...document.querySelectorAll("[role=menu][aria-label=Workstreams] button")].map(b=>b.textContent.trim())'),['Alpha','Beta']);
+            assert.equal(await evaluate('document.querySelector("[role=menu][aria-label=Workstreams] .codicon-pinned")!==null'),true);
+            await evaluate('[...document.querySelectorAll("[role=menu][aria-label=Workstreams] button")][1].click()');
+            assert.equal(await evaluate('window.__review.nav.at(-1)'),'workstream:beta');
+            await click('Topic dates');await frames();
+            await evaluate('document.querySelector(".title-input").dispatchEvent(new PointerEvent("pointerdown",{bubbles:true}));document.querySelector(".title-input").focus()');
+            await wait('!document.querySelector(".head-meta details").open');
+            assert.equal(await evaluate('window.__review.saves.length'),0);
+            await evaluate('window.__review.hold=true');
+            await headerReview();await wait('window.__review.releases.length===1');
+            assert.equal(await evaluate('window.__review.writes'),0);
+            assert.equal(await evaluate('document.querySelector(".cm-editor").innerText.includes("Stored")'),true);
+            await evaluate('window.__review.releases.shift()()');await wait(popup+'.querySelector(".placement-relation")');
+            assert.equal(await evaluate('window.__review.messages.length'),0);
+            assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-review .popup-actions button")].map(b=>b.getAttribute("aria-label"))'),['Accept','Minimize','Close preview']);
+            await popupClick('Minimize');await wait('!document.querySelector(".placement-review")&&document.querySelector(".agent-message")');
+            await settled();
+            await wait('Math.abs(document.querySelector(".agent-message").getBoundingClientRect().width-240)<1');
+            const compact=await evaluate('(()=>{const c=document.querySelector(".agent-message"),r=c.getBoundingClientRect(),h=c.querySelector("header").getBoundingClientRect(),p=c.querySelector(".card-preview").getBoundingClientRect(),f=c.querySelector("footer").getBoundingClientRect(),t=c.querySelector(".message-title"),range=document.createRange();range.selectNodeContents(t);return{width:r.width,height:r.height,headerHeight:h.height,titleHeight:t.getBoundingClientRect().height,titleLines:range.getClientRects().length,previewHeight:p.height,footerHeight:f.height,title:t.textContent.trim(),fullTitle:t.title,accessibleTitle:t.getAttribute("aria-label"),font:getComputedStyle(c.querySelector(".compact-placement")).fontSize,footerFont:parseFloat(getComputedStyle(c.querySelector("footer")).fontSize),text:c.querySelector(".card-preview").innerText,noOverlap:h.bottom<=p.top&&p.bottom<=f.top,right:r.right-f.right,bottom:r.bottom-f.bottom};})()');
+            console.log('Placement card geometry: '+JSON.stringify(compact));
+            assert.equal(compact.width,240);assert.equal(compact.font,'14px');
+            assert.ok(compact.height<=112.5+.5,'Placement retains the original compact height budget (0.5px rounding tolerance): '+JSON.stringify(compact));
+            assert.equal(compact.title,'Placement');assert.equal(compact.titleLines,1);
+            assert.equal(compact.fullTitle,'Placement suggestion');assert.equal(compact.accessibleTitle,compact.fullTitle);
+            assert.equal(await evaluate('document.querySelectorAll(".is-snapped").length'),1);
+            assert.ok(compact.text.includes('Parent: Suggested parent')&&compact.text.includes('Workstream: Delivery'));
+            assert.ok(compact.noOverlap&&compact.footerFont>=11&&compact.footerFont<14&&Math.abs(compact.right-11)<1&&Math.abs(compact.bottom-6)<1,JSON.stringify(compact));
+            assert.equal(await evaluate('document.querySelector(".agent-message footer").innerText.trim()===document.querySelector(".agent-message footer time").innerText.trim()'),true);
+            assert.equal(await evaluate('document.querySelector(".agent-message .message-from")'),null);
+            await evaluate('window.__review.width=260');await settled();
+            const narrow=await evaluate('(()=>{const c=document.querySelector(".agent-message"),r=c.getBoundingClientRect(),p=c.querySelector(".card-preview").getBoundingClientRect(),f=c.querySelector("footer").getBoundingClientRect();return{width:r.width,height:r.height,text:c.querySelector(".compact-placement").innerText,noOverlap:c.querySelector("header").getBoundingClientRect().bottom<=p.top&&p.bottom<=f.top};})()');
+            console.log('Narrow placement geometry: '+JSON.stringify(narrow));
+            assert.equal(narrow.width,240);assert.ok(narrow.height<=112.5+.5&&narrow.noOverlap);
+            assert.equal(narrow.text,compact.text);
+            await evaluate('window.__review.width=900');await settled();
+            const toolbar=()=>evaluate('[...document.querySelectorAll(".agent-message .header-controls")].every(e=>e.querySelectorAll(":scope > button,:scope > details > summary").length<=3)');
+            assert.equal(await toolbar(),true);
+            await wait('document.querySelector(".agent-message-viewport").getAttribute("aria-busy")==="false"');
+            for(const label of ['Accept','Close card']){
+              const p=await evaluate('(()=>{const e=[...document.querySelectorAll(".agent-message button")].find(b=>b.getAttribute("aria-label")==='+JSON.stringify(label)+');const r=e.getBoundingClientRect();return{x:r.left+4,y:r.top+r.height/2};})()');
+              await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x:p.x,y:p.y,button:'left',buttons:1,clickCount:1});
+              for(let i=1;i<=8;i++){await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:p.x+22*i/8,y:p.y,button:'left',buttons:1});await delay(12);}
+              await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:p.x+22,y:p.y,button:'left',buttons:0,clickCount:1});
+              await frames();
+              assert.equal(await evaluate('window.__review.applied.length'),0,'Dragging must not Accept');
+              assert.equal(await evaluate('window.__review.messages[0].status'),'open','Dragging must not Close');
+            }
+            await wait('Math.abs(document.querySelector(".agent-message-tile").getBoundingClientRect().left-document.querySelector(".agent-message-viewport").getBoundingClientRect().left)<1');
+            assert.equal(await evaluate('document.querySelector(".expand-alert,.codicon-expand-all,.codicon-collapse-all")'),null);
+            await evaluate('document.querySelector(".message-title").focus()');await key('Enter');
+            await wait('document.querySelector(".agent-message-tile.expanded")');
+            await wait('document.querySelector(".agent-message-tile.expanded").getAnimations().some(animation=>animation.playState==="running")');
+            assert.ok(await evaluate('document.querySelector(".header-controls").getAttribute("aria-busy")==="true"&&[...document.querySelectorAll(".header-controls > button")].every(button=>button.disabled)&&document.querySelector(".header-controls details").inert'),'Manual opening locks only actions while width changes');
+            assert.equal(await evaluate('document.querySelector(".message-title").disabled'),false,'The dedicated title remains available during resizing');
+            await key('Enter');await wait('!document.querySelector(".agent-message-tile.expanded")');await settled();
+            assert.ok(await evaluate('[...document.querySelectorAll(".header-controls > button")].every(button=>!button.disabled)'),'Cancelling an opening restores controls after the reverse animation finishes');
+            await key('Space');await wait('document.querySelector(".agent-message-tile.expanded")');await settled();
+            assert.equal(await evaluate('document.querySelector(".message-title").textContent.trim()'),compact.fullTitle);
+            assert.equal(await evaluate('document.querySelector(".placement-review")'),null);
+            assert.ok(await evaluate('document.querySelector(".agent-message-tile.expanded").getBoundingClientRect().width>=document.querySelector(".agent-message-slider").clientWidth-4'));
+            for(const label of ['Accept','Close card']){
+              await protectedControlDrag(label,'expanded');
+              await evaluate('document.querySelector(".agent-message.placement-card .message-title").focus()');await key('Enter');
+              await wait('!document.querySelector(".agent-message-tile.expanded")');await settled();
+              await key('Space');await wait('document.querySelector(".agent-message-tile.expanded")');await settled();
+            }
+            await evaluate('document.querySelector(".agent-message .topic-link").click()');
+            assert.equal(await evaluate('window.__review.nav.at(-1)'),'topic:parent');
+            assert.equal(await evaluate('document.querySelector(".agent-message-tile.expanded")!==null'),true);
+            await evaluate('document.querySelector(".message-title").click()');await settled();
+            await evaluate('window.__review.addStandard();const base=window.__review.messages[0];window.__review.messages.unshift(...[1,2,3].map(index=>({...base,id:"drag-standard-"+index,resourceVersion:++window.__review.revision})))');
+            await wait('document.querySelectorAll(".agent-message-tile").length===5');await settled();
+            for(const [label,interaction] of [['Close card','drag'],['Accept','drag'],['More card actions','drag'],['Accept','click'],['Close card','click'],['More card actions','click']]){
+              await evaluate('window.__placementApi.scrollTo(4,true)');await settled();
+              await evaluate('document.querySelector(".agent-message.placement-card .message-title").click()');await wait('document.querySelector(".agent-message.placement-card .message-title").getAttribute("aria-expanded")==="true"');await settled();
+              const menuPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message.placement-card summary").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()');
+              for(const type of ['mousePressed','mouseReleased'])await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...menuPoint,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
+              await wait('document.querySelector(".agent-message.placement-card .menu-items:popover-open")');
+              const wheelPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message-viewport").getBoundingClientRect();return{x:r.left+100,y:r.top+15};})()');
+              window.webContents.sendInputEvent({type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0,wheelTicksX:1,hasPreciseScrollingDeltas:false,canScroll:true});
+              await wait('(()=>{const frame=window.__placementResize;return frame?.shrinking&&frame.width<frame.available-1&&frame.width>frame.available*.75;})()');
+              await protectedControlDrag(label,'right-pinned-close',interaction);await settled();
+              assert.ok(!await evaluate('!!document.querySelector(".agent-message-tile.expanded")'));
+              assert.ok(await evaluate('[...document.querySelectorAll(".header-controls > button")].every(button=>!button.disabled)&&!document.querySelector(".agent-message.placement-card details").inert'),'Actions restore after actual disclosure completion');
+              const reInits=await evaluate('window.__placementReInits');await frames();
+              assert.equal(await evaluate('window.__placementReInits'),reInits,'Busy markup must not trigger a late transport reInit');
+            }
+            assert.ok(await evaluate('window.__busyWidthFrames.length>0&&window.__busyWidthFrames.every(frame=>frame.actionsBusy&&frame.rowBlocked&&frame.menuBlocked&&!frame.menuOpen)'),'All observed width-animation frames must retain the action lock');
+            await evaluate('void(window.__review.messages=window.__review.messages.filter(message=>message.card?.type==="placement"))');await wait('document.querySelectorAll(".agent-message-tile").length===1');await settled();
+            await click('More card actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=Refresh]")');
+            const menuBounds=await evaluate('(()=>{const r=document.querySelector(".menu-items:popover-open").getBoundingClientRect();return{width:r.width,inside:r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight};})()');
+            assert.ok(menuBounds.inside&&menuBounds.width>=200,'Overflow must escape the horizontal scroll clip');
+            await click('Refresh');await wait(popup+'.querySelector(".placement-relation")');
+            const count=await evaluate('window.__review.messages.length');
+            assert.equal(await evaluate('window.__review.writes'),1);
+            await popupClick('Close preview');await wait('!document.querySelector(".placement-review")');
+            assert.equal(await evaluate('window.__review.messages.length'),count);
+            assert.equal(await evaluate('window.__review.messages[0].status'),'open');
+            const closePoint=await evaluate('(()=>{const r='+button('Close card')+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()');
+            for(const type of ['mousePressed','mouseReleased'])await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...closePoint,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
+            await wait('!document.querySelector(".agent-message")');
+            await evaluate('window.__review.auto=true;window.__review.shown=false');await frames();
+            await evaluate('window.__review.shown=true');await wait('window.__review.automatic>0');await settled();
+            assert.equal(await evaluate('document.querySelector(".agent-message,.placement-operation")'),null);
+            assert.equal(await evaluate('document.body.innerText.includes("remains dismissed")'),false);
+            await headerReview();await wait(popup+'.querySelector(".placement-relation")');await popupClick('Close preview');
+            await wait('!document.querySelector(".placement-review")&&document.querySelector(".agent-message")');
+            assert.equal(await evaluate('window.__review.messages.length'),count+1,'Explicit Close republishes dismissed advice');
+            await headerReview();await wait(popup+'.querySelector(".placement-relation")');
+            await evaluate('window.__review.target="other-target"');
+            await popupClick('Accept');await wait('!document.querySelector(".placement-review")&&!document.querySelector(".agent-message")');
+            assert.equal(await evaluate('window.__review.applied.at(-1).workstream.id'),'target','Accept uses the captured pair');
+            assert.equal(await evaluate('window.__review.status'),'open');
+            await evaluate('window.__review.auto=false;window.__review.phase="empty"');
+            await headerReview();await wait(popup+'.innerText.includes("No new placement justified")');
+            assert.equal(await evaluate(button('Accept',popup)+'.disabled'),true);
+            await popupClick('Minimize');await wait('!document.querySelector(".placement-review")&&document.querySelector(".agent-message")');
+            assert.equal(await evaluate('document.querySelector(".card-preview").innerText.includes("No new placement recommended")'),true);
+            assert.equal(await evaluate('document.querySelector(".placement-operation")'),null);
+            await click('Close card');await wait('!document.querySelector(".agent-message")');
+            await headerReview();await wait(popup+'.innerText.includes("No new placement justified")');
+            await popupClick('Close preview');await wait('!document.querySelector(".placement-review")&&document.querySelector(".agent-message")');
+            await headerReview();await wait(popup+'.innerText.includes("No new placement justified")');
+            await evaluate('window.__review.failPublish=true');await popupClick('Minimize');
+            await wait(popup+'.querySelector("[role=alert]")?.textContent.includes("Permission denied")');
+            assert.equal(await evaluate(popup+'.open'),true);
+            await evaluate('window.__review.failPublish=false');await popupClick('Minimize');await wait('!document.querySelector(".placement-review")');
+            await evaluate('window.__review.phase="ready"');await headerReview();await wait(popup+'.querySelector(".placement-relation")');
+            await evaluate('window.__review.targetVersion++');await popupClick('Accept');
+            await wait(popup+'.querySelector("[role=alert]")?.textContent.includes("workstream changed")');
+            await evaluate('[...document.querySelectorAll(".placement-review button")].find(b=>b.textContent==="Refresh preview").click()');
+            await wait(popup+'.querySelector("[aria-label=Accept]").disabled===false');await popupClick('Minimize');
+            await wait('!document.querySelector(".placement-review")');
+            const unchanged=await evaluate('window.__review.writes');
+            await evaluate('window.__review.phase="pending"');await headerReview();
+            await wait(popup+'.innerText.includes("waiting for indexing")');
+            assert.equal(await evaluate(button('Accept',popup)+'.disabled'),true);
+            assert.equal(await evaluate(button('Minimize',popup)+'.disabled'),true);
+            await key('Escape');await wait('!document.querySelector(".placement-review")');
+            await evaluate('window.__review.phase="error"');await headerReview();
+            await wait(popup+'.querySelector("[role=alert]")?.textContent.includes("unavailable")');
+            assert.equal(await evaluate(popup+'.open'),true);
+            assert.equal(await evaluate('window.__review.writes'),unchanged);
+            await key('Escape');await wait('!document.querySelector(".placement-review")');
+            await evaluate('window.__review.phase="ready"');
+            await evaluate('window.__review.addStandard()');await settled();
+            assert.equal(await evaluate('document.querySelector("article[data-agent-message-id=standard] .compact-text").innerText.includes("Useful authored preview")'),true);
+            assert.equal(await evaluate('document.body.innerText.includes("Acknowledge")'),false);
+            assert.equal(await toolbar(),true);
+            await evaluate('window.__review.width=300');await settled();
+            const foot=await evaluate('(()=>{const c=document.querySelector("article[data-agent-message-id=standard]"),f=c.querySelector("footer"),r=c.getBoundingClientRect(),b=f.getBoundingClientRect(),p=c.querySelector(".card-preview").getBoundingClientRect();return{width:r.width,layoutWidth:c.offsetWidth,onlyTime:!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim(),contained:b.left>=r.left&&b.right<=r.right&&b.bottom<=r.bottom&&c.scrollWidth<=c.clientWidth,noOverlap:p.bottom<=b.top};})()');
+            assert.equal(foot.layoutWidth,240);assert.ok(foot.width>=240*.94-1&&foot.width<=240+1,'Actual fixed-layout card paint stays within the approved visual scale range');
+            assert.ok(foot.onlyTime&&foot.contained&&foot.noOverlap,JSON.stringify(foot));
+            await evaluate('document.querySelector("article[data-agent-message-id=standard] .message-title").click()');await settled();
+            assert.ok(await evaluate('(()=>{const c=document.querySelector("article[data-agent-message-id=standard]"),f=c.querySelector("footer"),r=c.getBoundingClientRect(),b=f.getBoundingClientRect();return !!f.querySelector(".message-from")&&b.height>20&&b.left>=r.left&&b.right<=r.right&&b.bottom<=r.bottom&&c.scrollWidth<=c.clientWidth;})()'));
+            await evaluate('document.querySelector("article[data-agent-message-id=standard] .message-title").click()');await settled();
+            assert.equal(await evaluate('[...document.querySelectorAll(".agent-message-tile")].every(e=>Math.abs(e.getBoundingClientRect().height-document.querySelector(".agent-message-tile").getBoundingClientRect().height)<1)'),true);
+            await evaluate('window.__review.width=900');await settled();
+            await evaluate('document.querySelector("article[data-agent-message-id=standard] .message-title").click()');await settled();
+            const samples=()=>evaluate('new Promise(resolve=>{const c=document.querySelector("article[data-agent-message-id=standard]"),a=[],start=performance.now();const tick=()=>{a.push({t:performance.now()-start,h:c.getBoundingClientRect().height});if(performance.now()-start<550)requestAnimationFrame(tick);else resolve(a);};tick();c.querySelector(".message-title").click();})');
+            for(const sample of [await samples(),await samples()]){
+              const start=sample[0].h,end=sample.at(-1).h,max=Math.max(...sample.map(s=>s.h));
+              const step=Math.max(...sample.slice(1).map((s,i)=>Math.abs(s.h-sample[i].h)*Math.min(1,(1000/60)/Math.max(1,s.t-sample[i].t))));
+              assert.ok(sample.length>=8&&max<=Math.max(start,end)+8&&step<=Math.abs(end-start)*.3+8,JSON.stringify({start,end,max,step}));
+            }
+            await click('More card actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=Snooze]")');
+            await click('Snooze');await wait('document.querySelector("dialog[open]:not(.placement-review)")');
+            await evaluate('[...document.querySelectorAll("dialog button")].find(b=>b.getAttribute("aria-label")==="10 minutes").click()');
+            await wait('!document.querySelector("dialog[open]")');
+            await evaluate('window.__review.view="workstream"');await wait('document.querySelector("article[data-agent-message-id=standard]")');
+            assert.equal(await evaluate('[...document.querySelectorAll(".agent-message")].some(e=>e.dataset.agentMessageId.startsWith("placement-"))'),false);
+            assert.equal(await evaluate('window.__review.messages.some(m=>m.card?.type==="placement"&&m.status==="open")'),true);
+            const beforeRecovery=await evaluate('window.__review.automatic');
+            await evaluate('Object.assign(window.__review,{view:"topic",id:"pending-source",phase:"pending",auto:true,clock:true});void 0');
+            await wait('window.__review.automatic === '+(beforeRecovery+1));
+            await evaluate('window.__review.advance(60000)');
+            await wait('document.querySelector(".placement-operation")?.innerText.includes("Automatic checks stopped")');
+            assert.equal(await evaluate('window.__review.automatic'),beforeRecovery+6);
+            await evaluate('window.__review.advance(120000)');
+            assert.equal(await evaluate('window.__review.automatic'),beforeRecovery+6);
+            assert.equal(await evaluate('document.querySelector(".placement-review,.agent-message")'),null);
+            await evaluate('window.__review.phase="ready";window.__review.hold=true');
+            await headerReview();await wait('window.__review.releases.length===1');
+            await evaluate('window.__review.environment="second";window.__review.id="other-source"');
+            await wait('!document.querySelector(".placement-review")');
+            await evaluate('window.__review.releases.shift()()');
+            await wait('document.querySelector(".agent-message")');
+            assert.equal(await evaluate('document.querySelector(".placement-review")'),null);
+            assert.equal(await evaluate('window.__review.maxInFlight'),1);
+            await evaluate('window.__review.draft=true;window.__review.id="draft"');await frames();
+            assert.equal(await evaluate('document.querySelector(".head-meta")'),null);
+            assert.equal(await evaluate('document.getElementById("tab-related")!==null'),true);
+            assert.equal(await evaluate('window.__review.saves.length'),0);
+            assert.equal(await evaluate('window.__review.body'),'# Stored **Markdown**');
+            window.webContents.debugger.detach();
+            const closed=once(window,'closed'),destroyed=once(window.webContents,'destroyed');window.close();await Promise.all([closed,destroyed]);app.exit(0);
+          }catch(error){console.error(error);window.destroy();app.exit(1);}
         });
       `);
-      const env = { ...process.env };
-      delete env.ELECTRON_RUN_AS_NODE;
-      await promisify(execFile)(executable, [main], { env, timeout: 45000 });
+      const env = { ...process.env, ELECTRON_RUN_AS_NODE: '' };
+      const { stdout } = await promisify(execFile)(executable, [script], { env, timeout: 50000 });
+      console.info(stdout.trim());
     } finally { await vite.close(); await rm(directory, { recursive: true, force: true }); }
   }, 60000,
 );

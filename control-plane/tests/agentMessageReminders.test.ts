@@ -64,11 +64,12 @@ describe('durable AgentMessage reminders', () => {
     unsubscribe();
   });
 
-  it('acknowledgement and resolution suppress attention until explicitly reopened', () => {
+  it('closing suppresses attention until explicitly reopened and acknowledgement is rejected', () => {
     const { clock, store, create, update } = fixture();
     let reminder = create();
     clock.mockReturnValue((now + 60) * 1000);
-    for (const status of ['acknowledged', 'resolved']) {
+    expect(() => update(reminder, { status: 'acknowledged' })).toThrow('retired');
+    for (const status of ['resolved']) {
       reminder = update(reminder, { status, attention: true });
       expect(reminder.spec.attention).toBe(false);
       expect(activateDueReminders(store)).toBe(0);
@@ -82,7 +83,6 @@ describe('durable AgentMessage reminders', () => {
     const due = create({ due_at: now + 1 });
     const future = create({ due_at: now + 60 });
     create({ due_at: now, attention: true });
-    create({ status: 'acknowledged' });
     create({ status: 'resolved' });
     const deleted = create();
     store.deleteDocument({ id: deleted.metadata.id });
@@ -95,9 +95,9 @@ describe('durable AgentMessage reminders', () => {
     clock.mockReturnValue((now + 2) * 1000);
     expect(activateDueReminders(store)).toBe(1);
     expect(pending()).toEqual([future.metadata.id]);
-    const acknowledged = update(future, { status: 'acknowledged' });
+    const closed = update(future, { status: 'resolved' });
     expect(pending()).toEqual([]);
-    update(acknowledged, { status: 'open' });
+    update(closed, { status: 'open' });
     expect(pending()).toEqual([future.metadata.id]);
   });
 
@@ -163,9 +163,9 @@ describe('durable AgentMessage reminders', () => {
     const [due] = store.updateDocuments([{ id: original.metadata.id,
       expectedResourceVersion: original.metadata.resourceVersion, spec: { ...original.spec, due_at: now } }]);
     expect(due.spec.attention).toBe(true);
-    const [acknowledged] = store.updateDocuments([{ id: due.metadata.id,
-      expectedResourceVersion: due.metadata.resourceVersion, spec: { ...due.spec, status: 'acknowledged' } }]);
-    expect(acknowledged.spec.attention).toBe(false);
+    const [closed] = store.updateDocuments([{ id: due.metadata.id,
+      expectedResourceVersion: due.metadata.resourceVersion, spec: { ...due.spec, status: 'resolved' } }]);
+    expect(closed.spec.attention).toBe(false);
   });
 
   it('catches up on backend startup and activates future reminders without desktop clients', async () => {
@@ -194,12 +194,12 @@ describe('durable AgentMessage reminders', () => {
         title: 'Review', description: body, recommended_action: 'Review this topic.',
         category: 'reminder', due_at: now, topics: [topic.id] });
       expect(reminder.attention).toBe(true);
-      const acknowledged = await client.agentMessageUpdate({ id: reminder.id, status: 'acknowledged' });
+      const closed = await client.agentMessageUpdate({ id: reminder.id, status: 'resolved' });
       const snoozed = await client.agentMessageSnooze({ id: reminder.id, due_at: now + 1800,
-        expectedResourceVersion: acknowledged.resourceVersion });
+        expectedResourceVersion: closed.resourceVersion });
       expect(snoozed).toMatchObject({ id: reminder.id, due_at: now + 1800, status: 'open', attention: false, description: body });
       await expect(client.agentMessageSnooze({ id: reminder.id, due_at: now + 3600,
-        expectedResourceVersion: acknowledged.resourceVersion })).rejects.toThrow(/Conflict/);
+        expectedResourceVersion: closed.resourceVersion })).rejects.toThrow(/Conflict/);
       await expect(client.agentMessageSnooze({ id: reminder.id, due_at: now })).rejects.toThrow(/future/);
       const ordinary = await client.agentMessageCreate({ agent_id: agent.id, title: 'Done',
         description: 'Completed', category: 'completion' });

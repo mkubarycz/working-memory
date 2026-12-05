@@ -24,17 +24,21 @@ describe('canonical AgentMessage view models', () => {
     }))).toEqual(['z-first', 'a-second', 'third']);
   });
 
-  it('loads Workstream alert titles from all member metadata and deduplicated extra metadata, retaining unavailable primaries', async () => {
+  it('loads Workstream alert titles and type icons from existing catalogs and deduplicated metadata, retaining unavailable primaries', async () => {
     const client = new ControlPlaneClient({ resolveUrl: () => 'http://unused.invalid/mcp' });
     const topic = (id: string, title: string, status: Topic['status'] = 'open'): Topic => ({
-      id, title, status, body: '', topicType: 'type', parents: [], workstreams: ['ws'], focusedWorkstreams: [],
+      id, title, status, body: '', topicType: id === 'external' ? 'external-type' : id === 'open' ? 'unknown-type' : 'type',
+      parents: [], workstreams: ['ws'], focusedWorkstreams: [],
       created_at: 1, updated_at: 1, resourceVersion: 1,
     });
     vi.spyOn(client, 'wsRead').mockResolvedValue([{
       id: 'ws', title: 'Workstream', status: 'progress', includeClosedTopics: false, closure: null,
       position: 0, opened_at: 1, updated_at: 1, closed_at: null, resourceVersion: 1,
     }]);
-    vi.spyOn(client, 'topicTypeRead').mockResolvedValue([]);
+    const types = vi.spyOn(client, 'topicTypeRead').mockResolvedValue([
+      { id: 'type', label: 'Bug', icon: 'bug', description: '', body_template: '', created_at: 1, updated_at: 1, resourceVersion: 1 },
+      { id: 'external-type', label: 'Idea', icon: 'lightbulb', description: '', body_template: '', created_at: 1, updated_at: 1, resourceVersion: 1 },
+    ]);
     const read = vi.spyOn(client, 'topicRead').mockImplementation(async (input = {}) => {
       expect(input).toHaveProperty('metadataOnly', true);
       if (input.id === 'denied') throw new ControlPlaneClientError('Topic read permission denied');
@@ -57,12 +61,14 @@ describe('canonical AgentMessage view models', () => {
       expect(vm?.topics.map(value => value.id)).toEqual(['open']);
       const byId = new Map(vm?.agentMessages.map(value => [value.id, value]));
       expect(byId.get('many')?.topicReferences).toEqual([
-        { id: 'closed', title: 'Closed Topic' }, { id: 'external', title: 'External Topic' }, { id: 'open', title: 'Open Topic' },
+        { id: 'closed', title: 'Closed Topic', topicType: 'type', icon: 'bug' },
+        { id: 'external', title: 'External Topic', topicType: 'external-type', icon: 'lightbulb' },
+        { id: 'open', title: 'Open Topic', topicType: 'unknown-type', icon: null },
       ]);
-      expect(byId.get('relation-only')?.topicReferences).toEqual([{ id: 'closed', title: 'Closed Topic' }]);
+      expect(byId.get('relation-only')?.topicReferences).toEqual([{ id: 'closed', title: 'Closed Topic', topicType: 'type', icon: 'bug' }]);
       expect(byId.get('missing-primary')?.topicReferences).toEqual([
         { id: 'missing', title: null, unavailableReason: 'Topic is missing or not readable.' },
-        { id: 'external', title: 'External Topic' },
+        { id: 'external', title: 'External Topic', topicType: 'external-type', icon: 'lightbulb' },
       ]);
       expect(byId.get('denied-primary')?.topicReferences).toEqual([
         { id: 'denied', title: null, unavailableReason: 'Topic read permission denied' },
@@ -74,6 +80,7 @@ describe('canonical AgentMessage view models', () => {
         { id: 'external', metadataOnly: true }, { id: 'missing', metadataOnly: true }, { id: 'denied', metadataOnly: true },
       ]);
       expect(warning).toHaveBeenCalledOnce();
+      expect(types).toHaveBeenCalledExactlyOnceWith();
     } finally { vi.restoreAllMocks(); await client.dispose(); }
   });
 
@@ -82,17 +89,17 @@ describe('canonical AgentMessage view models', () => {
       message({ id: 'later', category: 'reminder', due_at: 200, attention: false }),
       message({ id: 'ordinary', attention: true }),
       message({ id: 'due', category: 'reminder', due_at: 100, attention: true }),
-      message({ id: 'ack', category: 'reminder', due_at: 50, status: 'acknowledged', attention: false }),
+      message({ id: 'closed', category: 'reminder', due_at: 50, status: 'resolved', attention: false }),
     ];
     const vms = buildAgentMessageVMs(messages, ['topic-id']);
-    expect(vms.map((vm) => vm.id)).toEqual(['due', 'later', 'ordinary', 'ack']);
+    expect(vms.map((vm) => vm.id)).toEqual(['due', 'later', 'ordinary', 'closed']);
     expect(vms[0]).toMatchObject({ category: 'reminder', dueAt: 100, severity: 'info' });
     expect(agentMessageBubbleForTopic(messages, 'topic-id')).toEqual({ count: 2, severity: 'overdue' });
     expect(messages[2].severity).toBe('info');
     expect(agentMessageBubbleForTopics(messages, { workstreamIds: ['ws'] })).toEqual({ count: 0, severity: null });
     const panel = buildAgentMessagesPanel({ available: true, agentMessages: messages });
     expect(panel.items.map((item) => item.id)).toEqual([
-      'agent-message:due', 'agent-message:later', 'agent-message:ordinary', 'agent-message:ack',
+      'agent-message:due', 'agent-message:later', 'agent-message:ordinary', 'agent-message:closed',
     ]);
     expect(panel.items[0]).toMatchObject({ dueAt: 100, icon: 'history' });
   });
@@ -121,15 +128,15 @@ describe('canonical AgentMessage view models', () => {
     ];
     expect(buildAgentMessageVMs(messages, ['topic-id'], Date.now())).toMatchObject([{ id: 'resolved', dimmed: true }]);
   });
-  it('sorts open, acknowledged, resolved, then newest-first without mutating input', () => {
+  it('sorts open then closed, newest-first without mutating input', () => {
     const messages = [
       message({ id: 'resolved', status: 'resolved' }),
       message({ id: 'older', updated_at: 10 }),
-      message({ id: 'ack', status: 'acknowledged' }),
+      message({ id: 'closed-copy', status: 'resolved' }),
       message({ id: 'newer', updated_at: 30 }),
     ];
-    expect(buildAgentMessageVMs(messages, ['topic-id']).map((vm) => vm.id)).toEqual(['newer', 'older', 'ack', 'resolved']);
-    expect(messages.map((item) => item.id)).toEqual(['resolved', 'older', 'ack', 'newer']);
+    expect(buildAgentMessageVMs(messages, ['topic-id']).map((vm) => vm.id)).toEqual(['newer', 'older', 'resolved', 'closed-copy']);
+    expect(messages.map((item) => item.id)).toEqual(['resolved', 'older', 'closed-copy', 'newer']);
   });
   it('derives a display title without rewriting the stored Markdown source', () => {
     const original = message({ title: ' ', description: '# Source title\n\nbody' });
@@ -141,7 +148,6 @@ describe('canonical AgentMessage view models', () => {
     const messages = [
       message({ id: 'human', attention: true }),
       message({ id: 'completion', category: 'completion' }),
-      message({ id: 'ack', status: 'acknowledged', attention: true }),
       message({ id: 'resolved', status: 'resolved', attention: true }),
       message({ id: 'other', attention: true, topics: ['other'] }),
     ];
