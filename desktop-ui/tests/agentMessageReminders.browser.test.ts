@@ -9,6 +9,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const scenarios = [
+  { id: 'live-viewport', name: 'completes directional shrink when the live viewport narrows below compact width' },
   { id: 'outward', name: 'closes details on outward horizontal intent while honoring exact native boundary clamps' },
   { id: 'remove-opening', name: 'cancels navigation when its expanded message disappears during the opening wait' },
   { id: 'handoff-boundary', name: 'keeps a still-held mouse native when contraction reaches a new boundary and the user reverses' },
@@ -50,7 +51,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
           root.dataset.nativeSnaps=JSON.stringify(event.detail.scrollSnapList());
           root.dataset.nativeSelected=String(event.detail.selectedScrollSnap());
         };snapshot();
-        if(${['sequence','outward','handoff','handoff-boundary','handoff-cleanup','opening-input','remove-opening','short-row','touch'].includes(scenario)}){
+        if(${['live-viewport','sequence','outward','handoff','handoff-boundary','handoff-cleanup','opening-input','remove-opening','short-row','touch'].includes(scenario)}){
           window.__nativeApi=event.detail;window.__reInits=0;window.__resizes=0;
           event.detail.on('reInit',()=>window.__reInits++).on('resize',()=>window.__resizes++);
         }
@@ -198,6 +199,12 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
         app.whenReady().then(async()=>{
           const window=new BrowserWindow({show:false,width:1000,height:800,useContentSize:true,webPreferences:{offscreen:true,backgroundThrottling:false}});
           window.webContents.on('console-message',event=>{if(event.level==='error')console.error(event.message);});
+          async function closeFixture(){
+            if(window.isDestroyed())return;
+            if(window.webContents.debugger.isAttached())window.webContents.debugger.detach();
+            const closed=once(window,'closed'),destroyed=once(window.webContents,'destroyed');
+            window.close();await Promise.all([closed,destroyed]);
+          }
           const bounded=async(label,operation)=>{let timer;try{return await Promise.race([new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('Timed out: '+label)),7000);}),operation()]);}finally{clearTimeout(timer);}};
           const evaluate=code=>bounded('Evaluation: '+code,()=>window.webContents.executeJavaScript(code));
           const command=(name,parameters)=>bounded('CDP '+name+' '+JSON.stringify(parameters),()=>window.webContents.debugger.sendCommand(name,parameters));
@@ -268,6 +275,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               let attempts=0,finished=false,baselineFrozen=false;
               const finish=error=>{
                 if(finished)return;finished=true;clearTimeout(deadline);
+                if(error)error.message+=' '+JSON.stringify({elapsed:performance.now()-start,inputDone:window.__motionActionDone,moving:window.__transportMoving,
+                  packets:window.__wheelPackets?.length,gestures:window.__nativeGestures?.slice(-4),
+                  animations:document.getAnimations().map(animation=>({state:animation.playState,time:animation.currentTime})),
+                  tail:samples.slice(-10).map(sample=>({t:sample.t,wallTime:sample.wallTime,progress:sample.progress,selected:sample.selected,
+                    shrinking:sample.shrinking,reInits:sample.reInits,wheelDragging:sample.wheelDragging,dragging:sample.dragging,left:sample.slides[0]?.left}))});
                 window.__observeMotion=null;
                 animation?.cancel();track.style.translate='';
                 if(error){if(!samples.length)startFailed(error);reject(error);}
@@ -443,6 +455,28 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(compactGeometry.every(e=>e.layoutWidth===240&&e.height<=112.5+.5&&!e.byline&&e.width>=240*.94-1&&e.width<=240+1));
             assert.ok(Math.max(...compactGeometry.map(e=>e.layoutHeight))-Math.min(...compactGeometry.map(e=>e.layoutHeight))<1,'Natural compact layout heights stay equal while painted scaling is measured separately');
             assert.ok(await evaluate('[...document.querySelectorAll(".agent-message footer")].every(f=>!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim())'));
+            if(scenario==='live-viewport'){
+              await toggle('reminder');
+              await wait('document.getAnimations().every(animation=>animation.playState==="finished")');await resting();
+              await carouselKey('ArrowRight');
+              await wait(viewport+'.classList.contains("shrinking-details")&&'+tile('reminder')+'.getAnimations().some(animation=>animation.playState==="running")&&'+tile('reminder')+'.getBoundingClientRect().width>240.5');
+              const before=await evaluate('({available:'+viewport+'.clientWidth,width:'+tile('reminder')+'.getBoundingClientRect().width,busy:!!document.querySelector(".header-controls[aria-busy=true]")})');
+              assert.ok(before.available>240&&before.width>240.5&&before.busy,'Resize during an actual directional width animation before compact readiness: '+JSON.stringify(before));
+              window.setContentSize(220,800);await wait('innerWidth===220');
+              await wait('document.getAnimations().every(animation=>animation.playState==="finished")&&window.__nativeApi.slideNodes().every(node=>Math.abs(node.getBoundingClientRect().width-Math.min(240,'+viewport+'.clientWidth))<.5)');
+              await resting();
+              const compact=await evaluate('(()=>{const root='+viewport+';return{available:root.clientWidth,widths:window.__nativeApi.slideNodes().map(node=>node.getBoundingClientRect().width),selected:Number(root.dataset.nativeSelected),progress:Number(root.dataset.nativeProgress),snaps:JSON.parse(root.dataset.nativeSnaps),shrinking:root.classList.contains("shrinking-details"),expanded:!!root.querySelector(".expanded"),dragging:root.classList.contains("is-dragging"),wheelDragging:root.classList.contains("is-wheel-dragging"),busy:!!root.querySelector(".header-controls[aria-busy=true]"),actionsRestored:[...root.querySelectorAll(".header-controls > button")].every(button=>!button.disabled),menuRestored:[...root.querySelectorAll(".header-controls > details")].every(menu=>!menu.inert&&menu.querySelector("summary").getAttribute("aria-disabled")==="false")};})()');
+              console.log('Live viewport shrink readiness: '+JSON.stringify({before,compact}));
+              assert.ok(compact.available>0&&compact.available<240&&compact.widths.every(width=>Math.abs(width-compact.available)<.5),'Measure every compact slot against the actual narrowed viewport: '+JSON.stringify(compact));
+              assert.ok(!compact.shrinking&&!compact.expanded&&!compact.dragging&&!compact.wheelDragging&&!compact.busy&&compact.actionsRestored&&compact.menuRestored,'Live compact measurement must release queued navigation and restore actions: '+JSON.stringify(compact));
+              assert.equal(compact.selected,1,'The original native Right request completes after live compact readiness');
+              assert.ok(Math.abs(compact.progress-compact.snaps[compact.selected])<.0001);
+              await carouselKey('ArrowRight');
+              assert.equal(await settledScale(),'extra-0','Subsequent ordinary native Right remains usable without toggling or remounting');
+              const after=await evaluate('({selected:Number('+viewport+'.dataset.nativeSelected),progress:Number('+viewport+'.dataset.nativeProgress),snaps:JSON.parse('+viewport+'.dataset.nativeSnaps),dragging:'+viewport+'.classList.contains("is-dragging"),wheelDragging:'+viewport+'.classList.contains("is-wheel-dragging"),shrinking:'+viewport+'.classList.contains("shrinking-details"),busy:!!document.querySelector(".header-controls[aria-busy=true]")})');
+              assert.equal(after.selected,2);
+              assert.ok(!after.dragging&&!after.wheelDragging&&!after.shrinking&&!after.busy&&Math.abs(after.progress-after.snaps[after.selected])<.0001,'Subsequent native navigation settles and releases cleanly: '+JSON.stringify(after));
+            }
             if(scenario==='outward'){
               for(const [id,index,direction] of [['reminder',0,-1],['extra-4',6,1]]){
                 for(const mode of ['key','wheel','drag']){
@@ -1049,6 +1083,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.equal(await evaluate(card('reminder')+'.querySelector(".markdown-body strong").textContent'),'Authored reminder');
             await evaluate(card('reminder')+'.querySelector(".message-title").focus()');await key('Space');
             await wait('!document.querySelector(".agent-message-tile.expanded")');
+            await wait('!document.querySelector(".header-controls[aria-busy=true]")');
             await evaluate(card('reminder')+'.querySelector("[aria-label=\\\\"Close card\\\\"]").click()');
             await wait('!document.querySelector(".agent-message-slider [data-agent-message-id=reminder]")&&document.querySelector(".history")');
             assert.equal(await evaluate('document.querySelector(".history time").textContent'),'Closed');
@@ -1068,10 +1103,9 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             const ids=await evaluate('[...document.querySelectorAll("[id]")].map(e=>e.id)');
             assert.equal(new Set(ids).size,ids.length);
             console.log('Embla interaction assertions completed; closing native fixture');
-            window.webContents.debugger.detach();
-            const closed=once(window,'closed'),destroyed=once(window.webContents,'destroyed');window.close();await Promise.all([closed,destroyed]);
+            await closeFixture();
             console.log('Embla native fixture completed and destroyed');app.exit(0);
-          }catch(error){console.error(error);window.destroy();app.exit(1);}
+          }catch(error){console.error(error);await closeFixture();app.exit(1);}
         });
       `);
       const { stdout } = await promisify(execFile)(executable, [script], { env: { ...process.env, ELECTRON_RUN_AS_NODE: '' }, timeout: 45000 });

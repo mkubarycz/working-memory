@@ -267,10 +267,12 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             }
           }
           try{
-            await window.loadURL('http://127.0.0.1:${address.port}/review');
+            await window.loadURL('about:blank');
             window.webContents.debugger.attach('1.3');
             await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
             await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});
+            await window.loadURL('http://127.0.0.1:${address.port}/review');
+            assert.equal(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'),false);
             await wait('document.getElementById("tab-source")');
             assert.deepEqual(await evaluate('({width:innerWidth,height:innerHeight})'),{width:1000,height:800});
             assert.equal(await evaluate('document.querySelector(".topic-metadata").innerText.match(/Status|Workstreams/)'),null);

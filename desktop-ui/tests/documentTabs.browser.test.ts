@@ -285,11 +285,16 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
               window.dispatchEvent(new PointerEvent('pointermove', {buttons:0}))\`);
           }
           const url = 'http://127.0.0.1:${address.port}/tabs-test.html';
+          if (${alertContext}) {
+            await window.loadURL('about:blank');
+            window.webContents.debugger.attach('1.3');
+            await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+            await window.webContents.debugger.sendCommand('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'no-preference'}]});
+          }
           await window.loadURL(url);
           await wait('document.querySelectorAll(".document-tab").length === 4');
           if (${alertContext}) {
-            window.webContents.debugger.attach('1.3');
-            await window.webContents.debugger.sendCommand('Emulation.setFocusEmulationEnabled',{enabled:true});
+            assert.equal(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'),false);
             await wait('innerWidth===1400 && innerHeight===900');
             await evaluate(\`{
               const state=window.__tabsTest;

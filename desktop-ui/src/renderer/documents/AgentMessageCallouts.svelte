@@ -177,9 +177,10 @@
       })));
       if (controller.signal.aborted || navigationAbort !== controller) return;
       if (carousel !== api || !api.containerNode().contains(slide)) { cancelNavigation(); return; }
-      const root = api.rootNode(), compactWidth = Math.min(240, root.clientWidth);
+      const root = api.rootNode();
+      const compactReady = () => Math.abs(slide.getBoundingClientRect().width - Math.min(240, root.clientWidth)) < .5;
       const ready = new Promise<boolean>(resolve => {
-        if (Math.abs(slide.getBoundingClientRect().width - compactWidth) < .5) { resolve(true); return; }
+        if (compactReady()) { resolve(true); return; }
         const finish = (measured: boolean) => {
           api.off('resize', resized).off('slidesChanged', resized).off('destroy', destroyed);
           controller.signal.removeEventListener('abort', destroyed);
@@ -187,7 +188,7 @@
         };
         const resized = () => {
           if (!api.slideNodes().includes(slide)) finish(false);
-          else if (Math.abs(slide.getBoundingClientRect().width - compactWidth) < .5) finish(true);
+          else if (compactReady()) finish(true);
         };
         const destroyed = () => finish(false);
         api.on('resize', resized).on('slidesChanged', resized).on('destroy', destroyed);
