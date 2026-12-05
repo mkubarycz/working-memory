@@ -14,12 +14,13 @@
   import { CARD_CONFIGURATION, type PlacementCardState } from './cardConfiguration';
 
   let { message, onSetStatus, onRecordDecision, onSnooze, attachmentBaseUrl = '', embedded = false,
-    compact = false, onShowDetails, detailsExpanded = false, onOpenMessage,
+    compact = false, onShowDetails, detailsExpanded = false, onOpenMessage, actionsBusy = false,
     placementState, onOpenTopic, onOpenWorkstream }: {
     message: AgentMessageVM; onSetStatus: (id: string, status: AgentMessageVM['status']) => void;
     onRecordDecision?: RecordAgentMessageDecision; onSnooze?: SnoozeAgentMessage;
     attachmentBaseUrl?: string; embedded?: boolean; compact?: boolean;
     onShowDetails?: (event: MouseEvent) => void; detailsExpanded?: boolean;
+    actionsBusy?: boolean;
     onOpenMessage?: () => void; placementState?: PlacementCardState | null;
     onOpenTopic?: (id: string) => void; onOpenWorkstream?: (id: string) => void;
   } = $props();
@@ -62,7 +63,7 @@
     finally { recording = false; }
   }
   function disclose(event: MouseEvent): void {
-    if (event.button !== 0 || !compact || !onShowDetails || !(event.target instanceof Element)
+    if (actionsBusy || event.button !== 0 || !compact || !onShowDetails || !(event.target instanceof Element)
       || event.target.closest('button,a,input,label,select,textarea,summary,[role="menu"]')
       || window.getSelection()?.toString()) return;
     onShowDetails(event);
@@ -125,7 +126,7 @@
           {detailsExpanded ? message.title : configuration.compactTitle ?? message.title}
         </button>
       {:else}<a href={messageUrl} title={messageUrl}>{message.title}</a>{/if}
-      <CardControls {configuration} onAccept={placement ? () => { void placement.apply(); } : undefined}
+      <CardControls {configuration} {actionsBusy} onAccept={placement ? () => { void placement.apply(); } : undefined}
         acceptDisabledReason={placement?.acceptDisabledReason ?? 'Open the Topic to review this recommendation.'}
         onClose={message.status !== 'resolved' ? () => onSetStatus(message.id, 'resolved') : undefined}
         menu={hasMenu ? menuItems : undefined} />

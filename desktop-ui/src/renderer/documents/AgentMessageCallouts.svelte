@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { prefersReducedMotion } from 'svelte/motion';
   import emblaCarouselSvelte from 'embla-carousel-svelte';
   import type { EmblaCarouselType, EmblaOptionsType } from 'embla-carousel';
@@ -23,73 +23,72 @@
     && (CARD_CONFIGURATION[message.card?.type ?? 'standard'].visibleIn as readonly CardView[]).includes(view)));
   const slideKeys = $derived(activeMessages.map(message => message.id).join('\0'));
   let carousel = $state.raw<EmblaCarouselType>();
-  let magnifiedMessageId = $state<string | null>(null);
   let selectedMessageId = $state<string | null>(null);
   let anchorMessageId: string | null = null;
-  let moving = false;
-  let resizePending = false;
-  let pausedWidths: Animation[] = [];
+  let alignment = $state<'start' | 'end'>('start');
+  let navigationClosing = false;
+  let navigationAbort: AbortController | undefined;
+  let actionResizeCount = $state(0);
+  const actionsBusy = $derived(actionResizeCount > 0);
+  type MouseIntent = { x: number; y: number; lastX: number; lastY: number; held: boolean; started: boolean; handedOff: boolean; moved: boolean; cancelled: boolean; key: string };
+  let mouseIntent: MouseIntent | undefined;
+  let controlPress: { x: number; y: number } | undefined;
+  let suppressDragClick = false;
+  const pendingNavigation: { key: string; kind: 'key' | 'wheel' | 'drag'; drag?: MouseIntent }[] = [];
+  let scaleNodes: HTMLElement[] = [];
   const selectedMessage = $derived(activeMessages.find(message => message.id === selectedMessageId));
   const options = $derived<EmblaOptionsType>({
-    loop: false, align: 'start', containScroll: 'keepSnaps',
+    loop: false, align: alignment, containScroll: 'keepSnaps', skipSnaps: true,
     duration: prefersReducedMotion.current ? 0 : 25,
-    // Embla reinitialization during a width transition would interrupt an active gesture.
-    watchResize: api => {
-      if (moving || api.rootNode().classList.contains('is-dragging')) {
-        resizePending = true;
-        return false;
-      }
-      return true;
-    },
-    watchDrag: (_api, event) => !(event.target instanceof Element
-      && event.target.closest('.message-details,.card-preview,.message-meta,input,select,textarea,summary,[contenteditable="true"],[role="menu"]')),
+    watchDrag: (_api, event) => nativeDragTarget(event.target)
+      && !((selectedMessageId || navigationClosing) && event instanceof MouseEvent && event.isTrusted && collapseDragTarget(event.target)),
   });
   const plugins = [ClassNames({ inView: '' }), WheelGesturesPlugin()];
-  function magnifySnapped(api: EmblaCarouselType): void {
-    magnifiedMessageId = api.slideNodes().find(node => node.classList.contains('is-snapped'))?.dataset.messageId ?? null;
-  }
-  function pauseWidths(api: EmblaCarouselType): void {
-    // Keep changing CSS widths from disturbing native drag and wheel transport.
-    const animations = api.slideNodes().flatMap(node => node.getAnimations()).filter(animation => animation.playState === 'running');
-    animations.forEach(animation => animation.pause());
-    pausedWidths.push(...animations);
-  }
-  function resumeWidths(): void {
-    pausedWidths.forEach(animation => { if (animation.playState === 'paused') animation.play(); });
-    pausedWidths = [];
-  }
-  function settleAppearance(api: EmblaCarouselType, resetMoving = false): void {
-    // Commit after native zero-duration scroll/select/settle ordering completes.
-    queueMicrotask(() => {
-      if (carousel !== api) return;
-      if (resetMoving) moving = false;
-      if (moving || api.rootNode().classList.contains('is-dragging')) return;
-      if (resizePending) { resizePending = false; api.reInit(); }
-      resumeWidths();
-      magnifySnapped(api);
+  function scaleCards(api: EmblaCarouselType): void {
+    if (carousel !== api) return;
+    const progress = api.scrollProgress();
+    const snaps = api.scrollSnapList();
+    const interval = snaps.find(snap => snap > 0) ?? 1;
+    scaleNodes.forEach((card, index) => {
+      const snap = snaps.length === 1 ? snaps[0] : snaps[index];
+      if (snap === undefined) throw new Error('Agent message slide has no native scroll snap.');
+      const expanded = api.slideNodes()[index].dataset.messageId === selectedMessageId;
+      const scale = prefersReducedMotion.current || expanded ? 1
+        : 1 - .06 * Math.min(1, Math.abs(snap - progress) / interval);
+      card.style.transform = `scale(${scale})`;
     });
+  }
+  function refreshScale(api: EmblaCarouselType): void {
+    scaleNodes = api.slideNodes().map(slide => {
+      const card = slide.querySelector<HTMLElement>('.agent-message');
+      if (!card) throw new Error('Agent message carousel slide is missing its card.');
+      return card;
+    });
+    scaleCards(api);
   }
   function initialized(event: CustomEvent<EmblaCarouselType>): void {
     const api = event.detail;
     carousel = api;
-    moving = false;
-    resizePending = false;
-    magnifySnapped(api);
-    api.on('pointerDown', pauseWidths);
-    api.on('pointerUp', () => { if (!moving) settleAppearance(api); });
-    api.on('scroll', () => { moving = true; });
-    api.on('settle', () => {
-      settleAppearance(api, true);
+    refreshScale(api);
+    api.on('scroll', scaleCards).on('reInit', refreshScale).on('slideFocus', scaleCards);
+    api.on('pointerUp', () => {
+      const drag = mouseIntent;
+      if (!drag?.handedOff) return;
+      mouseIntent = undefined;
+      if (!drag.moved) navigate(api, drag.key);
     });
-    api.on('reInit', () => { moving = false; resizePending = false; resumeWidths(); magnifySnapped(api); });
-    api.on('select', () => {
-      const snaps = api.scrollSnapList();
-      // Duplicate end snaps and reduced-motion jumps may not emit settle.
-      if (prefersReducedMotion.current || (!moving && snaps[api.selectedScrollSnap()] === snaps[api.previousScrollSnap()])) {
-        settleAppearance(api, prefersReducedMotion.current);
-      }
+    api.on('destroy', () => {
+      navigationAbort?.abort();
+      navigationAbort = undefined;
+      navigationClosing = false;
+      controlPress = undefined;
+      if (mouseIntent) { mouseIntent.cancelled = true; mouseIntent.held = false; }
+      mouseIntent = undefined;
+      pendingNavigation.length = 0;
+      scaleNodes.forEach(card => card.style.removeProperty('transform'));
+      scaleNodes = [];
+      if (carousel === api) carousel = undefined;
     });
-    api.on('destroy', () => { pausedWidths = []; if (carousel === api) carousel = undefined; });
   }
   $effect(() => {
     if (selectedMessageId && !selectedMessage) selectedMessageId = null;
@@ -99,32 +98,37 @@
     const api = carousel;
     void slideKeys;
     if (!api) return;
+    if (navigationClosing && !id) return;
+    const releaseActions = id || anchorMessageId ? holdActions() : () => {};
     let cancelled = false;
     void tick().then(async () => {
-      if (cancelled || carousel !== api) return;
-      const target = id ?? anchorMessageId;
-      const align = () => {
-        api.reInit();
-        const index = api.slideNodes().findIndex(node => node.dataset.messageId === target);
-        if (index >= 0) api.scrollTo(index, true);
-        magnifySnapped(api);
-      };
-      align();
-      // Embla observes widths during transition; ensure the final full-width snap is aligned.
-      const animations = api.slideNodes().flatMap(node => node.getAnimations());
-      await Promise.all(animations.map(animation => animation.finished.catch((error: unknown) => {
-        if (!(error instanceof DOMException) || error.name !== 'AbortError') throw error;
-      })));
-      if (cancelled || carousel !== api) return;
-      align();
-      if (anchorMessageId === target) anchorMessageId = null;
+      try {
+        if (cancelled || carousel !== api) return;
+        const target = id ?? anchorMessageId;
+        const align = (reset = false) => {
+          if (reset) alignment = 'start';
+          api.reInit(reset ? { align: 'start' } : undefined);
+          const index = api.slideNodes().findIndex(node => node.dataset.messageId === target);
+          if (index >= 0) api.scrollTo(index, true);
+          scaleCards(api);
+        };
+        align();
+        const animations = api.slideNodes().flatMap(node => node.getAnimations());
+        await Promise.all(animations.map(animation => animation.finished.catch((error: unknown) => {
+          if (!(error instanceof DOMException) || error.name !== 'AbortError') throw error;
+        })));
+        if (cancelled || carousel !== api) return;
+        align(!!id && !navigationClosing);
+        if (anchorMessageId === target) anchorMessageId = null;
+      } finally { releaseActions(); }
     });
-    return () => { cancelled = true; };
+    return () => { cancelled = true; releaseActions(); };
   });
   $effect(() => {
     const id = revealMessageId;
     const api = carousel;
     if (!id || !api || onOpenMessage || !activeMessages.some(message => message.id === id)) return;
+    cancelNavigation();
     selectedMessageId = id;
     let cancelled = false;
     void tick().then(() => {
@@ -136,32 +140,197 @@
     return () => { cancelled = true; };
   });
   function toggleDetails(id: string): void {
+    cancelNavigation();
     anchorMessageId = id;
     selectedMessageId = selectedMessageId === id ? null : id;
+  }
+  function holdActions(): () => void {
+    untrack(() => { actionResizeCount += 1; });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      untrack(() => { actionResizeCount -= 1; });
+    };
+  }
+  function navigate(api: EmblaCarouselType, key: string): void {
+    const jump = prefersReducedMotion.current;
+    if (key === 'ArrowLeft') api.scrollPrev(jump);
+    else if (key === 'ArrowRight') api.scrollNext(jump);
+    else if (key === 'Home') api.scrollTo(0, jump);
+    else if (key === 'End') api.scrollTo(api.scrollSnapList().length - 1, jump);
+  }
+  async function shrinkThenNavigate(api: EmblaCarouselType, key: string, kind: 'key' | 'wheel' | 'drag' = 'key', drag?: MouseIntent): Promise<void> {
+    const previous = pendingNavigation.at(-1);
+    if (kind !== 'wheel' || previous?.kind !== 'wheel' || previous.key !== key) pendingNavigation.push({ key, kind, drag });
+    if (navigationClosing) return;
+    const slide = api.slideNodes().find(node => node.dataset.messageId === selectedMessageId);
+    if (!slide) { pendingNavigation.length = 0; return; }
+    navigationClosing = true;
+    const controller = new AbortController();
+    navigationAbort = controller;
+    const releaseActions = holdActions();
+    try {
+      await tick();
+      await Promise.all(slide.getAnimations().map(animation => animation.finished.catch((error: unknown) => {
+        if (!(error instanceof DOMException) || error.name !== 'AbortError') throw error;
+      })));
+      if (controller.signal.aborted || navigationAbort !== controller) return;
+      if (carousel !== api || !api.containerNode().contains(slide)) { cancelNavigation(); return; }
+      const root = api.rootNode(), compactWidth = Math.min(240, root.clientWidth);
+      const ready = new Promise<boolean>(resolve => {
+        if (Math.abs(slide.getBoundingClientRect().width - compactWidth) < .5) { resolve(true); return; }
+        const finish = (measured: boolean) => {
+          api.off('resize', resized).off('slidesChanged', resized).off('destroy', destroyed);
+          controller.signal.removeEventListener('abort', destroyed);
+          resolve(measured);
+        };
+        const resized = () => {
+          if (!api.slideNodes().includes(slide)) finish(false);
+          else if (Math.abs(slide.getBoundingClientRect().width - compactWidth) < .5) finish(true);
+        };
+        const destroyed = () => finish(false);
+        api.on('resize', resized).on('slidesChanged', resized).on('destroy', destroyed);
+        controller.signal.addEventListener('abort', destroyed, { once: true });
+      });
+      root.classList.add('shrinking-details');
+      const requestedAlignment = key === 'ArrowRight' || key === 'End' ? 'start' : 'end';
+      if (alignment !== requestedAlignment) { alignment = requestedAlignment; await tick(); }
+      else api.reInit();
+      selectedMessageId = null;
+      await tick();
+      const animations = api.slideNodes().flatMap(node => node.getAnimations());
+      const [measured] = await Promise.all([ready, Promise.all(animations.map(animation => animation.finished.catch((error: unknown) => {
+        if (!(error instanceof DOMException) || error.name !== 'AbortError') throw error;
+      })))]);
+      if (controller.signal.aborted || navigationAbort !== controller) return;
+      navigationAbort = undefined;
+      navigationClosing = false;
+      root.classList.remove('shrinking-details');
+      if (!measured || carousel !== api) { pendingNavigation.length = 0; cancelMouse(); return; }
+      scaleCards(api);
+      for (const queued of pendingNavigation.splice(0)) {
+        if (queued.drag?.cancelled) continue;
+        if (queued.drag?.held && api.scrollSnapList().at(-1) !== api.scrollSnapList()[0]) {
+          queued.drag.handedOff = true;
+          api.containerNode().dispatchEvent(new MouseEvent('mousedown', {
+            bubbles: true, cancelable: true, view: window, button: 0, buttons: 1,
+            clientX: queued.drag.lastX, clientY: queued.drag.lastY,
+          }));
+        } else {
+          navigate(api, queued.drag?.key ?? queued.key);
+          if (queued.drag === mouseIntent) mouseIntent = undefined;
+        }
+      }
+    } finally {
+      releaseActions();
+    }
+  }
+  function nativeDragTarget(target: EventTarget | null): boolean {
+    return !(target instanceof Element && target.closest('.message-details,.card-preview,.message-meta,input,select,textarea,summary,[contenteditable="true"],[role="menu"]'));
+  }
+  function collapseDragTarget(target: EventTarget | null): boolean {
+    return nativeDragTarget(target) && !(target instanceof Element && target.closest('button:not(.message-title),a'));
+  }
+  function mousePressed(event: MouseEvent): void {
+    if (!event.isTrusted) return;
+    cancelMouse();
+    suppressDragClick = false;
+    if (event.button !== 0) return;
+    if (nativeDragTarget(event.target) && !collapseDragTarget(event.target)) {
+      controlPress = { x: event.clientX, y: event.clientY };
+      return;
+    }
+    if (!selectedMessageId && !navigationClosing || !collapseDragTarget(event.target)) return;
+    mouseIntent = { x: event.clientX, y: event.clientY, lastX: event.clientX, lastY: event.clientY, held: true, started: false, handedOff: false, moved: false, cancelled: false, key: '' };
+  }
+  function mouseMoved(event: MouseEvent): void {
+    if (controlPress && event.isTrusted) {
+      if (!(event.buttons & 1)) controlPress = undefined;
+      else if (Math.abs(event.clientX - controlPress.x) > 10 || Math.abs(event.clientY - controlPress.y) > 10) suppressDragClick = true;
+    }
+    const drag = mouseIntent, api = carousel;
+    if (!drag || !api || !drag.held) return;
+    if (!(event.buttons & 1)) { cancelMouse(); return; }
+    if (drag.handedOff) { drag.moved = true; return; }
+    drag.lastX = event.clientX;
+    drag.lastY = event.clientY;
+    const x = event.clientX - drag.x, y = event.clientY - drag.y;
+    if (Math.abs(x) <= 10 || Math.abs(x) <= Math.abs(y)) {
+      if (drag.started) drag.key = '';
+      return;
+    }
+    drag.key = x < 0 ? 'ArrowRight' : 'ArrowLeft';
+    suppressDragClick = true;
+    event.preventDefault();
+    if (!drag.started) {
+      drag.started = true;
+      void shrinkThenNavigate(api, drag.key, 'drag', drag);
+    }
+  }
+  function mouseReleased(event: MouseEvent): void {
+    if (event.isTrusted && event.button === 0) controlPress = undefined;
+    if (!mouseIntent) return;
+    mouseIntent.held = false;
+    if (!mouseIntent.started) mouseIntent = undefined;
+  }
+  function cancelMouse(): void {
+    controlPress = undefined;
+    const drag = mouseIntent;
+    if (!drag) return;
+    mouseIntent = undefined;
+    drag.cancelled = true;
+    drag.held = false;
+    if (drag.handedOff) carousel?.reInit();
+  }
+  function cancelNavigation(): void {
+    navigationAbort?.abort();
+    navigationAbort = undefined;
+    navigationClosing = false;
+    pendingNavigation.length = 0;
+    carousel?.rootNode().classList.remove('shrinking-details');
+    cancelMouse();
+  }
+  function draggedClick(event: MouseEvent): void {
+    if (!suppressDragClick || !event.detail) return;
+    event.preventDefault();
+    // Let Embla's same-root capture listener clear its own click guard.
+    event.stopPropagation();
+    suppressDragClick = false;
+  }
+  function wheel(event: WheelEvent): void {
+    const api = carousel;
+    if (!api || event.ctrlKey || Math.abs(event.deltaX) <= Math.abs(event.deltaY)
+      || !selectedMessageId && !navigationClosing) return;
+    const key = event.deltaX > 0 ? 'ArrowRight' : 'ArrowLeft';
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    void shrinkThenNavigate(api, key, 'wheel');
   }
   function keyboard(event: KeyboardEvent): void {
     const api = carousel;
     if (!api || event.target !== api.rootNode()) return;
-    const jump = prefersReducedMotion.current;
-    if (event.key === 'ArrowLeft') api.scrollPrev(jump);
-    else if (event.key === 'ArrowRight') api.scrollNext(jump);
-    else if (event.key === 'Home') api.scrollTo(0, jump);
-    else if (event.key === 'End') api.scrollTo(api.scrollSnapList().length - 1, jump);
-    else return;
+    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
     event.preventDefault();
+    if (navigationClosing || selectedMessageId) void shrinkThenNavigate(api, event.key);
+    else navigate(api, event.key);
   }
 </script>
+
+<svelte:document onmousemove={mouseMoved} onmouseup={mouseReleased}
+  onpointercancel={cancelMouse} onkeydown={event => { if (event.key === 'Escape') cancelMouse(); }} />
+<svelte:window onblur={cancelMouse} />
 
 {#if activeMessages.length}
   <section class="agent-message-callouts" aria-label="Agent messages">
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (the focusable carousel viewport provides arrow-key navigation) -->
     <div class="agent-message-viewport" role="region" aria-roledescription="carousel" aria-label="Agent message carousel" aria-busy={!carousel}
-      tabindex="0" onkeydown={keyboard} use:emblaCarouselSvelte={{ options, plugins }} onemblaInit={initialized}>
+      tabindex="0" onkeydown={keyboard} onwheelcapture={wheel} onmousedowncapture={mousePressed} onclickcapture={draggedClick}
+      use:emblaCarouselSvelte={{ options, plugins }} onemblaInit={initialized}>
       <div class="agent-message-slider">
         {#each activeMessages as message (message.id)}
-          <div class="agent-message-tile" data-message-id={message.id} class:magnified={magnifiedMessageId === message.id}
-            class:expanded={selectedMessageId === message.id}>
-            <AgentMessageCard {message} compact detailsExpanded={selectedMessageId === message.id}
+          <div class="agent-message-tile" data-message-id={message.id} class:expanded={selectedMessageId === message.id}>
+            <AgentMessageCard {message} compact detailsExpanded={selectedMessageId === message.id} {actionsBusy}
               placementState={message.card?.type === 'placement' ? placementState : undefined}
               {onOpenTopic} {onOpenWorkstream} onOpenMessage={onOpenMessage ? () => onOpenMessage?.(message) : undefined}
               onShowDetails={() => toggleDetails(message.id)} onSetStatus={onSetAgentMessageStatus}
@@ -180,7 +349,7 @@
   .agent-message-slider { display: flex; align-items: stretch; gap: 10px; touch-action: pan-y pinch-zoom; }
   .agent-message-slider:has(.expanded) { align-items: flex-start; }
   .agent-message-tile { display: flex; flex: 0 0 240px; min-width: 0; max-width: 100%; transition: flex-basis .2s ease-in-out; }
-  .agent-message-slider:not(:has(.expanded)) .agent-message-tile.magnified { flex-basis: 420px; }
   .agent-message-tile.expanded { flex-basis: 100%; align-self: stretch; }
+  .agent-message-tile > :global(.agent-message) { transform-origin: left top; }
   @media (prefers-reduced-motion: reduce) { .agent-message-tile { transition: none; } }
 </style>

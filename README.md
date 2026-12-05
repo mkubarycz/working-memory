@@ -1286,17 +1286,46 @@ marked **Workstream-wide** and open their own Agent Message page. An unavailable
 first Topic is explicitly marked **Topic unavailable**; opening the card falls
 back to its Agent Message, not another linked Topic.
 The stable Embla carousel handles horizontal drag, swipe, wheel and resize with
-240px compact cards. Its official Class Names plugin identifies the native snapped
-selection; one compact card grows to 420px (1.75 times normal width), capped by the
-available width. If a snap contains a group, only its first card magnifies.
-Magnification follows native selection after settling, not a custom scroll-position
-or second-visible-card rule, and never opens details. Width animations pause during
-native input and pending resize reinitialization waits for settling so gestures
-are not interrupted. There is no looping or autoplay. Vertical wheel gestures still scroll the page.
+fixed 240px compact card layouts, capped by the available width. A standard inner-card
+scale effect follows actual native scroll progress relative to the native snaps:
+the focal card is full scale and neighbors range down to 94%. There is no independent
+focus animation, physical width growth, sibling displacement or trailing growth reserve.
+Scale is applied directly after native scroll rendering, not to the moving track and
+not to the selected destination announced ahead of it. Equal contained end snaps can
+share full scale; when all cards fit at the only snap, they all remain full scale.
+Reduced motion disables scale emphasis. There is no looping or autoplay.
+Vertical wheel gestures still scroll the page.
+Vigorous horizontal wheel/trackpad flicks can cross multiple snaps before native
+coasting settles; they are not capped to a single viewport of input movement.
 Focus the carousel to use Left/Right or Home/End; links, forms and text selection
 retain their normal behavior, and dragging does not activate a card or its actions.
-Collapsed cards share the tallest card's natural height so wrapped content is not
-clipped. Each has a bounded content preview and a small timestamp-only footnote
+With inline details open, horizontal mouse-wheel/trackpad input, mouse dragging,
+or viewport navigation keys first shrink the card, then continue navigation.
+Cards moving left shrink from the right with the left edge held; cards moving
+right shrink from the left with the right edge held, until normal carousel bounds
+take over. The strip keeps that edge for continued navigation rather than
+recentering at handoff. Horizontal intent closes details even at the first or
+last snap; native bounds can constrain the requested fixed edge from the first
+frame. Navigation then moves only as space permits. If every compact card fits,
+they remain visible without adding empty scroll space or inventing movement.
+Input received while opening or shrinking can be consumed by that transition,
+so a flick begun during opening may travel fewer cards afterward. Remaining
+genuine wheel packets and held mouse movement continue through native input;
+there is no momentum-history replay. A mouse drag released before readiness, or
+without further movement after readiness, requests a native step if space permits.
+Vertical reading, controls, links and text selection do not trigger this collapse.
+Touchscreen swipes retain their existing native behavior and do not yet
+automatically collapse inline details.
+While a disclosure changes width, Accept, Close and the action menu are briefly
+disabled and any open action menu closes. They restore when resizing completes.
+This is a temporary interaction policy, not a fix for the underlying hit-testing
+uncertainty. The title and carousel navigation remain active; non-title
+background clicks are ignored during this interval to prevent blocked action
+clicks from reopening details.
+Collapsed cards share the tallest natural layout height; painted width and height
+shrink together with the modest scale and never exceed that layout. The native
+layout gap is 10px; painted gaps naturally range from 10px to 24.4px rather than
+repacking the strip. Each has a bounded content preview and a small timestamp-only footnote
 at the bottom right; the agent name and separator are absent from compact markup.
 Expanded and full nonembedded cards retain the wrapping agent/time byline.
 Action icons stay beside the title.
@@ -1308,8 +1337,8 @@ card to the available slider width, showing the full title, Markdown body, and
 recommended action without a second detail box;
 the same title/card interaction collapses it again. Lifecycle actions remain in
 the upper-right toolbar/overflow; there is no expand or bottom minimize icon.
-Only one card expands at a time; neighboring cards
-stay compact. Expansion and collapse animate unless reduced motion is enabled.
+Only one card expands at a time, unscaled and filling the available carousel width;
+neighboring cards stay compact. Expansion and collapse animate unless reduced motion is enabled.
 **Close card** resolves the shared AgentMessage and hides it from active strips;
 it never closes a Topic or deletes history. Message history retains **Reopen**.
 Regular cards retain reminder/decision actions through overflow, while placement

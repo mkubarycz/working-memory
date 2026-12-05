@@ -4,11 +4,26 @@ import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { createRequire } from 'node:module';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 const scenarios = [
+  { id: 'outward', name: 'closes details on outward horizontal intent while honoring exact native boundary clamps' },
+  { id: 'remove-opening', name: 'cancels navigation when its expanded message disappears during the opening wait' },
+  { id: 'handoff-boundary', name: 'keeps a still-held mouse native when contraction reaches a new boundary and the user reverses' },
+  { id: 'flick-opening', name: 'delivers remaining genuine precise input after opening and shrink with native completion' },
+  { id: 'short-row', name: 'closes into all-visible short rows and clamps pinned shrink to legal native bounds' },
+  { id: 'touch', name: 'preserves genuine native touch dragging without routing it through the mouse handoff' },
+  { id: 'handoff-cleanup', name: 'releases held mouse handoffs on cancel, blur and component destruction without losing new input' },
+  { id: 'opening-input', name: 'preserves clicks, reading and reversal or navigation arriving during disclosure' },
+  { id: 'handoff', name: 'continues first finite wheel and fast or held native drags after shrinking' },
+  { id: 'flick-open', name: 'continues genuine precise flicks after pinned shrink in both directions' },
+  { id: 'sequence', name: 'pins real article edges through resize-corrected shrink before available native navigation' },
+  { id: 'flick-boundary', name: 'finishes a precise flick at the native edge and preserves ordinary snap correction' },
+  { id: 'flick', name: 'finishes precise native trackpad-like flicks beyond one viewport in both directions and accepts reverse input' },
+  { id: 'response', name: 'tracks actual native progress through far selection, partial drag, reversal and stationary frames' },
+  { id: 'layout', name: 'keeps fixed layout and bounded painted cards through end disclosure, sizing and independent carousel lifetimes' },
   { id: 'reduced', name: 'starts in reduced motion and keeps native selection, repeated Right navigation and inline expansion settled' },
   { id: 'transport', name: 'keeps magnification and native wheel, drag and keyboard transport smooth through interrupted gestures' },
   { id: 'inline', name: 'expands first, middle and last cards inline through repeated Right navigation and responsive resizing' },
@@ -21,17 +36,100 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron is unavailable.');
     const directory = await mkdtemp(join(tmpdir(), 'working-memory-card-actions-'));
+    // Replay the package's published pixel trace through supported Electron native input fields.
+    const recordsFlick = scenario === 'flick' || scenario === 'flick-boundary' || scenario === 'flick-open' || scenario === 'flick-opening';
+    const recorded = recordsFlick ? JSON.parse(await readFile(new URL('../node_modules/wheel-gestures/src/test/fixtures/swipe-left-trackpad.json', import.meta.url), 'utf8')).wheelEvents as { deltaX: number; timeStamp: number }[] : [];
+    const flickTrace = recorded.map((event, index) => ({ delta: Math.abs(event.deltaX), delay: index ? event.timeStamp - recorded[index - 1].timeStamp : 0 }));
     const fixture = `<script>
       import AgentMessageCallouts from '/src/renderer/documents/AgentMessageCallouts.svelte';
       import AgentMessageCard from '/src/renderer/documents/AgentMessageCard.svelte';
       import '/src/renderer/style.css';
       document.addEventListener('emblaInit',event=>{
+        const root=event.detail.rootNode(),snapshot=()=>{
+          root.dataset.nativeProgress=String(event.detail.scrollProgress());
+          root.dataset.nativeSnaps=JSON.stringify(event.detail.scrollSnapList());
+          root.dataset.nativeSelected=String(event.detail.selectedScrollSnap());
+        };snapshot();
+        if(${['sequence','outward','handoff','handoff-boundary','handoff-cleanup','opening-input','remove-opening','short-row','touch'].includes(scenario)}){
+          window.__nativeApi=event.detail;window.__reInits=0;window.__resizes=0;
+          event.detail.on('reInit',()=>window.__reInits++).on('resize',()=>window.__resizes++);
+        }
+        if(${['handoff','handoff-boundary','handoff-cleanup','opening-input'].includes(scenario)}){
+          window.__syntheticDowns=0;window.__nativeMoves=[];window.__blurEvents=0;
+          document.addEventListener('mousedown',event=>{if(root.contains(event.target)&&!event.isTrusted)window.__syntheticDowns++;},true);
+          document.addEventListener('mousemove',event=>window.__nativeMoves.push(event.isTrusted),true);
+          window.addEventListener('blur',()=>window.__blurEvents++);
+        }
+        if(${recordsFlick}){
+          const api=event.detail;
+          window.__wheelPackets=[];
+          window.__nativeGestures=[];
+          window.__nativeApi=event.detail;
+          const openingProbe=${scenario === 'flick-opening'},packetIds=new WeakMap();
+          const observeReady=()=>{
+            const evidence=window.__opening;if(!evidence||evidence.ready)return;
+            if(root.classList.contains('shrinking-details')){evidence.seenShrink=true;return;}
+            if(!evidence.seenShrink||root.querySelector('.expanded'))return;
+            const slots=api.slideNodes().map(node=>node.getBoundingClientRect()),available=root.clientWidth;
+            if(slots.some(slot=>Math.abs(slot.width-Math.min(240,available))>=.5))return;
+            const range=slots.at(-1).right-slots[0].left-available,snaps=api.scrollSnapList();
+            const error=Math.max(...slots.map((slot,index)=>{
+              const offset=slot.left-slots[0].left-(evidence.align==='end'?available-slot.width:0);
+              const expected=index===0?0:index===slots.length-1?1:Math.max(0,Math.min(range,offset))/range;
+              return Math.abs(snaps[index]-expected)*range;
+            }));
+            if(error<1)evidence.ready={at:performance.now(),origin:'DOM compact marker observation after native measurement',
+              firstLeft:position(),progress:api.scrollProgress(),selected:api.selectedScrollSnap(),snaps,range,measurementError:error};
+          };
+          if(openingProbe){
+            const delivered=event=>{
+              const evidence=window.__opening,id=packetIds.get(event);
+              if(evidence&&id!==undefined)evidence.delivered.push({ordinal:id,x:event.deltaX,y:event.deltaY,trusted:event.isTrusted});
+            };
+            root.addEventListener('wheel',delivered);
+            event.detail.on('reInit',()=>{
+              root.removeEventListener('wheel',delivered);root.addEventListener('wheel',delivered);
+              const evidence=window.__opening;
+              if(evidence)evidence.reinits.push({at:performance.now(),shrinking:root.classList.contains('shrinking-details'),
+                compact:api.slideNodes().every(node=>Math.abs(node.getBoundingClientRect().width-Math.min(240,root.clientWidth))<.5),seenShrink:evidence.seenShrink});
+            });
+            new MutationObserver(observeReady).observe(root,{attributes:true,attributeFilter:['class'],childList:true,subtree:true});
+          }
+          let gesture=null;
+          const position=()=>root.querySelector('.agent-message').getBoundingClientRect().left;
+          const update=()=>{
+            if(!gesture)return;
+            const left=position();gesture.minLeft=Math.min(gesture.minLeft,left);gesture.maxLeft=Math.max(gesture.maxLeft,left);
+          };
+          event.detail.on('pointerDown',api=>{
+            if(gesture)throw new Error('Native pointer phases must not overlap');
+            const left=position();
+            gesture={startLeft:left,minLeft:left,maxLeft:left,startProgress:api.scrollProgress(),start:performance.now()};
+            window.__nativeGestures.push(gesture);
+          }).on('scroll',update).on('pointerUp',api=>{
+            if(!gesture)throw new Error('Native pointer release requires a matching start');
+            update();Object.assign(gesture,{end:performance.now(),endProgress:api.scrollProgress()});gesture=null;
+          });
+          document.addEventListener('wheel',event=>{
+            if(!root.contains(event.target))return;
+            const packet={x:event.deltaX,y:event.deltaY,mode:event.deltaMode,trusted:event.isTrusted,t:event.timeStamp,wheelDragging:root.classList.contains('is-wheel-dragging')};
+            window.__wheelPackets.push(packet);
+            const evidence=openingProbe&&window.__opening;
+            if(evidence){
+              const ordinal=evidence.packets.length+1;packetIds.set(event,ordinal);
+              evidence.packets.push({...packet,ordinal,at:performance.now(),shrinking:root.classList.contains('shrinking-details')});
+            }
+          },true);
+        }
         window.__transportMoving=false;
-        event.detail.on('scroll',()=>{window.__transportMoving=true;window.__observeMotion?.();});
-        event.detail.on('reInit',()=>{window.__transportMoving=false;});
+        event.detail.on('scroll',()=>{snapshot();window.__transportMoving=true;queueMicrotask(()=>window.__observeMotion?.());});
+        event.detail.on('reInit',()=>{snapshot();window.__transportMoving=false;});
+        event.detail.on('resize',()=>{snapshot();queueMicrotask(()=>window.__observeMotion?.());});
         event.detail.on('settle',()=>queueMicrotask(()=>{window.__transportMoving=false;}));
         event.detail.on('select',()=>{
-          if(matchMedia('(prefers-reduced-motion: reduce)').matches)queueMicrotask(()=>{window.__transportMoving=false;});
+          snapshot();
+          const atSnap=event.detail.scrollProgress()===event.detail.scrollSnapList()[event.detail.selectedScrollSnap()];
+          if(atSnap||matchMedia('(prefers-reduced-motion: reduce)').matches)queueMicrotask(()=>{window.__transportMoving=false;});
         });
       },true);
       const state=$state({
@@ -42,10 +140,10 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
         approval:{id:'approval',agentId:'agent',agentName:'Review Agent',title:'Record a communication decision',
           description:'An approval is not execution authority.',recommendedAction:'Review',category:'approval',status:'open',
           severity:'info',attention:false,topics:['topic'],relations:[],createdAt:1,updatedAt:1},
-        extras:Array.from({length:5},(_,i)=>({id:'extra-'+i,agentId:'agent',agentName:'Other Agent',
+        extras:Array.from({length:${recordsFlick ? 17 : 5}},(_,i)=>({id:'extra-'+i,agentId:'agent',agentName:'Other Agent',
           title:'Ordinary message '+i,description:'Useful ordinary preview '+i,recommendedAction:'',category:'completion',
           status:'open',severity:'info',attention:false,topics:['topic'],relations:[],createdAt:1,updatedAt:1})),
-        snoozes:[],statuses:[],decisions:[],fail:false,hold:false,release:null
+        snoozes:[],statuses:[],decisions:[],fail:false,hold:false,release:null,secondary:false,showCarousel:true
       });window.__actions=state;
       const status=(id,value)=>{state.statuses.push({id,status:value});(id==='reminder'?state.message:state.approval).status=value;};
       async function snooze(id,dueAt){
@@ -57,14 +155,19 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
       }
     </script>
     <main>
-      <AgentMessageCallouts agentMessages={[state.message,state.approval,...state.extras]} onSetAgentMessageStatus={status}
-        onSnooze={snooze} onRecordDecision={decide}/>
+      {#if state.showCarousel}<AgentMessageCallouts agentMessages={[state.message,state.approval,...state.extras]} onSetAgentMessageStatus={status}
+        onSnooze={snooze} onRecordDecision={decide}/>{/if}
       {#if state.message.status==='resolved'}
         <section class="history" aria-label="Message history"><AgentMessageCard message={state.message} onSetStatus={status}/></section>
       {/if}
     </main>
+    {#if state.secondary}
+      <aside class="secondary"><AgentMessageCallouts
+        agentMessages={state.extras.slice(0,3).map(message=>({...message,id:'secondary-'+message.id}))}
+        onSetAgentMessageStatus={(id,status)=>state.statuses.push({id,status})}/></aside>
+    {/if}
     <div style="height:1000px" aria-hidden="true"></div>
-    <style>:global(body){overflow:auto;}main{max-width:900px;margin:12px auto;padding:0 8px;}</style>`;
+    <style>:global(body){overflow:auto;}main{max-width:900px;margin:12px auto;padding:0 8px;}.secondary{max-width:600px;margin:12px auto;padding:0 8px;}</style>`;
     const server = await createServer({
       configFile: false, root: process.cwd(), logLevel: 'error', cacheDir: join(directory, 'cache'),
       optimizeDeps: { include: ['svelte','markdown-it','chrono-node','zod',
@@ -90,6 +193,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
       await writeFile(script, `
         const{app,BrowserWindow}=require('electron');const assert=require('node:assert/strict');const{once}=require('node:events');
         const scenario=${JSON.stringify(scenario)};
+        const flickTrace=${JSON.stringify(flickTrace)};
         app.setPath('userData',${JSON.stringify(join(directory,'profile'))});
         app.whenReady().then(async()=>{
           const window=new BrowserWindow({show:false,width:1000,height:800,useContentSize:true,webPreferences:{offscreen:true,backgroundThrottling:false}});
@@ -113,16 +217,26 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
           }
           const viewport='document.querySelector(".agent-message-viewport")';
           const tile=id=>'document.querySelector(\\'.agent-message-tile[data-message-id="'+id+'"]\\')';
-          const firstLeft=()=>evaluate('document.querySelector(".agent-message-tile").getBoundingClientRect().left');
-          const resting=()=>wait('!window.__transportMoving&&new Promise(resolve=>{const a=[];const sample=()=>{a.push(document.querySelector(".agent-message-tile").getBoundingClientRect().left);if(a.length<8)requestAnimationFrame(sample);else resolve(Math.max(...a)-Math.min(...a)<.5);};sample();})');
+          const firstLeft=()=>evaluate('document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left');
+          const resting=()=>wait('!window.__transportMoving&&new Promise(resolve=>{const a=[];const sample=()=>{a.push(document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left);if(a.length<8)requestAnimationFrame(sample);else resolve(Math.max(...a)-Math.min(...a)<.5);};sample();})');
           const carouselKey=async name=>{await evaluate(viewport+'.focus()');await key(name);};
-          async function magnified(){
-            await wait('document.querySelector(".magnified")?.dataset.messageId===document.querySelector(".is-snapped")?.dataset.messageId');
+          async function settledScale(){
             await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
-            const layout=await evaluate('(()=>{const tiles=[...document.querySelectorAll(".agent-message-tile")],active=tiles.find(e=>e.classList.contains("is-snapped"));return tiles.map(e=>({id:e.dataset.messageId,width:e.getBoundingClientRect().width,active:e===active}));})()');
-            assert.equal(layout.filter(e=>Math.abs(e.width-420)<1).length,1,JSON.stringify(layout));
-            assert.ok(layout.every(e=>Math.abs(e.width-(e.active?420:240))<1),JSON.stringify(layout));
-            return layout.find(e=>e.active).id;
+            const snapshot=await evaluate('(()=>{const root='+viewport+',tiles=[...root.querySelectorAll(".agent-message-tile")];return{available:root.clientWidth,progress:Number(root.dataset.nativeProgress),snaps:JSON.parse(root.dataset.nativeSnaps),reduced:matchMedia("(prefers-reduced-motion: reduce)").matches,slides:tiles.map(e=>{const card=e.querySelector(".agent-message"),r=card.getBoundingClientRect(),transform=getComputedStyle(card).transform;return{id:e.dataset.messageId,width:r.width,height:r.height,layoutWidth:card.offsetWidth,layoutHeight:card.offsetHeight,scale:transform==="none"?1:new DOMMatrixReadOnly(transform).a,expanded:e.classList.contains("expanded")};}),active:tiles.find(e=>e.classList.contains("is-snapped")).dataset.messageId};})()');
+            assertScales([snapshot]);
+            assert.ok(snapshot.slides.every(slide=>Math.abs(slide.layoutWidth-Math.min(240,snapshot.available))<1),JSON.stringify(snapshot));
+            return snapshot.active;
+          }
+          function assertScales(samples){
+            for(const sample of samples){
+              const interval=sample.snaps.find(snap=>snap>0)??1;
+              sample.slides.forEach((slide,index)=>{
+                const snap=sample.snaps.length===1?sample.snaps[0]:sample.snaps[index];
+                const expected=sample.reduced||slide.expanded?1:1-.06*Math.min(1,Math.abs(snap-sample.progress)/interval);
+                assert.ok(Math.abs(slide.scale-expected)<.00001,'Painted emphasis must match the SAME actual native progress: '+JSON.stringify({slide,expected,progress:sample.progress}));
+                assert.ok(Math.abs(slide.width-slide.layoutWidth*slide.scale)<1&&Math.abs(slide.height-slide.layoutHeight*slide.scale)<1,'Measure actual painted width AND height, not slot sizes');
+              });
+            }
           }
           function visibleMotion(samples){
             assert.ok(samples.length>=10,'Motion needs an adequate tail of distinct rendered frames');
@@ -161,13 +275,16 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               };
               const deadline=setTimeout(()=>finish(new Error('Motion probe exceeded 5000ms with '+samples.length+' distinct rendered frames')),5000);
               const read=(frameTime,callbackTime,legacyX)=>{
-                const viewport=document.querySelector(".agent-message-viewport").getBoundingClientRect();
-                const slides=[...document.querySelectorAll(".agent-message-tile")].map(e=>{const r=e.getBoundingClientRect();return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width};});
+                const root=document.querySelector(".agent-message-viewport"),viewport=root.getBoundingClientRect();
+                const slides=[...root.querySelectorAll(".agent-message-tile")].map(e=>{const card=e.querySelector(".agent-message"),r=card.getBoundingClientRect(),slot=e.getBoundingClientRect(),transform=getComputedStyle(card).transform;return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height,layoutWidth:card.offsetWidth,layoutHeight:card.offsetHeight,scale:transform==="none"?1:new DOMMatrixReadOnly(transform).a,slotLeft:slot.left,slotRight:slot.right,expanded:e.classList.contains("expanded")};});
                 return{t:document.timeline.currentTime,frameTime,callbackTime,wallTime:performance.now(),legacyX,
                   animationTime:animation?.currentTime,animationStart:animation?.startTime,animationPending:animation?.pending,
                   translate:animation?getComputedStyle(track).translate:undefined,
                   viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
-                  active:[...document.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")};
+                  progress:Number(root.dataset.nativeProgress),snaps:JSON.parse(root.dataset.nativeSnaps),selected:Number(root.dataset.nativeSelected),reduced:matchMedia("(prefers-reduced-motion: reduce)").matches,
+                  wheelDragging:root.classList.contains("is-wheel-dragging"),dragging:root.classList.contains("is-dragging"),
+                  shrinking:root.classList.contains("shrinking-details"),reInits:window.__reInits,resizes:window.__resizes,
+                  active:[...root.querySelectorAll(".is-snapped")].map(e=>e.dataset.messageId).join(",")};
               };
               const observe=(observation,rendered=false)=>{
                 if(!Number.isFinite(observation.t))throw new Error('Document frame time must be finite');
@@ -207,7 +324,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               };
               const sample=frameTime=>{
                 if(finished)return;
-                const callbackTime=performance.now(),legacyX=\${JSON.stringify(control)}==='hitch'?document.querySelector(".agent-message-tile").getBoundingClientRect().left:undefined;
+                const callbackTime=performance.now(),legacyX=\${JSON.stringify(control)}==='hitch'?document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left:undefined;
                 // Read in the frame's animation phase; later tasks can expose a synthesized timeline tick.
                 try{
                   capture(frameTime,callbackTime,legacyX);
@@ -228,9 +345,20 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await evaluate('window.__motionActionDone=true');
             return evaluate('window.__motion');
           }
+          function visualLayout(samples,gesture){
+            assertScales(samples);
+            const errors=samples.flatMap(sample=>sample.slides.slice(1).map((slide,i)=>{
+              const before=sample.slides[i],paintedGap=slide.left-before.right,layoutGap=slide.slotLeft-before.slotRight;
+              assert.ok(paintedGap>=-1,'Painted cards must not overlap: '+gesture);
+              return Math.max(Math.abs(layoutGap-10),Math.abs(paintedGap-(layoutGap+before.layoutWidth-before.width)));
+            }));
+            const layoutError=Math.max(...errors);
+            assert.ok(layoutError<1,'Fixed native spacing and scale-derived painted gaps must agree: '+JSON.stringify({gesture,layoutError,samples}));
+            return layoutError;
+          }
           async function motion(gesture,action){
             const samples=await recordMotion(action);
-            const {speed,landmarks}=visibleMotion(samples);
+            const {speed,landmarks}=visibleMotion(samples),layoutError=visualLayout(samples,gesture);
             assert.ok(speed<6,'Native '+gesture+' must not turn a width change into a positional jump: '+JSON.stringify({speed,landmarks,samples}));
             const tail=samples.slice(-10);
             assert.ok(landmarks.every(({id,edge})=>{
@@ -238,18 +366,19 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               return Math.max(...positions)-Math.min(...positions)<1;
             }),'Transport must settle without flapping');
             assert.equal(new Set(tail.map(s=>s.active)).size,1,'Native selection must remain stable after settling');
-            console.log('Embla native motion: '+JSON.stringify({gesture,maxNormalizedStep:speed,landmarks,active:tail.at(-1).active}));
+            console.log('Embla native motion: '+JSON.stringify({gesture,maxNormalizedStep:speed,layoutError,landmarks,active:tail.at(-1).active}));
+            return samples;
           }
           async function visit(id){
             await wait('document.getAnimations().every(a=>a.playState==="finished")');
             await wait(viewport+'.getAttribute("aria-busy")==="false"');
             await carouselKey('Home');await resting();
             for(let i=0;i<8;i++){
-              const inside=await evaluate('(()=>{const r='+tile(id)+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return r.left>=v.left-1&&r.right<=v.right+1;})()');
+              const inside=await evaluate('(()=>{const r='+card(id)+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return r.left>=v.left-1&&r.right<=v.right+1;})()');
               if(inside){await resting();return;}
               await key('ArrowRight');await resting();
             }
-            throw new Error('Carousel could not reveal '+id+': '+await evaluate('JSON.stringify({left:document.querySelector(".agent-message-tile").getBoundingClientRect().left,viewport:'+viewport+'.getBoundingClientRect().toJSON(),scrollLeft:'+viewport+'.scrollLeft,focused:document.activeElement?.outerHTML,expanded:document.querySelector(".expanded")?.dataset.messageId})'));
+            throw new Error('Carousel could not reveal '+id+': '+await evaluate('JSON.stringify({left:document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left,viewport:'+viewport+'.getBoundingClientRect().toJSON(),scrollLeft:'+viewport+'.scrollLeft,focused:document.activeElement?.outerHTML,expanded:document.querySelector(".expanded")?.dataset.messageId})'));
           }
           async function mouseDrag(point,dx,dy=0){
             await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x,y:point.y});
@@ -266,6 +395,39 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await command('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x,y:point.y,button:'left',buttons:1,clickCount:1});
             await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x,y:point.y,button:'left',buttons:0,clickCount:1});
           }
+          async function preciseFlick(direction){
+            const point=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
+            for(const packet of flickTrace){
+              if(packet.delay)await delay(packet.delay);
+              window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:-direction*packet.delta,deltaY:0,
+                wheelTicksX:0,wheelTicksY:0,hasPreciseScrollingDeltas:true,canScroll:true});
+            }
+          }
+          async function completedFlick(direction){
+            await evaluate('window.__wheelPackets=[];window.__nativeGestures=[]');
+            const samples=await recordMotion(()=>preciseFlick(direction));
+            const packets=await evaluate('window.__wheelPackets');
+            const first=samples[0],last=samples.at(-1),available=first.viewport.right-first.viewport.left;
+            const range=last.slides.at(-1).slotRight-last.slides[0].slotLeft-available;
+            const travel=(first.slides[0].left-last.slides[0].left)*direction;
+            const gestures=await evaluate('window.__nativeGestures');
+            assert.ok(gestures.length>0&&gestures.every((gesture,i)=>Number.isFinite(gesture.start)&&Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),'Every native pointer phase must release in order: '+JSON.stringify(gestures));
+            const dragged=Math.max(...gestures.map(gesture=>direction===1?gesture.startLeft-gesture.minLeft:gesture.maxLeft-gesture.startLeft));
+            assert.ok(range>available*3,'Flick regression needs a real range beyond the plugin one-viewport ceiling');
+            assert.ok(packets.length>flickTrace.length/2&&packets.every(packet=>packet.mode===0&&packet.trusted&&packet.x*direction>0),'Observe actual trusted native precise pixel wheel packets: '+JSON.stringify(packets.slice(0,4)));
+            const peak=Math.max(...packets.map(packet=>Math.abs(packet.x)));
+            assert.ok(peak>Math.abs(packets[0].x)&&Math.abs(packets.at(-1).x)<peak,'Native input must contain an accelerating burst and a decaying tail');
+            assert.ok(packets.every((packet,i)=>Number.isFinite(packet.t)&&(!i||packet.t>=packets[i-1].t)),'Observed native packet times must be finite and ordered');
+            const release=gestures.at(-1),netAfterRelease=(last.progress-release.endProgress)*range*direction;
+            console.log('Precise native flick: '+JSON.stringify({direction,packets:packets.length,inputPixels:packets.reduce((n,p)=>n+Math.abs(p.x),0),range,available,dragged,travel,netAfterRelease,selected:last.selected,gestures,tailEnd:packets.at(-1).t}));
+            assert.ok(dragged>available+Math.min(240,available),'ONE active native gesture must pass the one-viewport ceiling by at least another compact card, not sum several clipped gestures: '+JSON.stringify({dragged,available,travel,gestures}));
+            assert.ok(travel>available+1,'A vigorous native flick must traverse beyond one viewport, not be clipped or snap back: '+JSON.stringify({travel,available,netAfterRelease,selected:last.selected}));
+            assert.ok(Math.abs(last.snaps[last.selected]-last.progress)*range<1,'Flick must finish at its selected settled native snap');
+            assert.ok(!last.wheelDragging&&!last.dragging&&!await evaluate('window.__transportMoving'),'Flick completion must release native and synthetic dragging');
+            assert.ok(samples.slice(-10).every(sample=>Math.abs(sample.progress-last.progress)*range<1),'Final native snap must be stable');
+            visualLayout(samples,'precise native flick');
+            return last;
+          }
           try{
             await window.loadURL('about:blank');
             window.webContents.debugger.attach('1.3');
@@ -275,21 +437,435 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.equal(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'),scenario==='reduced');
             await wait(card('reminder'));
             await wait(viewport+'.getAttribute("aria-busy")==="false"');
-            assert.equal(await magnified(),'reminder');
-            const compactGeometry=await evaluate('[...document.querySelectorAll(".agent-message-tile")].map(e=>({id:e.dataset.messageId,width:e.getBoundingClientRect().width,height:e.getBoundingClientRect().height,byline:!!e.querySelector(".message-from")}))');
+            assert.equal(await settledScale(),'reminder');
+            const compactGeometry=await evaluate('[...document.querySelectorAll(".agent-message-tile")].map(e=>{const c=e.querySelector(".agent-message"),r=c.getBoundingClientRect();return{id:e.dataset.messageId,width:r.width,height:r.height,layoutWidth:c.offsetWidth,layoutHeight:c.offsetHeight,byline:!!e.querySelector(".message-from")};})');
             console.log('Embla compact geometry: '+JSON.stringify(compactGeometry));
-            assert.ok(compactGeometry.every(e=>e.height<=112.5+.5&&!e.byline));
-            assert.ok(Math.max(...compactGeometry.map(e=>e.height))-Math.min(...compactGeometry.map(e=>e.height))<1);
+            assert.ok(compactGeometry.every(e=>e.layoutWidth===240&&e.height<=112.5+.5&&!e.byline&&e.width>=240*.94-1&&e.width<=240+1));
+            assert.ok(Math.max(...compactGeometry.map(e=>e.layoutHeight))-Math.min(...compactGeometry.map(e=>e.layoutHeight))<1,'Natural compact layout heights stay equal while painted scaling is measured separately');
             assert.ok(await evaluate('[...document.querySelectorAll(".agent-message footer")].every(f=>!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim())'));
-            if(scenario==='reduced'){
+            if(scenario==='outward'){
+              for(const [id,index,direction] of [['reminder',0,-1],['extra-4',6,1]]){
+                for(const mode of ['key','wheel','drag']){
+                  await evaluate('window.__nativeApi.scrollTo('+index+',true)');await resting();await toggle(id);
+                  await wait('document.getAnimations().every(animation=>animation.playState==="finished")');await resting();
+                  const samples=await recordMotion(async()=>{
+                    if(mode==='key')await carouselKey(direction===1?'ArrowRight':'ArrowLeft');
+                    else{
+                      const point=await evaluate('(()=>{const r='+card(id)+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+                      if(mode==='wheel')window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:-direction*120,deltaY:0,wheelTicksX:-direction,hasPreciseScrollingDeltas:false,canScroll:true});
+                      else{
+                        await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                        await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x-direction*80,y:point.y,button:'left',buttons:1});
+                        await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-direction*80,y:point.y,button:'left',buttons:0,clickCount:1});
+                      }
+                    }
+                  });
+                  let clampError=0;
+                  for(const sample of samples){
+                    const selected=sample.slides.find(slide=>slide.id===id),available=sample.viewport.right-sample.viewport.left;
+                    const range=Math.max(0,sample.slides.at(-1).slotRight-sample.slides[0].slotLeft-available);
+                    const preferred=index*250-(direction===1?0:available-(selected.slotRight-selected.slotLeft));
+                    const first=sample.viewport.left-Math.max(0,Math.min(range,preferred));
+                    clampError=Math.max(clampError,Math.abs(sample.slides[0].left-first),Math.abs(selected.left-(first+index*250)));
+                  }
+                  const last=samples.at(-1),selected=last.slides.find(slide=>slide.id===id),range=last.slides.at(-1).slotRight-last.slides[0].slotLeft-(last.viewport.right-last.viewport.left);
+                  const result={id,mode,direction,clampError,progress:last.progress,selected:last.selected,
+                    closed:last.slides.every(slide=>!slide.expanded&&slide.layoutWidth===240),
+                    visible:selected.left>=last.viewport.left-1&&selected.right<=last.viewport.right+1,
+                    released:!last.dragging&&!last.wheelDragging,edgeError:Math.abs(last.progress-(direction===1?1:0))*range};
+                  console.log('Outward intent native clamp: '+JSON.stringify(result));
+                  assert.ok(result.clampError<1&&result.closed&&result.visible&&result.released&&result.edgeError<1,'Outward intent closes without inventing motion or violating native clamp: '+JSON.stringify(result));
+                  visualLayout(samples,'outward intent '+mode);
+                }
+              }
+            }
+            if(scenario==='remove-opening'){
+              await evaluate('window.__nativeApi.scrollTo(1)');await resting();await toggle('approval');
+              await wait(tile('approval')+'.getAnimations().some(animation=>animation.playState==="running")');
               await carouselKey('ArrowRight');
-              assert.equal(await magnified(),'approval');
-              await carouselKey('ArrowLeft');await resting();assert.equal(await magnified(),'reminder');
+              await evaluate('window.__actions.approval.status="resolved"');
+              await wait('!'+tile('approval')+'&&document.querySelectorAll(".agent-message-tile").length===6');
+              await wait('document.getAnimations().every(animation=>animation.playState==="finished")');await resting();
+              await wait('!document.querySelector(".header-controls[aria-busy=true]")');
+              const before=await evaluate('({progress:Number('+viewport+'.dataset.nativeProgress),left:document.querySelector(".agent-message").getBoundingClientRect().left,shrinking:'+viewport+'.classList.contains("shrinking-details")})');
+              const next=before.progress>0?'Home':'End';
+              const samples=await recordMotion(()=>carouselKey(next)),last=samples.at(-1);
+              const result={before,next,after:{progress:last.progress,left:last.slides[0].left,selected:last.selected,shrinking:await evaluate(viewport+'.classList.contains("shrinking-details")')}};
+              console.log('Removed-opening navigation cancellation: '+JSON.stringify(result));
+              assert.ok(Math.abs(last.slides[0].left-before.left)>1&&!result.after.shrinking,'Removing the captured opening slide must cancel its wait and leave subsequent native navigation usable: '+JSON.stringify(result));
+              assert.ok(!last.slides.some(slide=>slide.expanded)&&!last.dragging&&!last.wheelDragging);
+              assert.ok(Math.abs(last.progress-last.snaps[last.selected])<.0001);
+            }
+            if(scenario==='handoff-boundary'){
+              await evaluate('window.__nativeApi.scrollTo(4)');await resting();await toggle('extra-2');
+              await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              const point=await evaluate('(()=>{const r='+card('extra-2')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+150,y:r.top+8};})()');
+              await evaluate('window.__syntheticDowns=0;window.__nativeMoves=[]');
+              let ready;
+              const samples=await recordMotion(async()=>{
+                await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x-80,y:point.y,button:'left',buttons:1});
+                await wait('!document.querySelector(".expanded")&&!'+viewport+'.classList.contains("shrinking-details")');
+                ready=await evaluate('({at:performance.now(),left:document.querySelector(".agent-message").getBoundingClientRect().left,progress:Number('+viewport+'.dataset.nativeProgress),dragging:'+viewport+'.classList.contains("is-dragging")})');
+                for(let i=1;i<=12;i++){await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x-80+12*i,y:point.y,button:'left',buttons:1});await delay(12);}
+                await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x+64,y:point.y,button:'left',buttons:0,clickCount:1});
+              });
+              const last=samples.at(-1),travel=last.slides[0].left-ready.left;
+              const result={ready,travel,selected:last.selected,progress:last.progress,dragging:last.dragging,wheelDragging:last.wheelDragging,starts:await evaluate('window.__syntheticDowns')};
+              console.log('New-boundary held reversal: '+JSON.stringify(result));
+              assert.ok(ready.progress>.999&&ready.dragging&&travel>0&&last.progress<ready.progress,'A still-held mouse must reverse natively after contraction reaches its original-direction boundary: '+JSON.stringify(result));
+              assert.equal(result.starts,1);
+              assert.ok(await evaluate('window.__nativeMoves.every(Boolean)'));
+              assert.ok(!last.slides.some(slide=>slide.expanded)&&!last.dragging&&!last.wheelDragging);
+              assert.ok(Math.abs(last.snaps[last.selected]-last.progress)*(last.slides.at(-1).slotRight-last.slides[0].slotLeft-(last.viewport.right-last.viewport.left))<1);
+            }
+            if(scenario==='flick-opening'){
+              const outcome=async(samples,id,direction)=>{
+                const evidence=await evaluate('window.__opening'),gestures=await evaluate('window.__nativeGestures');
+                const last=samples.at(-1),range=last.slides.at(-1).slotRight-last.slides[0].slotLeft-(last.viewport.right-last.viewport.left);
+                const ready=evidence.ready,remaining=ready?evidence.packets.filter(packet=>packet.at>=ready.at):[];
+                const missing=remaining.filter(packet=>!evidence.delivered.some(delivery=>delivery.ordinal===packet.ordinal&&delivery.x===packet.x&&delivery.y===packet.y&&delivery.trusted));
+                const postReInit=ready?evidence.reinits.filter(event=>event.at>=ready.at||event.seenShrink&&event.compact&&!event.shrinking):[];
+                const forward=ready&&ready.snaps.filter(snap=>(snap-ready.progress)*direction>0);
+                const tail=samples.slice(-10);
+                const peak=Math.max(...evidence.packets.map(packet=>Math.abs(packet.x)));
+                const post=ready?samples.filter(sample=>sample.wallTime>=ready.at):[];
+                let postRate=0,untrackedSteps=0;
+                for(let i=1;i<post.length;i++){
+                  const before=post[i-1],after=post[i],edges=before.slides.flatMap(slide=>['left','right'].map(edge=>({id:slide.id,edge})))
+                    .filter(({id,edge})=>[before,after].every(sample=>{
+                      const slide=sample.slides.find(value=>value.id===id);
+                      return slide[edge]>=sample.viewport.left&&slide[edge]<=sample.viewport.right&&slide.bottom>sample.viewport.top&&slide.top<sample.viewport.bottom;
+                    }));
+                  if(!edges.length)untrackedSteps++;
+                  for(const {id,edge} of edges)postRate=Math.max(postRate,Math.max(0,Math.abs(after.slides.find(slide=>slide.id===id)[edge]-before.slides.find(slide=>slide.id===id)[edge])-12)/Math.max(1,after.t-before.t));
+                }
+                const checks={ready:!!ready,shrinkBeforeNative:!!ready&&gestures.every(gesture=>gesture.start>=ready.at),
+                  packets:evidence.packets.length>flickTrace.length/2&&evidence.packets.every(packet=>packet.trusted&&packet.mode===0),
+                  fullPixelBudget:evidence.packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0)===flickTrace.reduce((sum,packet)=>sum+packet.delta,0),
+                  burstAndDecay:peak>Math.abs(evidence.packets[0]?.x)&&Math.abs(evidence.packets.at(-1)?.x)<peak,
+                  nativePhases:(!remaining.length||gestures.length>0)&&gestures.every((gesture,i)=>Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),
+                  delivery:missing.length===0,noPostReadyReInit:postReInit.length===0,
+                  postCompactMotion:post.length>1&&untrackedSteps===0&&postRate<6,
+                  direction:!!ready&&(forward.length?forward.some(snap=>Math.abs(snap-last.progress)*range<1)
+                    &&(ready.firstLeft-last.slides[0].left)*direction>0:last.slides.every(slide=>slide.left>=last.viewport.left-1&&slide.right<=last.viewport.right+1)),
+                  compact:last.slides.every(slide=>!slide.expanded&&slide.layoutWidth===240),
+                  released:!last.dragging&&!last.wheelDragging,
+                  snap:Math.abs(last.snaps[last.selected]-last.progress)*range<1,
+                  stable:tail.length===10&&tail.every(sample=>Math.abs(sample.progress-last.progress)*range<1),
+                  noAnimation:!await evaluate('document.getAnimations().some(animation=>animation.playState==="running")')};
+                const pixels=packets=>packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0);
+                const report={id,direction,checks,ready,gestures,postReInit,postRate,untrackedSteps,
+                  packetBudget:{total:{count:evidence.packets.length,pixels:pixels(evidence.packets)},
+                    before:{count:evidence.packets.length-remaining.length,pixels:pixels(evidence.packets)-pixels(remaining)},
+                    after:{count:remaining.length,pixels:pixels(remaining),missing:missing.map(packet=>packet.ordinal)}},
+                  fromReadiness:ready?(ready.firstLeft-last.slides[0].left)*direction:null,
+                  fromPointer:gestures.length?(gestures[0].startLeft-last.slides[0].left)*direction:null,
+                  selected:last.selected,progress:last.progress,snapError:Math.abs(last.snaps[last.selected]-last.progress)*range};
+                console.log('Opening-time native outcome: '+JSON.stringify(report));
+                assert.ok(Object.values(checks).every(Boolean),'Opening input must shrink, deliver and complete native navigation: '+JSON.stringify(report));
+                visualLayout(samples,'precise input during opening');
+              };
+              for(const [id,index,direction] of [['reminder',0,1],['extra-10',12,-1]]){
+                await evaluate('window.__nativeApi.scrollTo('+index+')');await resting();
+                await toggle(id);await wait(tile(id)+'.classList.contains("expanded")');
+                await evaluate('window.__nativeGestures=[];window.__wheelPackets=[];window.__opening={align:'+JSON.stringify(direction===1?'start':'end')+',packets:[],delivered:[],reinits:[],seenShrink:false,ready:null}');
+                const samples=await recordMotion(()=>preciseFlick(direction));
+                await outcome(samples,id,direction);
+              }
+            }
+            if(scenario==='short-row'){
+              await evaluate('window.__savedExtras=window.__actions.extras;window.__actions.extras=[]');await wait('document.querySelectorAll(".agent-message-tile").length===2');await settledScale();
+              const close=async(id,keyName,preceding,mode='key')=>{
+                await toggle(id);await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+                const samples=await recordMotion(async()=>{
+                  if(mode==='key')await carouselKey(keyName);
+                  else if(mode==='drag'){
+                    const point=await evaluate('(()=>{const r='+card(id)+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+150,y:r.top+8};})()');
+                    await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                    await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x+80,y:point.y,button:'left',buttons:1});
+                    await wait('!document.querySelector(".expanded")&&!'+viewport+'.classList.contains("shrinking-details")');
+                    assert.ok(!await evaluate(viewport+'.classList.contains("is-dragging")'),'All-fit compact geometry has no native drag range to hand off');
+                    await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x+80,y:point.y,button:'left',buttons:0,clickCount:1});
+                  }
+                  else{const point=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+100,y:r.top+15};})()');
+                    window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:120,deltaY:0,wheelTicksX:1,hasPreciseScrollingDeltas:false,canScroll:true});}
+                });
+                const frames=samples.filter(sample=>sample.shrinking);
+                for(const frame of samples){
+                  const selected=frame.slides.find(slide=>slide.id===id);
+                  const expected=Math.min(samples[0].slides.find(slide=>slide.id===id).right,frame.viewport.left+preceding+selected.width);
+                  assert.ok(Math.abs(selected.right-expected)<1,'Pin the actual right edge until native start containment legitimately clamps it: '+JSON.stringify({selected,expected,frame}));
+                }
+                for(const frame of samples){
+                  const selected=frame.slides.find(slide=>slide.id===id);
+                  const expectedTrack=frame.viewport.left-Math.max(0,preceding+selected.width-(frame.viewport.right-frame.viewport.left));
+                  assert.ok(Math.abs(frame.slides[0].slotLeft-expectedTrack)<1,'Actual track displacement must exactly match the pinned shrink and native clamp, not an unexplained rebase');
+                }
+                const rawRate=Math.max(0,...samples.slice(1).map((sample,i)=>Math.max(0,Math.abs(sample.slides[0].slotLeft-samples[i].slides[0].slotLeft)-12)/Math.max(1,sample.t-samples[i].t)));
+                const navigationRate=Math.max(0,...samples.slice(1).map((sample,i)=>sample.shrinking||samples[i].shrinking?0:Math.max(0,Math.abs(sample.slides[0].slotLeft-samples[i].slides[0].slotLeft)-12)/Math.max(1,sample.t-samples[i].t)));
+                assert.ok(navigationRate<6,'Native navigation after intentional width contraction retains the unchanged motion bound');
+                console.log('Contained shrink: '+JSON.stringify({id,preceding,mode,rawRate,navigationRate,frames:frames.map(frame=>({t:frame.t,width:frame.slides.find(slide=>slide.id===id).width,track:frame.slides[0].slotLeft,rendered:frame.rendered,resizes:frame.resizes}))}));
+                const last=samples.at(-1);
+                assert.ok(!last.slides.some(slide=>slide.expanded)&&!last.dragging&&!last.wheelDragging);
+                return last;
+              };
+              let last=await close('approval','ArrowLeft',250);
+              assert.ok(last.slides.every(slide=>slide.left>=last.viewport.left-1&&slide.right<=last.viewport.right+1),'Both compact cards fit visibly without invented scroll range');
+              last=await close('approval','ArrowLeft',250,'wheel');
+              assert.ok(last.slides.every(slide=>slide.left>=last.viewport.left-1&&slide.right<=last.viewport.right+1));
+              last=await close('approval','ArrowLeft',250,'drag');
+              assert.ok(last.slides.every(slide=>slide.left>=last.viewport.left-1&&slide.right<=last.viewport.right+1));
+              await evaluate('window.__actions.extras=window.__savedExtras;document.querySelector("main").style.maxWidth="none"');
+              window.setContentSize(1400,800);await wait('innerWidth===1400');await resting();
+              await evaluate('window.__nativeApi.scrollTo(3)');await resting();
+              last=await close('extra-1','ArrowLeft',750);
+              const selected=last.slides.find(slide=>slide.id==='extra-1');
+              assert.ok(selected.left>=last.viewport.left-1&&selected.right<=last.viewport.right+1,'A wider viewport clamps the requested pin without clipping the resulting compact card');
+              await command('Emulation.setEmulatedMedia',{features:[{name:'prefers-reduced-motion',value:'reduce'}]});await frames();
+              await toggle('extra-1');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              await carouselKey('ArrowLeft');await wait('!document.querySelector(".expanded")');await resting();
+              assert.equal(await evaluate('document.getAnimations().some(a=>a.playState==="running")'),false);
+              assert.ok(!await evaluate(viewport+'.classList.contains("is-dragging")'));
+            }
+            if(scenario==='touch'){
+              await command('Emulation.setTouchEmulationEnabled',{enabled:true,maxTouchPoints:1});
+              await evaluate('window.__touchPackets=[];for(const type of ["touchstart","touchmove","touchend","touchcancel"])document.addEventListener(type,event=>window.__touchPackets.push({type:event.type,trusted:event.isTrusted,target:event.target.className,points:event.touches.length}),true)');
+              const touch=async()=>{
+                const point=await evaluate('(()=>{const r='+card('reminder')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+                await command('Input.dispatchTouchEvent',{type:'touchStart',touchPoints:[point]});
+                for(let i=1;i<=12;i++){await command('Input.dispatchTouchEvent',{type:'touchMove',touchPoints:[{x:point.x-240*i/12,y:point.y}]});await delay(12);}
+                await command('Input.dispatchTouchEvent',{type:'touchEnd',touchPoints:[]});
+              };
+              const before=await firstLeft();await recordMotion(touch);
+              assert.ok(await firstLeft()<before-100,'A genuine native touch swipe still moves compact transport: '+JSON.stringify(await evaluate('window.__touchPackets')));
+              await carouselKey('Home');await settledScale();await toggle('reminder');await wait(tile('reminder')+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              const expandedLeft=await firstLeft(),expandedTouch=await recordMotion(touch);
+              const touchEvidence={peakTravel:Math.max(...expandedTouch.map(sample=>expandedLeft-sample.slides[0].left)),finalLeft:await firstLeft(),expanded:await evaluate(tile('reminder')+'.classList.contains("expanded")'),selected:expandedTouch.at(-1).selected,packets:await evaluate('window.__touchPackets')};
+              console.log('Native touch preservation: '+JSON.stringify(touchEvidence));
+              assert.ok(touchEvidence.peakTravel>10&&touchEvidence.expanded,'Native expanded touch behavior is preserved; a valid native snap correction is not auto-collapse: '+JSON.stringify(touchEvidence));
+              assert.ok(!await evaluate(viewport+'.classList.contains("is-dragging")'));
+            }
+            if(scenario==='handoff'){
+              const open=async(id,index)=>{
+                await evaluate('window.__nativeApi.scrollTo('+index+')');await resting();await toggle(id);
+                await wait(tile(id)+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+                return evaluate('(()=>{const r='+card(id)+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+100,y:r.top+8};})()');
+              };
+              let point=await open('reminder',0);
+              const finite=await recordMotion(async()=>window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:-120,deltaY:0,wheelTicksX:-1,hasPreciseScrollingDeltas:false,canScroll:true}));
+              assert.ok(!finite.at(-1).slides[0].expanded&&finite.at(-1).selected===1,'The first finite wheel must close and continue without a second packet');
+              point=await open('reminder',0);
+              const fast=await recordMotion(async()=>{
+                await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x-144,y:point.y,button:'left',buttons:1});
+                assert.ok(await evaluate(viewport+'.classList.contains("shrinking-details")||!!document.querySelector(".expanded")'),'The fast-release stimulus must actually finish before compact readiness');
+                await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-144,y:point.y,button:'left',buttons:0,clickCount:1});
+              });
+              console.log('Fast drag handoff: '+JSON.stringify({selected:fast.at(-1).selected,progress:fast.at(-1).progress,dragging:fast.at(-1).dragging}));
+              assert.ok(!fast.at(-1).slides[0].expanded&&fast.at(-1).selected===1&&!fast.at(-1).dragging,'A drag ending before shrink must still perform its requested navigation');
+              point=await open('extra-4',6);
+              await evaluate('window.__syntheticDowns=0;window.__nativeMoves=[]');
+              const held=await recordMotion(async()=>{
+                await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                for(let i=1;i<=5;i++){await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x+80*i,y:point.y,button:'left',buttons:1});await delay(12);}
+                await wait('!document.querySelector(".expanded")&&!'+viewport+'.classList.contains("shrinking-details")');
+                for(let i=1;i<=12;i++){await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x+400+12*i,y:point.y,button:'left',buttons:1});await delay(12);}
+                await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x+544,y:point.y,button:'left',buttons:0,clickCount:1});
+              });
+              const last=held.at(-1);
+              console.log('Held drag handoff: '+JSON.stringify({selected:last.selected,progress:last.progress,dragging:last.dragging}));
+              assert.ok(!last.slides[6].expanded&&last.progress<.99&&!last.dragging,'A still-held real pointer must continue natively and release after shrink');
+              const trackRate=Math.max(0,...held.slice(1).map((sample,i)=>Math.max(0,Math.abs(sample.slides[0].slotLeft-held[i].slides[0].slotLeft)-12)/Math.max(1,sample.t-held[i].t)));
+              assert.ok(trackRate<6,'Substantial pre-shrink motion must not become a fresh-timestamp teleport: '+JSON.stringify({trackRate,samples:held}));
+              assert.ok(Math.abs(last.snaps[last.selected]-last.progress)<.0001);
+              assert.equal(await evaluate('window.__syntheticDowns'),1,'A held real mouse needs exactly one public gesture-start handoff');
+              assert.ok(await evaluate('window.__nativeMoves.length>12&&window.__nativeMoves.every(Boolean)'),'All post-start movement remains actual native input');
+              assert.equal(await evaluate('window.__actions.statuses.length'),0);
+            }
+            if(scenario==='handoff-cleanup'){
+              const start=async()=>{
+                await carouselKey('Home');await settledScale();await toggle('reminder');
+                await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+                const point=await evaluate('(()=>{const r='+card('reminder')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+150,y:r.top+8};})()');
+                await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x-80,y:point.y,button:'left',buttons:1});
+                await wait('!'+viewport+'.classList.contains("shrinking-details")&&!document.querySelector(".expanded")&&'+viewport+'.classList.contains("is-dragging")');
+                return point;
+              };
+              let point=await start();
+              await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-80,y:point.y,button:'left',buttons:0,clickCount:1});await resting();
+              assert.equal(await settledScale(),'approval','A held release without a further move still completes its remembered intent');
+              point=await start();await key('Escape');
+              await wait('!'+viewport+'.classList.contains("is-dragging")');
+              await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-80,y:point.y,button:'left',buttons:0,clickCount:1});await resting();
+              point=await start();
+              await evaluate('dispatchEvent(new Event("blur"))');
+              await wait('window.__blurEvents>0&&!'+viewport+'.classList.contains("is-dragging")');
+              await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-80,y:point.y,button:'left',buttons:0,clickCount:1});
+              point=await start();
+              await command('Input.dispatchMouseEvent',{type:'mousePressed',x:point.x-50,y:point.y,button:'left',buttons:1,clickCount:1});
+              await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-50,y:point.y,button:'left',buttons:0,clickCount:1});
+              await wait('!'+viewport+'.classList.contains("is-dragging")');await resting();
+              if(await evaluate('!!document.querySelector(".expanded")')){await toggle('reminder');await wait('!document.querySelector(".expanded")');await resting();}
+              point=await start();
+              await evaluate('window.__actions.showCarousel=false');await wait('!document.querySelector(".agent-message-viewport")');
+              await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-80,y:point.y,button:'left',buttons:0,clickCount:1});
+              await evaluate('window.__actions.showCarousel=true');await wait(viewport+'.getAttribute("aria-busy")==="false"');
+              assert.equal(await settledScale(),'reminder');
+              assert.ok(!await evaluate('!!document.querySelector(".header-controls[aria-busy=true]")'),'Destroyed disclosure work must not lock a recreated row');
+              await carouselKey('ArrowRight');assert.equal(await settledScale(),'approval','A recreated instance accepts fresh input without a held class');
+              assert.ok(!await evaluate(viewport+'.classList.contains("is-dragging")'));
+            }
+            if(scenario==='opening-input'){
+              await toggle('reminder');await wait(tile('reminder')+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              await toggle('reminder');await wait('!document.querySelector(".expanded")');await settledScale();
+              await toggle('reminder');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              const before=await firstLeft(),point=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+100,y:r.top+30};})()');
+              window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:0,deltaY:-180,hasPreciseScrollingDeltas:true,canScroll:true});
+              await wait('scrollY>0');assert.ok(await evaluate(tile('reminder')+'.classList.contains("expanded")'));assert.ok(Math.abs((await firstLeft())-before)<1);
+              await evaluate('scrollTo(0,0)');await menu('reminder');
+              assert.ok(await evaluate(tile('reminder')+'.classList.contains("expanded")'));await key('Escape');
+              await toggle('reminder');await wait('!document.querySelector(".expanded")');await settledScale();
+              await toggle('reminder');
+              await carouselKey('End');await wait('!document.querySelector(".expanded")');await settledScale();
+              assert.equal(await evaluate('Number('+viewport+'.dataset.nativeSelected)'),6,'End arriving during opening must wait for actual disclosure completion and still navigate');
+              await toggle('extra-4');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              await carouselKey('Home');await settledScale();assert.equal(await evaluate('Number('+viewport+'.dataset.nativeSelected)'),0);
+              await carouselKey('ArrowRight');await settledScale();await toggle('approval');
+              await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              const drag=await evaluate('(()=>{const r='+card('approval')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+150,y:r.top+8};})()');
+              await recordMotion(async()=>{
+                await command('Input.dispatchMouseEvent',{type:'mousePressed',...drag,button:'left',buttons:1,clickCount:1});
+                await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:drag.x-40,y:drag.y,button:'left',buttons:1});await delay(35);
+                await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:drag.x+50,y:drag.y,button:'left',buttons:1});
+                await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:drag.x+50,y:drag.y,button:'left',buttons:0,clickCount:1});
+              });
+              assert.equal(await settledScale(),'reminder','Reversal during shrink must retain the latest fast-drag direction');
+              assert.equal(await evaluate('window.__actions.statuses.length'),0);
+            }
+            if(scenario==='flick-open'){
+              await toggle('reminder');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              await completedFlick(1);
+              await evaluate('window.__nativeApi.scrollTo(12)');await resting();await toggle('extra-10');
+              await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+              await completedFlick(-1);
+            }
+            if(scenario==='sequence'){
+              const results=[];
+              for(const [id,index,keyName] of [['reminder',0,'ArrowRight'],['extra-1',3,'ArrowRight'],['extra-1',3,'ArrowLeft'],['extra-4',6,'ArrowLeft']]){
+                await evaluate('window.__nativeApi.scrollTo('+index+')');await resting();
+                await toggle(id);await wait(tile(id)+'.classList.contains("expanded")');
+                await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
+                const samples=await recordMotion(()=>carouselKey(keyName));
+                const edge=keyName==='ArrowRight'?'left':'right',first=samples[0],last=samples.at(-1),start=first.slides.find(slide=>slide.id===id);
+                const shrinking=samples.filter(sample=>sample.shrinking);
+                const pinnedError=Math.max(0,...shrinking.map(sample=>Math.abs(sample.slides.find(slide=>slide.id===id)[edge]-start[edge])));
+                const maxTrackRate=Math.max(0,...samples.slice(1).map((sample,i)=>Math.max(0,Math.abs(sample.slides[0].slotLeft-samples[i].slides[0].slotLeft)-12)/Math.max(1,sample.t-samples[i].t)));
+                const trace=shrinking.map(sample=>{const card=sample.slides.find(slide=>slide.id===id);return{t:sample.t,width:card.width,left:card.left,right:card.right,track:sample.slides[0].slotLeft,reInits:sample.reInits,resizes:sample.resizes,rendered:sample.rendered};});
+                const result={id,keyName,edge,pinnedError,maxTrackRate,frames:shrinking.length,trace,
+                  finalExpanded:last.slides.find(slide=>slide.id===id).expanded,selected:last.selected,progress:last.progress,
+                  settled:Math.abs(last.snaps[last.selected]-last.progress)<.0001};
+                results.push(result);console.log('Resize-corrected pinned shrink: '+JSON.stringify(result));await settledScale();
+              }
+              assert.ok(results.every(result=>result.frames>1&&result.trace.some(frame=>frame.width<500)),'Observe actual visible shrink, including near-compact geometry');
+              assert.ok(results.every(result=>result.pinnedError<1),'The real pinned article edge must stay fixed after native resize correction: '+JSON.stringify(results));
+              assert.ok(results.every(result=>result.maxTrackRate<6),'Shrink and retained native alignment must not teleport the actual track: '+JSON.stringify(results));
+              assert.ok(results.every(result=>!result.finalExpanded&&result.settled));
+            }
+            if(scenario==='flick-boundary'){
+              await evaluate('window.__nativeApi.scrollTo(6)');await resting();
+              const edge=await completedFlick(-1);
+              assert.equal(edge.selected,0,'A flick through the beginning must settle at that exact native edge');
+              await evaluate('window.__nativeApi.scrollTo(6)');await resting();
+              const point=await evaluate('(()=>{const r='+card('extra-4')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+              const correction=await motion('native snap correction',()=>mouseDrag(point,-40));
+              const first=correction[0],last=correction.at(-1);
+              assert.ok(correction.some(sample=>sample.slides[0].left<first.slides[0].left-10),'Observe actual forward drag before native snap correction');
+              assert.ok(Math.abs(last.slides[0].left-first.slides[0].left)<1&&last.selected===6,'A small genuine drag may correctly snap back instead of having positive net coast');
+              assert.ok(!last.wheelDragging&&!last.dragging);
+            }
+            if(scenario==='flick'){
+              await completedFlick(1);
+              await completedFlick(-1);
+              await evaluate('window.__wheelPackets=[]');
+              const repeated=await recordMotion(async()=>{await preciseFlick(1);await preciseFlick(-1);});
+              const last=repeated.at(-1);
+              assert.ok(!last.wheelDragging&&!last.dragging&&!await evaluate('window.__transportMoving'));
+              assert.ok(Math.abs(last.snaps[last.selected]-last.progress)<.0001,'Repeated reversal must complete at its selected native snap');
+              assert.ok(repeated.some((sample,i)=>i&&sample.progress>repeated[i-1].progress+.001)&&repeated.some((sample,i)=>i&&sample.progress<repeated[i-1].progress-.001),'Repeated native flicks must actually travel in both directions');
+              visualLayout(repeated,'repeated precise flick reversal');
+              await carouselKey('End');await settledScale();
+              const edge=await recordMotion(()=>preciseFlick(1));
+              assert.ok(Math.abs(edge.at(-1).progress-1)<.0001&&!edge.at(-1).wheelDragging&&!edge.at(-1).dragging,'A precise flick into the native end edge must settle and release dragging');
+              visualLayout(edge,'precise native end containment');
+              await completedFlick(-1);
+              await carouselKey('Home');await settledScale();
+              const before=await firstLeft(),point=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
+              for(let i=0;i<3;i++){window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:-120,deltaY:0,wheelTicksX:-1,hasPreciseScrollingDeltas:false,canScroll:true});await delay(25);}
+              await resting();assert.ok(await firstLeft()<before-100,'Discrete native wheel ticks still move the carousel');
+              const beforeVertical=await firstLeft();
+              window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:0,deltaY:-180,wheelTicksY:0,hasPreciseScrollingDeltas:true,canScroll:true});
+              await wait('scrollY>0');await resting();
+              assert.ok(Math.abs((await firstLeft())-beforeVertical)<1,'Vertical native wheel remains page scrolling');
+            }
+            if(scenario==='response'){
+              const far=await recordMotion(()=>carouselKey('End'));visualLayout(far,'far selected destination');
+              const early=far.find(sample=>sample.selected===6&&sample.progress>.001&&sample.progress<.2);
+              assert.ok(early&&early.slides[6].scale<.96&&early.slides[0].scale>early.slides[6].scale,'A far selected target must not gain emphasis ahead of its actual physical progress');
+              const stationary=await recordMotion(async()=>{});
+              assert.ok(stationary.every(sample=>Math.abs(sample.progress-stationary[0].progress)<1e-9&&sample.slides.every((slide,index)=>slide.scale===stationary[0].slides[index].scale)),'Steady native progress must stop all emphasis changes without a later animation');
+              await settledScale();await carouselKey('Home');await settledScale();
+              const point=await evaluate('(()=>{const r='+card('approval')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+              const partial=await motion('partial drag and reversal',async()=>{
+                await command('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+                for(const dx of [-24,-48,-72,-96,-72,-48,-24]){await command('Input.dispatchMouseEvent',{type:'mouseMoved',x:point.x+dx,y:point.y,button:'left',buttons:1});await delay(12);}
+                await command('Input.dispatchMouseEvent',{type:'mouseReleased',x:point.x-24,y:point.y,button:'left',buttons:0,clickCount:1});
+              });
+              assert.ok(partial.some((sample,i)=>i&&sample.progress>partial[i-1].progress+.001)&&partial.some((sample,i)=>i&&sample.progress<partial[i-1].progress-.001),'Native progress must be observed in both directions during partial dragging');
+              assert.ok(partial.some(sample=>sample.selected===0&&sample.progress>.02&&sample.slides[0].scale<.999),'Emphasis must follow partial physical dragging even before destination selection changes');
+              await settledScale();await carouselKey('Home');await settledScale();
+              await motion('rapid selection retarget',async()=>{await carouselKey('ArrowRight');await key('ArrowRight');await key('ArrowLeft');});
+            }
+            if(scenario==='layout'){
+              const packing={};
+              packing.end=visualLayout(await recordMotion(()=>carouselKey('End')),'native end selection');await settledScale();
+              packing.open=visualLayout(await recordMotion(async()=>{await toggle('extra-4');await wait(tile('extra-4')+'.classList.contains("expanded")');}),'inline opening');
+              assert.ok(await evaluate('Math.abs('+card('extra-4')+'.getBoundingClientRect().width-'+viewport+'.clientWidth)<1'));
+              packing.close=visualLayout(await recordMotion(async()=>{await toggle('extra-4');await wait('!document.querySelector(".expanded")');}),'inline collapse');await settledScale();
+              packing.narrow=visualLayout(await recordMotion(async()=>{window.setContentSize(340,800);await wait('innerWidth===340');}),'responsive narrowing');
+              await carouselKey('End');await settledScale();
+              assert.ok(await evaluate('(()=>{const r='+card('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-Math.min(240,v.width))<1&&Math.abs(r.right-v.right)<1;})()'),'Narrow native end contains the actual full-scale compact card');
+              packing.wide=visualLayout(await recordMotion(async()=>{window.setContentSize(1000,800);await wait('innerWidth===1000');}),'responsive restoration');
+              await carouselKey('Home');await settledScale();
+              await evaluate('window.__actions.secondary=true');await wait('document.querySelector(".secondary .agent-message-viewport")?.getAttribute("aria-busy")==="false"');
+              const mainBefore=await evaluate('({progress:Number(document.querySelector("main .agent-message-viewport").dataset.nativeProgress),widths:[...document.querySelectorAll("main .agent-message")].map(e=>e.getBoundingClientRect().width)})');
+              await evaluate('document.querySelector(".secondary .agent-message-viewport").focus()');await key('ArrowRight');
+              await wait('document.querySelector(".secondary .is-snapped")?.dataset.messageId==="secondary-extra-1"');
+              const instances=await evaluate('new Promise(resolve=>{const a=[];const sample=()=>{a.push(["main",".secondary"].map(scope=>{const root=document.querySelector(scope),cards=[...root.querySelectorAll(".agent-message")].map(e=>{const r=e.getBoundingClientRect();return{left:r.left,right:r.right,width:r.width};});return{progress:Number(root.querySelector(".agent-message-viewport").dataset.nativeProgress),cards};}));if(a.length<20)requestAnimationFrame(sample);else resolve(a);};sample();})');
+              assert.ok(instances.every(pair=>pair[0].progress===mainBefore.progress&&pair[0].cards.every((card,index)=>Math.abs(card.width-mainBefore.widths[index])<.001)),'The second carousel must not mutate the first instance progress/scale');
+              assert.ok(instances.every(pair=>pair.every(row=>row.cards.slice(1).every((card,i)=>card.left>=row.cards[i].right))),'Independent instances retain non-overlapping painted cards');
+              assert.ok(instances.at(-1)[1].cards[1].width>instances[0][1].cards[1].width,'The second instance scales from its own actual moving progress');
+              await key('ArrowLeft');await evaluate('window.__actions.secondary=false');await wait('!document.querySelector(".secondary")');
+              await carouselKey('ArrowRight');assert.equal(await settledScale(),'approval','Removing another moving carousel leaves this native instance functional');
+              await evaluate('window.__actions.secondary=true');await wait('document.querySelector(".secondary .is-snapped")?.dataset.messageId==="secondary-extra-0"');
+              await wait('Math.abs(document.querySelector(".secondary .agent-message").getBoundingClientRect().width-240)<1');
+              assert.equal(await evaluate('Number(document.querySelector(".secondary .agent-message-viewport").dataset.nativeProgress)'),0,'A recreated carousel starts with its own progress state');
+              await evaluate('window.__actions.secondary=false');await wait('!document.querySelector(".secondary")');
+              assert.equal(await evaluate('window.__actions.statuses.length'),0);
+              console.log('Fixed layout / painted-gap errors: '+JSON.stringify(packing));
+            }
+            if(scenario==='reduced'){
+              const reducedGaps={};
+              reducedGaps.right=visualLayout(await recordMotion(()=>carouselKey('ArrowRight')),'initial reduced-motion Right');
+              assert.equal(await settledScale(),'approval');
+              reducedGaps.left=visualLayout(await recordMotion(()=>carouselKey('ArrowLeft')),'initial reduced-motion Left');await resting();assert.equal(await settledScale(),'reminder');
               await visit('extra-4');await toggle('extra-4');
               await wait(tile('extra-4')+'.classList.contains("expanded")');await resting();
-              assert.ok(await evaluate('(()=>{const r='+tile('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-v.width)<1&&Math.abs(r.left-v.left)<1;})()'));
+              assert.ok(await evaluate('(()=>{const r='+card('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-v.width)<1&&Math.abs(r.left-v.left)<1;})()'));
               assert.equal(await evaluate('document.getAnimations().some(a=>a.playState==="running")'),false);
-              await toggle('extra-4');await wait('!document.querySelector(".expanded")');await magnified();
+              await toggle('extra-4');await wait('!document.querySelector(".expanded")');await settledScale();
+              console.log('Reduced-motion gap errors: '+JSON.stringify(reducedGaps));
             }
             if(scenario==='transport'){
             const duplicated=await recordMotion(async()=>{},'duplicate');
@@ -331,12 +907,12 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(jumpRate>=6,'A deliberate visible positional jump must still fail the unchanged motion limit');
             await frames();
             const initial=await firstLeft();
-            await carouselKey('ArrowRight');await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));
+            await carouselKey('ArrowRight');await wait('document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left < '+(initial-100));
             await resting();assert.equal(await evaluate(viewport+'.scrollLeft'),0,'Embla transport uses transforms, not native horizontal scrolling');
-            await carouselKey('ArrowLeft');await wait('Math.abs(document.querySelector(".agent-message-tile").getBoundingClientRect().left-'+initial+')<1');
+            await carouselKey('ArrowLeft');await wait('Math.abs(document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left-'+initial+')<1');
             await carouselKey('End');await resting();
-            assert.equal(await magnified(),'extra-4');
-            assert.ok(await evaluate('(()=>{const r='+tile('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'));
+            assert.equal(await settledScale(),'extra-4');
+            assert.ok(await evaluate('(()=>{const r='+card('extra-4')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'));
             await carouselKey('Home');await resting();
             const wheelPoint=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
             await motion('horizontal wheel',async()=>{for(let i=0;i<3;i++){
@@ -344,53 +920,59 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               if(i===0)await evaluate('requestAnimationFrame(()=>{const end=performance.now()+75;while(performance.now()<end){}});void 0');
               await delay(25);
             }});
-            await magnified();
-            await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
+            await settledScale();
+            await wait('document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left < '+(initial-100));await resting();
             const beforeVertical=await firstLeft();
             await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:0,deltaY:180});
             await wait('scrollY>0');await resting();
             assert.ok(Math.abs((await firstLeft())-beforeVertical)<1,'Vertical wheel remains page scrolling');
             await evaluate('scrollTo(0,0)');await carouselKey('Home');await resting();
-            await magnified();await carouselKey('ArrowRight');
-            await wait('[...document.querySelectorAll(".agent-message-tile")].some(e=>e.getAnimations().some(a=>a.playState==="running"))');
-            const interrupted=await evaluate('document.querySelector(".is-snapped").dataset.messageId');
+            await settledScale();await carouselKey('ArrowRight');
+            await wait('window.__transportMoving');
+            const interrupted=await firstLeft();
             await motion('wheel during magnification',async()=>{for(let i=0;i<3;i++){await command('Input.dispatchMouseEvent',{type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0});await delay(25);}});
-            assert.notEqual(await magnified(),interrupted,'Wheel input during width transition must advance native selection');
-            await magnified();await carouselKey('Home');await magnified();
+            await settledScale();
+            assert.ok(await firstLeft()<interrupted-100,'Wheel input interrupting a coast must continue actual native movement');
+            await settledScale();await carouselKey('Home');await settledScale();
             await carouselKey('ArrowRight');
-            await wait('[...document.querySelectorAll(".agent-message-tile")].some(e=>e.getAnimations().some(a=>a.playState==="running"))');
+            await wait('window.__transportMoving');
             const shortDrag=await evaluate('(()=>{const r='+card('approval')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+            assert.ok(await evaluate(viewport+'.getBoundingClientRect().left-'+card('reminder')+'.getBoundingClientRect().left<125'),'Interrupt the coast while its physical position is still nearest the first native snap');
             await motion('short drag during magnification',()=>mouseDrag(shortDrag,-20));
-            assert.equal(await magnified(),'approval','A short interrupted drag keeps its native snap without a reinitialization jump');
-            await carouselKey('Home');await magnified();
+            assert.equal(await settledScale(),'reminder','Interrupting an early coast preserves the nearest native snap without a reinitialization jump');
+            await carouselKey('ArrowRight');await settledScale();
+            const alignedDrag=await evaluate('(()=>{const r='+card('approval')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
+            await motion('short drag from aligned snap',()=>mouseDrag(alignedDrag,-20));
+            assert.equal(await settledScale(),'approval','A short interrupted drag keeps its native snap without a reinitialization jump');
+            await carouselKey('Home');await settledScale();
             const dragPoint=await evaluate('(()=>{const r='+card('extra-0')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
             await motion('title drag',()=>mouseDrag(dragPoint,-300));
-            await magnified();
-            await wait('document.querySelector(".agent-message-tile").getBoundingClientRect().left < '+(initial-100));await resting();
+            await settledScale();
+            await wait('document.querySelector(".agent-message-tile .agent-message").getBoundingClientRect().left < '+(initial-100));await resting();
             assert.equal(await evaluate('document.querySelector(".expanded")'),null,'Dragging a title must not expand it');
             assert.equal(await evaluate('window.__actions.statuses.length'),0);
             }
             if(scenario==='inline'){
             const dragPoint=await evaluate('(()=>{const r='+card('extra-0')+'.querySelector(".message-title").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+8};})()');
-            await mouseDrag(dragPoint,-300);await magnified();
+            await mouseDrag(dragPoint,-300);await settledScale();
             assert.equal(await evaluate('document.querySelector(".expanded")'),null,'A preceding drag must not expand before inline interactions');
             assert.equal(await evaluate('window.__actions.statuses.length'),0);
             for(const id of ['reminder','extra-1','extra-4']){
               await visit(id);await toggle(id);
               await wait(tile(id)+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
               assert.ok(await evaluate(card(id)+'.querySelector(".message-from")!==null'),'Expanded cards restore their agent byline');
-              assert.ok(await evaluate('(()=>{const r='+tile(id)+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-v.width)<1&&Math.abs(r.left-v.left)<1&&Math.abs(r.right-v.right)<1;})()'),
+              assert.ok(await evaluate('(()=>{const r='+card(id)+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.width-v.width)<1&&Math.abs(r.left-v.left)<1&&Math.abs(r.right-v.right)<1;})()'),
                 'First, middle and last expanded cards fill/align the real viewport');
-              const positions=await evaluate('new Promise(resolve=>{const a=[];const tick=()=>{a.push('+tile(id)+'.getBoundingClientRect().left);if(a.length<12)requestAnimationFrame(tick);else resolve(a);};tick();})');
+              const positions=await evaluate('new Promise(resolve=>{const a=[];const tick=()=>{a.push('+card(id)+'.getBoundingClientRect().left);if(a.length<12)requestAnimationFrame(tick);else resolve(a);};tick();})');
               assert.ok(Math.max(...positions)-Math.min(...positions)<1,'Expanded transport must not flap after settling');
               if(id==='extra-4'){
                 window.setContentSize(640,780);await wait('innerWidth===640');await resting();
-                await wait('Math.abs('+tile(id)+'.getBoundingClientRect().width-'+viewport+'.clientWidth)<1');
+                await wait('Math.abs('+card(id)+'.getBoundingClientRect().width-'+viewport+'.clientWidth)<1');
                 assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true);
                 window.setContentSize(1000,800);await wait('innerWidth===1000');await resting();
               }
               await toggle(id);await wait('!'+tile(id)+'.classList.contains("expanded")');await wait('document.getAnimations().every(a=>a.playState==="finished")');await resting();
-              assert.equal(await magnified(),id,'Collapse returns to the native active magnified card');
+              assert.equal(await settledScale(),id,'Collapse returns to the native snap with progress-driven compact emphasis');
               assert.equal(await evaluate(card(id)+'.querySelector(".message-from")'),null);
             }
             }
@@ -400,7 +982,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await wait('!document.querySelector(".expanded")&&!'+tile('extra-1'));await resting();
             await visit('extra-2');await toggle('extra-2');await wait(tile('extra-2')+'.classList.contains("expanded")');
             await evaluate('void(window.__actions.extras=[...window.__actions.extras].reverse())');await resting();
-            await wait('Math.abs('+tile('extra-2')+'.getBoundingClientRect().left-'+viewport+'.getBoundingClientRect().left)<1');
+            await wait('Math.abs('+card('extra-2')+'.getBoundingClientRect().left-'+viewport+'.getBoundingClientRect().left)<1');
             assert.equal(await evaluate('document.activeElement.closest(".agent-message-tile")?.dataset.messageId'),'extra-2','Reordering preserves focus within the expanded card');
             await toggle('extra-2');await wait('!document.querySelector(".expanded")');await resting();
             await visit('reminder');await toggle('reminder');await wait(card('reminder')+'.querySelector(".markdown-body")');await resting();
@@ -412,12 +994,13 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await evaluate('getSelection().removeAllRanges()');await toggle('reminder');await wait('!document.querySelector(".expanded")');await resting();
             }
             if(scenario==='actions'){
-            await carouselKey('End');await magnified();
-            await evaluate('void(window.__actions.extras=[])');
+            await carouselKey('End');await settledScale();
+            const groupGaps=visualLayout(await recordMotion(async()=>{await evaluate('void(window.__actions.extras=[])');}),'compact active removal into a native snapped group');
             await wait('document.querySelectorAll(".agent-message-tile").length===2');
-            assert.equal(await magnified(),'reminder','Removing the magnified compact card follows native reinitialization');
+            assert.equal(await settledScale(),'reminder','Removing a compact card follows native reinitialization');
             assert.equal(await evaluate('document.querySelectorAll(".is-snapped").length'),2,'The official plugin can mark a whole contained group');
-            assert.equal(await evaluate('document.querySelectorAll(".magnified").length'),1,'Only one member of a native snapped group magnifies');
+            assert.ok(await evaluate('[...document.querySelectorAll(".agent-message-slider .agent-message")].every(e=>Math.abs(e.getBoundingClientRect().width-240)<1)'),'Contained cards sharing the only native snap remain full scale together');
+            console.log('Grouped-end gap error: '+groupGaps);
             assert.equal(await evaluate('document.body.innerText.includes("Acknowledge")'),false);
             assert.ok(await evaluate('[...document.querySelectorAll(".header-controls")].every(e=>e.querySelectorAll(":scope > button,:scope > details > summary").length<=3)'));
             await wait(card('reminder')+'.classList.contains("overdue")');
@@ -475,9 +1058,12 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await frames();
             await evaluate(card('reminder')+'.querySelector(".message-title").click()');await frames();
             assert.equal(await evaluate('document.getAnimations().some(a=>a.playState==="running")'),false);
-            await carouselKey('End');await frames();
-            assert.ok(await evaluate('(()=>{const r='+tile('approval')+'.getBoundingClientRect(),v='+viewport+'.getBoundingClientRect();return Math.abs(r.right-v.right)<1;})()'),
-              'Reduced-motion keyboard navigation reaches its final snap without animation');
+            await carouselKey('End');await wait('!document.querySelector(".expanded")');await resting();
+            const reducedEnd=await evaluate('(()=>{const root='+viewport+',v=root.getBoundingClientRect(),snaps=JSON.parse(root.dataset.nativeSnaps);return{snaps,progress:Number(root.dataset.nativeProgress),selected:Number(root.dataset.nativeSelected),cards:[...root.querySelectorAll(".agent-message")].map(card=>card.getBoundingClientRect().toJSON()),viewport:v.toJSON(),dragging:root.classList.contains("is-dragging"),wheelDragging:root.classList.contains("is-wheel-dragging"),animations:document.getAnimations().some(a=>a.playState==="running")};})()');
+            assert.equal(reducedEnd.snaps.length,1);
+            assert.equal(reducedEnd.progress,reducedEnd.snaps[reducedEnd.selected]);
+            assert.ok(reducedEnd.cards.length===2&&reducedEnd.cards.every(card=>card.width===240&&card.left>=reducedEnd.viewport.left-1&&card.right<=reducedEnd.viewport.right+1));
+            assert.ok(!reducedEnd.dragging&&!reducedEnd.wheelDragging&&!reducedEnd.animations,'Reduced-motion End closes first and leaves both compact cards visible at the sole native snap');
             }
             const ids=await evaluate('[...document.querySelectorAll("[id]")].map(e=>e.id)');
             assert.equal(new Set(ids).size,ids.length);

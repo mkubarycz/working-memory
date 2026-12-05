@@ -21,6 +21,46 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       import {toAgentMessageVM} from ${module('shared/viewModels/agentMessageVms.ts')};
       import {placementMeaning} from ${module('control-plane/src/agentMessageCardContract.ts')};
       import '/src/renderer/style.css';
+      document.addEventListener('emblaInit',event=>{
+        if(!event.detail.rootNode().matches('.agent-message-viewport'))return;
+        const root=event.detail.rootNode();
+        window.__placementApi=event.detail;window.__placementReInits=0;window.__placementClickCapture=[];window.__placementMouseTargets=[];window.__placementResize=null;
+        const witness=click=>{
+          const target=click.target.closest('button,summary');
+          if(target&&root.contains(target))window.__placementClickCapture.push({label:target.getAttribute('aria-label')||target.className,
+            detail:click.detail,trusted:click.isTrusted,prevented:click.defaultPrevented,phase:click.eventPhase});
+        };
+        const attach=()=>{root.removeEventListener('click',witness,true);root.addEventListener('click',witness,true);};
+        window.__attachPlacementCapture=attach;attach();
+        event.detail.on('reInit',()=>{window.__placementReInits++;attach();});
+        event.detail.on('resize',()=>{
+          const card=root.querySelector('.agent-message.placement-card');if(!card)return;
+          const controls=Object.fromEntries([...card.querySelectorAll('button[aria-label],summary[aria-label]')].map(button=>{
+            const rect=button.getBoundingClientRect(),label=button.getAttribute('aria-label'),probe=window.__placementReleaseProbe;
+            return[label,{x:rect.left+4,y:rect.top+rect.height/2,right:rect.right,top:rect.top,disabled:!!button.disabled,
+              hit:probe?.label===label?button.contains(document.elementFromPoint(probe.x,probe.y)):null}];
+          }));
+          const toolbar=card.querySelector('.header-controls'),menu=toolbar.querySelector('details');
+          window.__placementResize={at:performance.now(),width:card.getBoundingClientRect().width,available:root.clientWidth,
+            shrinking:root.classList.contains('shrinking-details'),reInits:window.__placementReInits,controls,
+            actionsBusy:toolbar.getAttribute('aria-busy')==='true',
+            rowBlocked:[...root.querySelectorAll('.header-controls')].every(group=>group.getAttribute('aria-busy')==='true'&&[...group.querySelectorAll(':scope > button')].every(button=>button.disabled)),
+            menuBlocked:!!menu?.inert&&menu.querySelector('summary').getAttribute('aria-disabled')==='true',
+            menuOpen:!!menu?.open||!!menu?.querySelector('[popover]')?.matches(':popover-open')};
+          if(card.closest('.agent-message-tile').getAnimations().some(animation=>animation.playState==='running')){
+            window.__busyWidthFrames??=[];window.__busyWidthFrames.push(window.__placementResize);
+          }
+        });
+        for(const type of ['mousedown','mouseup'])document.addEventListener(type,mouse=>{
+          if(!mouse.isTrusted||mouse.button!==0)return;
+          const button=mouse.target.closest('button');
+          window.__placementMouseTargets.push({type,label:button?.getAttribute('aria-label')||button?.className,
+            inPlacement:!!button?.closest('.agent-message.placement-card')&&root.contains(button),
+            target:mouse.target.tagName,targetClass:String(mouse.target.className),x:mouse.clientX,y:mouse.clientY,
+            trusted:mouse.isTrusted,at:performance.now(),reInits:window.__placementReInits,
+            resizeAt:window.__placementResize?.at,scrollLeft:root.scrollLeft,shrinking:root.classList.contains('shrinking-details')});
+        },true);
+      },true);
       const state=$state({
         id:'source',version:3,body:'# Stored **Markdown**',title:'Saved Topic',status:'open',editable:true,saved:true,draft:false,
         environment:'first',auto:false,shown:true,view:'topic',width:900,hidden:false,phase:'ready',reads:0,writes:0,automatic:0,
@@ -178,16 +218,53 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           const delay=ms=>new Promise(r=>setTimeout(r,ms));
           const wait=async code=>{const end=Date.now()+7000;while(Date.now()<end){if(await evaluate(code))return;await delay(20);}throw new Error('Timed out: '+code+'\\n'+await evaluate('location.href+" "+document.documentElement.outerHTML.slice(0,2000)'));};
           const frames=()=>evaluate('new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r)))');
-          const key=async name=>{const keys={Enter:['Enter','Enter',13,'\\r'],Escape:['Escape','Escape',27,''],ArrowDown:['ArrowDown','ArrowDown',40,'']};const[k,c,v,text]=keys[name];
+          const key=async name=>{const keys={Enter:['Enter','Enter',13,'\\r'],Space:[' ','Space',32,' '],Escape:['Escape','Escape',27,''],ArrowDown:['ArrowDown','ArrowDown',40,'']};const[k,c,v,text]=keys[name];
             for(const type of ['keyDown','keyUp'])await window.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type,key:k,code:c,windowsVirtualKeyCode:v,...(type==='keyDown'?{text}:{})});await frames();};
           const button=(label,scope='document')=>scope+'.querySelector('+JSON.stringify('[aria-label="'+label+'"]')+')';
           const click=label=>evaluate('(()=>{const e='+button(label)+';e.focus();e.click();})()');
           const popup='document.querySelector(".placement-review")';
           const popupClick=label=>evaluate(button(label,popup)+'.click()');
-          const settled=async()=>{await wait('document.getAnimations().every(a=>a.playState==="finished")');await frames();};
+          const settled=async()=>{await wait('document.getAnimations().every(a=>a.playState==="finished")&&!document.querySelector(".header-controls[aria-busy=true]")');await frames();};
           async function headerReview(){
             await click('Topic actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=\\\\\\"Refresh placement\\\\\\"]")');
             await click('Refresh placement');await wait('document.querySelector(".placement-review:modal")');
+          }
+          async function protectedControlDrag(label,phase,interaction='drag'){
+            const target=button(label,'document.querySelector(".agent-message.placement-card")');
+            const dx=interaction==='click'?0:22;
+            await evaluate('window.__attachPlacementCapture()');
+            const before=phase==='right-pinned-close'
+              ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length,actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
+              :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{x:r.left+4,y:r.top+r.height/2,right:r.right,top:r.top,reInits:window.__placementReInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length};})()');
+            await evaluate('void(window.__placementReleaseProbe={label:'+JSON.stringify(label)+',x:'+(before.x+dx)+',y:'+before.y+'})');
+            await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x:before.x,y:before.y,button:'left',buttons:1,clickCount:1});
+            if(phase==='right-pinned-close'){
+              if(interaction==='drag')await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:before.x+dx,y:before.y,button:'left',buttons:1});
+              before.afterMoveReInit=await evaluate('window.__placementReInits');
+              await wait('window.__placementResize.reInits>'+before.afterMoveReInit);
+            }else{
+              for(let i=1;i<=3;i++){await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:before.x+22*i/3,y:before.y,button:'left',buttons:1});await delay(12);}
+              await frames();
+            }
+            const release=phase==='right-pinned-close'
+              ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,shrinking:window.__placementResize.shrinking,currentShrinking:document.querySelector(".agent-message-viewport").classList.contains("shrinking-details"),actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
+              :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{hit:e.contains(document.elementFromPoint('+(before.x+22)+','+before.y+')),right:r.right,top:r.top,reInits:window.__placementReInits,shrinking:false};})()');
+            if(phase!=='right-pinned-close')assert.ok(release.hit,'The genuine mouse release must still hit the action button, not miss it incidentally: '+JSON.stringify({label,phase,before,release}));
+            if(phase==='right-pinned-close')assert.ok(release.shrinking&&release.currentShrinking&&release.reInits>before.afterMoveReInit&&Math.abs(release.right-before.right)<1&&Math.abs(release.top-before.top)<1,'Exercise a stable right-pinned button with a native resize reset while held: '+JSON.stringify({before,release}));
+            await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:before.x+dx,y:before.y,button:'left',buttons:0,clickCount:1});
+            await frames();
+            const result=await evaluate('({applied:window.__review.applied.length,status:window.__review.messages.find(message=>message.card?.type==="placement").status,captures:window.__placementClickCapture.slice('+before.captures+'),targets:window.__placementMouseTargets.slice('+before.targets+')})');
+            console.log('Placement control drag protection: '+JSON.stringify({label,phase,interaction,before,release,...result}));
+            assert.equal(result.applied,0,'Dragging must not Accept');
+            assert.equal(result.status,'open','Dragging must not Close');
+            if(phase==='right-pinned-close'){
+              assert.ok(before.actionsBusy&&release.actionsBusy&&before.rowBlocked&&release.rowBlocked&&before.menuBlocked&&release.menuBlocked&&!before.menuOpen&&!release.menuOpen,'Every row action and an already-open menu must remain unavailable throughout resizing');
+              if(label!=='More card actions')assert.ok(before.disabled&&release.disabled,'Native action buttons must be disabled, not merely miss a hit test');
+              assert.ok(!await evaluate('!!document.querySelector(".agent-message-tile.expanded")||!!document.querySelector(".menu-items:popover-open")'),'Blocked action attempts must not reopen details or activate a menu');
+            }else{
+              assert.ok(['mousedown','mouseup'].every(type=>result.targets.some(mouse=>mouse.type===type&&mouse.label===label&&mouse.inPlacement&&mouse.trusted)),'Both real native press and release must target the action button: '+JSON.stringify({label,phase,before,release,...result}));
+              assert.ok(result.captures.some(click=>click.label===label&&click.detail>0&&click.trusted&&click.prevented&&click.phase===1),'The later same-root capture witness must run after drag suppression, allowing native cleanup: '+JSON.stringify({label,phase,before,release,...result}));
+            }
           }
           try{
             await window.loadURL('http://127.0.0.1:${address.port}/review');
@@ -226,10 +303,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.deepEqual(await evaluate('[...document.querySelectorAll(".placement-review .popup-actions button")].map(b=>b.getAttribute("aria-label"))'),['Accept','Minimize','Close preview']);
             await popupClick('Minimize');await wait('!document.querySelector(".placement-review")&&document.querySelector(".agent-message")');
             await settled();
-            await wait('Math.abs(document.querySelector(".agent-message").getBoundingClientRect().width-420)<1');
+            await wait('Math.abs(document.querySelector(".agent-message").getBoundingClientRect().width-240)<1');
             const compact=await evaluate('(()=>{const c=document.querySelector(".agent-message"),r=c.getBoundingClientRect(),h=c.querySelector("header").getBoundingClientRect(),p=c.querySelector(".card-preview").getBoundingClientRect(),f=c.querySelector("footer").getBoundingClientRect(),t=c.querySelector(".message-title"),range=document.createRange();range.selectNodeContents(t);return{width:r.width,height:r.height,headerHeight:h.height,titleHeight:t.getBoundingClientRect().height,titleLines:range.getClientRects().length,previewHeight:p.height,footerHeight:f.height,title:t.textContent.trim(),fullTitle:t.title,accessibleTitle:t.getAttribute("aria-label"),font:getComputedStyle(c.querySelector(".compact-placement")).fontSize,footerFont:parseFloat(getComputedStyle(c.querySelector("footer")).fontSize),text:c.querySelector(".card-preview").innerText,noOverlap:h.bottom<=p.top&&p.bottom<=f.top,right:r.right-f.right,bottom:r.bottom-f.bottom};})()');
             console.log('Placement card geometry: '+JSON.stringify(compact));
-            assert.equal(compact.width,420);assert.equal(compact.font,'14px');
+            assert.equal(compact.width,240);assert.equal(compact.font,'14px');
             assert.ok(compact.height<=112.5+.5,'Placement retains the original compact height budget (0.5px rounding tolerance): '+JSON.stringify(compact));
             assert.equal(compact.title,'Placement');assert.equal(compact.titleLines,1);
             assert.equal(compact.fullTitle,'Placement suggestion');assert.equal(compact.accessibleTitle,compact.fullTitle);
@@ -259,14 +336,45 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             await wait('Math.abs(document.querySelector(".agent-message-tile").getBoundingClientRect().left-document.querySelector(".agent-message-viewport").getBoundingClientRect().left)<1');
             assert.equal(await evaluate('document.querySelector(".expand-alert,.codicon-expand-all,.codicon-collapse-all")'),null);
             await evaluate('document.querySelector(".message-title").focus()');await key('Enter');
-            await wait('document.querySelector(".agent-message-tile.expanded")');await settled();
+            await wait('document.querySelector(".agent-message-tile.expanded")');
+            await wait('document.querySelector(".agent-message-tile.expanded").getAnimations().some(animation=>animation.playState==="running")');
+            assert.ok(await evaluate('document.querySelector(".header-controls").getAttribute("aria-busy")==="true"&&[...document.querySelectorAll(".header-controls > button")].every(button=>button.disabled)&&document.querySelector(".header-controls details").inert'),'Manual opening locks only actions while width changes');
+            assert.equal(await evaluate('document.querySelector(".message-title").disabled'),false,'The dedicated title remains available during resizing');
+            await key('Enter');await wait('!document.querySelector(".agent-message-tile.expanded")');await settled();
+            assert.ok(await evaluate('[...document.querySelectorAll(".header-controls > button")].every(button=>!button.disabled)'),'Cancelling an opening restores controls after the reverse animation finishes');
+            await key('Space');await wait('document.querySelector(".agent-message-tile.expanded")');await settled();
             assert.equal(await evaluate('document.querySelector(".message-title").textContent.trim()'),compact.fullTitle);
             assert.equal(await evaluate('document.querySelector(".placement-review")'),null);
             assert.ok(await evaluate('document.querySelector(".agent-message-tile.expanded").getBoundingClientRect().width>=document.querySelector(".agent-message-slider").clientWidth-4'));
+            for(const label of ['Accept','Close card']){
+              await protectedControlDrag(label,'expanded');
+              await evaluate('document.querySelector(".agent-message.placement-card .message-title").focus()');await key('Enter');
+              await wait('!document.querySelector(".agent-message-tile.expanded")');await settled();
+              await key('Space');await wait('document.querySelector(".agent-message-tile.expanded")');await settled();
+            }
             await evaluate('document.querySelector(".agent-message .topic-link").click()');
             assert.equal(await evaluate('window.__review.nav.at(-1)'),'topic:parent');
             assert.equal(await evaluate('document.querySelector(".agent-message-tile.expanded")!==null'),true);
             await evaluate('document.querySelector(".message-title").click()');await settled();
+            await evaluate('window.__review.addStandard();const base=window.__review.messages[0];window.__review.messages.unshift(...[1,2,3].map(index=>({...base,id:"drag-standard-"+index,resourceVersion:++window.__review.revision})))');
+            await wait('document.querySelectorAll(".agent-message-tile").length===5');await settled();
+            for(const [label,interaction] of [['Close card','drag'],['Accept','drag'],['More card actions','drag'],['Accept','click'],['Close card','click'],['More card actions','click']]){
+              await evaluate('window.__placementApi.scrollTo(4,true)');await settled();
+              await evaluate('document.querySelector(".agent-message.placement-card .message-title").click()');await wait('document.querySelector(".agent-message.placement-card .message-title").getAttribute("aria-expanded")==="true"');await settled();
+              const menuPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message.placement-card summary").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()');
+              for(const type of ['mousePressed','mouseReleased'])await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...menuPoint,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
+              await wait('document.querySelector(".agent-message.placement-card .menu-items:popover-open")');
+              const wheelPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message-viewport").getBoundingClientRect();return{x:r.left+100,y:r.top+15};})()');
+              window.webContents.sendInputEvent({type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0,wheelTicksX:1,hasPreciseScrollingDeltas:false,canScroll:true});
+              await wait('(()=>{const frame=window.__placementResize;return frame?.shrinking&&frame.width<frame.available-1&&frame.width>frame.available*.75;})()');
+              await protectedControlDrag(label,'right-pinned-close',interaction);await settled();
+              assert.ok(!await evaluate('!!document.querySelector(".agent-message-tile.expanded")'));
+              assert.ok(await evaluate('[...document.querySelectorAll(".header-controls > button")].every(button=>!button.disabled)&&!document.querySelector(".agent-message.placement-card details").inert'),'Actions restore after actual disclosure completion');
+              const reInits=await evaluate('window.__placementReInits');await frames();
+              assert.equal(await evaluate('window.__placementReInits'),reInits,'Busy markup must not trigger a late transport reInit');
+            }
+            assert.ok(await evaluate('window.__busyWidthFrames.length>0&&window.__busyWidthFrames.every(frame=>frame.actionsBusy&&frame.rowBlocked&&frame.menuBlocked&&!frame.menuOpen)'),'All observed width-animation frames must retain the action lock');
+            await evaluate('void(window.__review.messages=window.__review.messages.filter(message=>message.card?.type==="placement"))');await wait('document.querySelectorAll(".agent-message-tile").length===1');await settled();
             await click('More card actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=Refresh]")');
             const menuBounds=await evaluate('(()=>{const r=document.querySelector(".menu-items:popover-open").getBoundingClientRect();return{width:r.width,inside:r.left>=0&&r.right<=innerWidth&&r.top>=0&&r.bottom<=innerHeight};})()');
             assert.ok(menuBounds.inside&&menuBounds.width>=200,'Overflow must escape the horizontal scroll clip');
@@ -276,7 +384,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             await popupClick('Close preview');await wait('!document.querySelector(".placement-review")');
             assert.equal(await evaluate('window.__review.messages.length'),count);
             assert.equal(await evaluate('window.__review.messages[0].status'),'open');
-            await click('Close card');await wait('!document.querySelector(".agent-message")');
+            const closePoint=await evaluate('(()=>{const r='+button('Close card')+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()');
+            for(const type of ['mousePressed','mouseReleased'])await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...closePoint,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
+            await wait('!document.querySelector(".agent-message")');
             await evaluate('window.__review.auto=true;window.__review.shown=false');await frames();
             await evaluate('window.__review.shown=true');await wait('window.__review.automatic>0');await settled();
             assert.equal(await evaluate('document.querySelector(".agent-message,.placement-operation")'),null);
@@ -326,8 +436,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('document.body.innerText.includes("Acknowledge")'),false);
             assert.equal(await toolbar(),true);
             await evaluate('window.__review.width=300');await settled();
-            const foot=await evaluate('(()=>{const c=document.querySelector("article[data-agent-message-id=standard]"),f=c.querySelector("footer"),r=c.getBoundingClientRect(),b=f.getBoundingClientRect(),p=c.querySelector(".card-preview").getBoundingClientRect();return{width:r.width,onlyTime:!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim(),contained:b.left>=r.left&&b.right<=r.right&&b.bottom<=r.bottom&&c.scrollWidth<=c.clientWidth,noOverlap:p.bottom<=b.top};})()');
-            assert.equal(foot.width,await evaluate('document.querySelector("article[data-agent-message-id=standard]").closest(".magnified")?Math.min(420,document.querySelector(".agent-message-viewport").clientWidth):240'));
+            const foot=await evaluate('(()=>{const c=document.querySelector("article[data-agent-message-id=standard]"),f=c.querySelector("footer"),r=c.getBoundingClientRect(),b=f.getBoundingClientRect(),p=c.querySelector(".card-preview").getBoundingClientRect();return{width:r.width,layoutWidth:c.offsetWidth,onlyTime:!f.querySelector(".message-from")&&f.innerText.trim()===f.querySelector("time").innerText.trim(),contained:b.left>=r.left&&b.right<=r.right&&b.bottom<=r.bottom&&c.scrollWidth<=c.clientWidth,noOverlap:p.bottom<=b.top};})()');
+            assert.equal(foot.layoutWidth,240);assert.ok(foot.width>=240*.94-1&&foot.width<=240+1,'Actual fixed-layout card paint stays within the approved visual scale range');
             assert.ok(foot.onlyTime&&foot.contained&&foot.noOverlap,JSON.stringify(foot));
             await evaluate('document.querySelector("article[data-agent-message-id=standard] .message-title").click()');await settled();
             assert.ok(await evaluate('(()=>{const c=document.querySelector("article[data-agent-message-id=standard]"),f=c.querySelector("footer"),r=c.getBoundingClientRect(),b=f.getBoundingClientRect();return !!f.querySelector(".message-from")&&b.height>20&&b.left>=r.left&&b.right<=r.right&&b.bottom<=r.bottom&&c.scrollWidth<=c.clientWidth;})()'));

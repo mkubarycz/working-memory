@@ -332,7 +332,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
               for(const type of ['keyDown','keyUp'])await window.webContents.debugger.sendCommand('Input.dispatchKeyEvent',{type,key:code,code,windowsVirtualKeyCode:v});
               await wait('new Promise(resolve=>{const a=[];const sample=()=>{a.push(document.querySelector(".document-host .agent-message-tile").getBoundingClientRect().left);if(a.length<8)requestAnimationFrame(sample);else resolve(Math.max(...a)-Math.min(...a)<.5);};sample();})');
               if(!await evaluate('document.querySelector(".document-host .expanded")!==null')){
-                await wait('document.querySelector(".document-host .magnified")?.dataset.messageId===document.querySelector(".document-host .is-snapped")?.dataset.messageId');
+                await wait('document.querySelector(".document-host .is-snapped")!==null');
                 await wait('document.getAnimations().every(a=>a.playState==="finished")');
               }
             }
@@ -346,6 +346,9 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
                   await wait(inside);
                 }
               }
+              if(await evaluate(\`!!(\${expression}).closest('.header-controls')\`)){
+                await wait(\`(\${expression}).closest('.header-controls').getAttribute('aria-busy')!=="true"\`);
+              }
               await evaluate(\`(()=>{const e=\${expression};if(!e)throw new Error('Missing native target');if(e.closest('[role=menu]')&&!e.checkVisibility())e.closest('article').querySelector('summary[aria-label="More card actions"]').click();})()\`);
               await evaluate('new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve)))');
               await evaluate(\`\${expression}.scrollIntoView({block:'center',inline:'center',behavior:'instant'})\`);
@@ -356,7 +359,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
                 const x=Math.round(r.left+(\${background}?8:r.width/2)),y=Math.round(\${background}?r.bottom-5:r.top+r.height/2);
                 return {x,y,hit:element.contains(document.elementFromPoint(x,y))};
               })()\`);
-              assert.ok(point.hit,'Native input must hit the visible control/card');
+              assert.ok(point.hit,'Native input must hit the visible control/card: '+expression+' '+JSON.stringify(point));
               window.webContents.sendInputEvent({type:'mouseMove',x:point.x,y:point.y});
               window.webContents.sendInputEvent({type:'mouseDown',button:'left',x:point.x,y:point.y,clickCount:1});
               window.webContents.sendInputEvent({type:'mouseUp',button:'left',x:point.x,y:point.y,clickCount:1});
@@ -391,14 +394,14 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
                 'Long metadata must actually wrap, not clip or ellipsize');
             };
             const assertCollapsedHeights = async () => {
-              const heights=await evaluate('[...document.querySelectorAll(".document-host .agent-message-tile article")].map(card=>card.getBoundingClientRect().height)');
-              assert.ok(Math.max(...heights)-Math.min(...heights)<1,
-                'Magnified and ordinary collapsed cards share the natural tallest height: '+JSON.stringify(heights));
+              const heights=await evaluate('[...document.querySelectorAll(".document-host .agent-message-tile article")].map(card=>({layout:card.offsetHeight,painted:card.getBoundingClientRect().height}))');
+              assert.ok(Math.max(...heights.map(value=>value.layout))-Math.min(...heights.map(value=>value.layout))<1&&heights.every(value=>value.painted<=value.layout+1&&value.painted>=value.layout*.94-1),
+                'Natural layout heights stay equal and actual painted heights stay within the approved scale range: '+JSON.stringify(heights));
             };
             assert.equal(await selected(),'Alert source');
             assert.ok(await evaluate('document.querySelector(".document-tab.selected").classList.contains("preview")'));
             const sourceOrder = await order();
-            await wait('Math.abs('+target+'.getBoundingClientRect().width-420)<1');
+            await wait('Math.abs('+target+'.getBoundingClientRect().width-240)<1');
             assert.ok(await evaluate(target+'.querySelector(".message-topic-link").textContent.startsWith("Z first authored")'));
             assert.equal(await evaluate(target+'.querySelector(".more-topics").textContent'),'+3 more');
             assert.equal(await evaluate(target+'.querySelector(".message-title").getAttribute("aria-expanded")'),'false');
@@ -443,7 +446,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await assertMetadataContained('specific-alert');
             assert.equal(await evaluate(target+'.querySelector(".message-time").textContent'),'2 minutes ago');
             const widths=await evaluate('["specific-alert","other-alert"].map(id=>document.querySelector(\\'.document-host article[data-agent-message-id="\\'+id+\\'"]\\').getBoundingClientRect().width)');
-            assert.ok(Math.abs(widths[0]-420)<1&&Math.abs(widths[1]-240)<1,JSON.stringify(widths));
+            assert.ok(Math.abs(widths[0]-240)<1&&Math.abs(widths[1]-240*.94)<1,JSON.stringify(widths));
             await carouselKey('End');
             await wait('(()=>{const r='+card('fresh-alert')+'.getBoundingClientRect(),v='+carouselViewport+'.getBoundingClientRect();return r.right<=v.right+1&&r.left>=v.left-1;})()');
             await assertCollapsedHeights();
@@ -454,7 +457,7 @@ async function runDocumentTabsBrowser(catalogMode: 'flows' | 'runners' | null = 
             await wait('(()=>{const r='+card('fresh-alert')+'.getBoundingClientRect(),v='+carouselViewport+'.getBoundingClientRect();return r.right<=v.right+1&&r.left>=v.left-1;})()');
             await assertCollapsedHeights();
             await assertMetadataContained('fresh-alert');
-            assert.ok(await evaluate('(()=>{const v='+carouselViewport+',active=v.querySelector(".magnified");return v.querySelectorAll(".magnified").length===1&&Math.abs(active.getBoundingClientRect().width-v.clientWidth)<1;})()'),'Narrow viewports cap the single native active card without clipping');
+            assert.ok(await evaluate('(()=>{const v='+carouselViewport+',active=v.querySelector(".is-snapped .agent-message");return Math.abs(active.getBoundingClientRect().width-Math.min(240,v.clientWidth))<1&&active.getBoundingClientRect().right<=v.getBoundingClientRect().right+1;})()'),'Narrow viewports retain fixed compact size and contain the full-scale native end card');
             await evaluate('document.querySelector(".document-host .agent-message-callouts").style.width=""');
             await carouselKey('Home');
             await wait('Math.abs('+target+'.getBoundingClientRect().left-'+carouselViewport+'.getBoundingClientRect().left)<1');
