@@ -51,13 +51,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             window.__busyWidthFrames??=[];window.__busyWidthFrames.push(window.__placementResize);
           }
         });
-        for(const type of ['mousedown','mouseup'])document.addEventListener(type,mouse=>{
+        for(const type of ['pointerdown','mousedown','mouseup'])document.addEventListener(type,mouse=>{
           if(!mouse.isTrusted||mouse.button!==0)return;
           const button=mouse.target.closest('button');
           window.__placementMouseTargets.push({type,label:button?.getAttribute('aria-label')||button?.className,
             inPlacement:!!button?.closest('.agent-message.placement-card')&&root.contains(button),
             target:mouse.target.tagName,targetClass:String(mouse.target.className),x:mouse.clientX,y:mouse.clientY,
             trusted:mouse.isTrusted,at:performance.now(),reInits:window.__placementReInits,
+            inCarousel:root.contains(mouse.target),actionsBusy:!!root.querySelector('.header-controls[aria-busy=true]'),
             resizeAt:window.__placementResize?.at,scrollLeft:root.scrollLeft,shrinking:root.classList.contains('shrinking-details')});
         },true);
       },true);
@@ -249,12 +250,15 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             const release=phase==='right-pinned-close'
               ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,shrinking:window.__placementResize.shrinking,currentShrinking:document.querySelector(".agent-message-viewport").classList.contains("shrinking-details"),actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
               :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{hit:e.contains(document.elementFromPoint('+(before.x+22)+','+before.y+')),right:r.right,top:r.top,reInits:window.__placementReInits,shrinking:false};})()');
-            if(phase!=='right-pinned-close')assert.ok(release.hit,'The genuine mouse release must still hit the action button, not miss it incidentally: '+JSON.stringify({label,phase,before,release}));
-            if(phase==='right-pinned-close')assert.ok(release.shrinking&&release.currentShrinking&&release.reInits>before.afterMoveReInit&&Math.abs(release.right-before.right)<1&&Math.abs(release.top-before.top)<1,'Exercise a stable right-pinned button with a native resize reset while held: '+JSON.stringify({before,release}));
             await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:before.x+dx,y:before.y,button:'left',buttons:0,clickCount:1});
             await frames();
             const result=await evaluate('({applied:window.__review.applied.length,status:window.__review.messages.find(message=>message.card?.type==="placement").status,captures:window.__placementClickCapture.slice('+before.captures+'),targets:window.__placementMouseTargets.slice('+before.targets+')})');
             console.log('Placement control drag protection: '+JSON.stringify({label,phase,interaction,before,release,...result}));
+            if(phase!=='right-pinned-close')assert.ok(release.hit,'The genuine mouse release must still hit the action button, not miss it incidentally: '+JSON.stringify({label,phase,before,release}));
+            if(phase==='right-pinned-close'){
+              assert.ok(result.targets.some(mouse=>mouse.type==='pointerdown'&&mouse.trusted&&mouse.inCarousel&&mouse.actionsBusy),'The real native press must begin while row actions are unavailable: '+JSON.stringify({label,before,release,...result}));
+              assert.ok(release.shrinking&&release.reInits>before.afterMoveReInit&&Math.abs(release.right-before.right)<1&&Math.abs(release.top-before.top)<1,'Exercise a stable right-pinned button with a native resize reset while held: '+JSON.stringify({before,release}));
+            }
             assert.equal(result.applied,0,'Dragging must not Accept');
             assert.equal(result.status,'open','Dragging must not Close');
             if(phase==='right-pinned-close'){

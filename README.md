@@ -1309,7 +1309,7 @@ last snap; native bounds can constrain the requested fixed edge from the first
 frame. Navigation then moves only as space permits. If every compact card fits,
 they remain visible without adding empty scroll space or inventing movement.
 Input received while opening or shrinking can be consumed by that transition,
-so a flick begun during opening may travel fewer cards afterward. Remaining
+so a flick begun with details open or opening may travel fewer cards afterward. Remaining
 genuine wheel packets and held mouse movement continue through native input;
 there is no momentum-history replay. A mouse drag released before readiness, or
 without further movement after readiness, requests a native step if space permits.

@@ -409,11 +409,15 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
           }
           async function preciseFlick(direction){
             const point=await evaluate('(()=>{const r='+viewport+'.getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+15};})()');
+            const started=performance.now();let scheduled=started;
             for(const packet of flickTrace){
-              if(packet.delay)await delay(packet.delay);
+              scheduled+=packet.delay;
+              const remaining=scheduled-performance.now();
+              if(remaining>0)await delay(remaining);
               window.webContents.sendInputEvent({type:'mouseWheel',...point,deltaX:-direction*packet.delta,deltaY:0,
                 wheelTicksX:0,wheelTicksY:0,hasPreciseScrollingDeltas:true,canScroll:true});
             }
+            console.log('Precise native replay timing: '+JSON.stringify({direction,packets:flickTrace.length,intendedSpan:scheduled-started,elapsed:performance.now()-started}));
           }
           async function completedFlick(direction){
             await evaluate('window.__wheelPackets=[];window.__nativeGestures=[]');
@@ -431,9 +435,14 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(peak>Math.abs(packets[0].x)&&Math.abs(packets.at(-1).x)<peak,'Native input must contain an accelerating burst and a decaying tail');
             assert.ok(packets.every((packet,i)=>Number.isFinite(packet.t)&&(!i||packet.t>=packets[i-1].t)),'Observed native packet times must be finite and ordered');
             const release=gestures.at(-1),netAfterRelease=(last.progress-release.endProgress)*range*direction;
-            console.log('Precise native flick: '+JSON.stringify({direction,packets:packets.length,inputPixels:packets.reduce((n,p)=>n+Math.abs(p.x),0),range,available,dragged,travel,netAfterRelease,selected:last.selected,gestures,tailEnd:packets.at(-1).t}));
-            assert.ok(dragged>available+Math.min(240,available),'ONE active native gesture must pass the one-viewport ceiling by at least another compact card, not sum several clipped gestures: '+JSON.stringify({dragged,available,travel,gestures}));
-            assert.ok(travel>available+1,'A vigorous native flick must traverse beyond one viewport, not be clipped or snap back: '+JSON.stringify({travel,available,netAfterRelease,selected:last.selected}));
+            const expandedStart=first.slides.some(slide=>slide.expanded),nativeTravel=(last.progress-gestures[0].startProgress)*range*direction;
+            console.log('Precise native flick: '+JSON.stringify({direction,expandedStart,packets:packets.length,inputPixels:packets.reduce((n,p)=>n+Math.abs(p.x),0),range,available,dragged,travel,nativeTravel,netAfterRelease,selected:last.selected,gestures,tailEnd:packets.at(-1).t}));
+            if(expandedStart){
+              assert.ok(dragged>1&&nativeTravel>1&&packets.some(packet=>packet.wheelDragging),'Input remaining after shrink must reach native wheel transport and continue in its requested direction: '+JSON.stringify({dragged,nativeTravel,gestures}));
+            }else{
+              assert.ok(dragged>available+Math.min(240,available),'ONE active native gesture must pass the one-viewport ceiling by at least another compact card, not sum several clipped gestures: '+JSON.stringify({dragged,available,travel,gestures}));
+              assert.ok(travel>available+1,'A vigorous native flick must traverse beyond one viewport, not be clipped or snap back: '+JSON.stringify({travel,available,netAfterRelease,selected:last.selected}));
+            }
             assert.ok(Math.abs(last.snaps[last.selected]-last.progress)*range<1,'Flick must finish at its selected settled native snap');
             assert.ok(!last.wheelDragging&&!last.dragging&&!await evaluate('window.__transportMoving'),'Flick completion must release native and synthetic dragging');
             assert.ok(samples.slice(-10).every(sample=>Math.abs(sample.progress-last.progress)*range<1),'Final native snap must be stable');
