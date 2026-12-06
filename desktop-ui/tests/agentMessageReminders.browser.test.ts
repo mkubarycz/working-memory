@@ -430,7 +430,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(gestures.length>0&&gestures.every((gesture,i)=>Number.isFinite(gesture.start)&&Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),'Every native pointer phase must release in order: '+JSON.stringify(gestures));
             const dragged=Math.max(...gestures.map(gesture=>direction===1?gesture.startLeft-gesture.minLeft:gesture.maxLeft-gesture.startLeft));
             assert.ok(range>available*3,'Flick regression needs a real range beyond the plugin one-viewport ceiling');
-            assert.ok(packets.length>flickTrace.length/2&&packets.every(packet=>packet.mode===0&&packet.trusted&&packet.x*direction>0),'Observe actual trusted native precise pixel wheel packets: '+JSON.stringify(packets.slice(0,4)));
+            assert.ok(packets.length>0&&packets.every(packet=>packet.mode===0&&packet.trusted&&packet.x*direction>0),'Observe actual trusted native precise pixel wheel packets: '+JSON.stringify(packets.slice(0,4)));
+            assert.equal(packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0),flickTrace.reduce((sum,packet)=>sum+packet.delta,0),'Native packet coalescing must preserve the complete source pixel budget');
             const peak=Math.max(...packets.map(packet=>Math.abs(packet.x)));
             assert.ok(peak>Math.abs(packets[0].x)&&Math.abs(packets.at(-1).x)<peak,'Native input must contain an accelerating burst and a decaying tail');
             assert.ok(packets.every((packet,i)=>Number.isFinite(packet.t)&&(!i||packet.t>=packets[i-1].t)),'Observed native packet times must be finite and ordered');
@@ -584,7 +585,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                   for(const {id,edge} of edges)postRate=Math.max(postRate,Math.max(0,Math.abs(after.slides.find(slide=>slide.id===id)[edge]-before.slides.find(slide=>slide.id===id)[edge])-12)/Math.max(1,after.t-before.t));
                 }
                 const checks={ready:!!ready,shrinkBeforeNative:!!ready&&gestures.every(gesture=>gesture.start>=ready.at),
-                  packets:evidence.packets.length>flickTrace.length/2&&evidence.packets.every(packet=>packet.trusted&&packet.mode===0),
+                  packets:evidence.packets.length>0&&evidence.packets.every(packet=>packet.trusted&&packet.mode===0),
                   fullPixelBudget:evidence.packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0)===flickTrace.reduce((sum,packet)=>sum+packet.delta,0),
                   burstAndDecay:peak>Math.abs(evidence.packets[0]?.x)&&Math.abs(evidence.packets.at(-1)?.x)<peak,
                   nativePhases:(!remaining.length||gestures.length>0)&&gestures.every((gesture,i)=>Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),

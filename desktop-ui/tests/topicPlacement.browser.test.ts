@@ -50,6 +50,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           if(card.closest('.agent-message-tile').getAnimations().some(animation=>animation.playState==='running')){
             window.__busyWidthFrames??=[];window.__busyWidthFrames.push(window.__placementResize);
           }
+          const pending=window.__placementInput,frame=window.__placementResize;
+          if(pending&&frame.shrinking&&frame.actionsBusy&&frame.width<frame.available-1&&frame.width>240.5){
+            const control=frame.controls[pending.label];
+            window.__placementReleaseProbe={label:pending.label,x:control.x+pending.dx,y:control.y};
+            clearTimeout(pending.timer);window.__placementInput=null;
+            pending.resolve({...control,reInits:frame.reInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length,
+              actionsBusy:frame.actionsBusy,rowBlocked:frame.rowBlocked,menuBlocked:frame.menuBlocked,menuOpen:frame.menuOpen});
+          }
         });
         for(const type of ['pointerdown','mousedown','mouseup'])document.addEventListener(type,mouse=>{
           if(!mouse.isTrusted||mouse.button!==0)return;
@@ -230,14 +238,19 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             await click('Topic actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=\\\\\\"Refresh placement\\\\\\"]")');
             await click('Refresh placement');await wait('document.querySelector(".placement-review:modal")');
           }
-          async function protectedControlDrag(label,phase,interaction='drag'){
+          async function protectedControlDrag(label,phase,interaction='drag',wheelPoint){
             const target=button(label,'document.querySelector(".agent-message.placement-card")');
             const dx=interaction==='click'?0:22;
             await evaluate('window.__attachPlacementCapture()');
-            const before=phase==='right-pinned-close'
-              ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length,actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
-              :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{x:r.left+4,y:r.top+r.height/2,right:r.right,top:r.top,reInits:window.__placementReInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length};})()');
-            await evaluate('void(window.__placementReleaseProbe={label:'+JSON.stringify(label)+',x:'+(before.x+dx)+',y:'+before.y+'})');
+            let before;
+            if(phase==='right-pinned-close'){
+              await evaluate('(()=>{window.__placementControlReady=new Promise((resolve,reject)=>{const pending={label:'+JSON.stringify(label)+',dx:'+dx+',resolve};pending.timer=setTimeout(()=>{if(window.__placementInput===pending)window.__placementInput=null;reject(new Error("Timed out waiting for an actual busy resize: "+JSON.stringify(window.__placementResize)));},7000);window.__placementInput=pending;});})()');
+              window.webContents.sendInputEvent({type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0,wheelTicksX:1,hasPreciseScrollingDeltas:false,canScroll:true});
+              before=await evaluate('window.__placementControlReady');
+            }else{
+              before=await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{x:r.left+4,y:r.top+r.height/2,right:r.right,top:r.top,reInits:window.__placementReInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length};})()');
+              await evaluate('void(window.__placementReleaseProbe={label:'+JSON.stringify(label)+',x:'+(before.x+dx)+',y:'+before.y+'})');
+            }
             await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mousePressed',x:before.x,y:before.y,button:'left',buttons:1,clickCount:1});
             if(phase==='right-pinned-close'){
               if(interaction==='drag')await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:before.x+dx,y:before.y,button:'left',buttons:1});
@@ -371,9 +384,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               for(const type of ['mousePressed','mouseReleased'])await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...menuPoint,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
               await wait('document.querySelector(".agent-message.placement-card .menu-items:popover-open")');
               const wheelPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message-viewport").getBoundingClientRect();return{x:r.left+100,y:r.top+15};})()');
-              window.webContents.sendInputEvent({type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0,wheelTicksX:1,hasPreciseScrollingDeltas:false,canScroll:true});
-              await wait('(()=>{const frame=window.__placementResize;return frame?.shrinking&&frame.width<frame.available-1&&frame.width>frame.available*.75;})()');
-              await protectedControlDrag(label,'right-pinned-close',interaction);await settled();
+              await protectedControlDrag(label,'right-pinned-close',interaction,wheelPoint);await settled();
               assert.ok(!await evaluate('!!document.querySelector(".agent-message-tile.expanded")'));
               assert.ok(await evaluate('[...document.querySelectorAll(".header-controls > button")].every(button=>!button.disabled)&&!document.querySelector(".agent-message.placement-card details").inert'),'Actions restore after actual disclosure completion');
               const reInits=await evaluate('window.__placementReInits');await frames();
