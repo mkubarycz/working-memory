@@ -23,7 +23,7 @@ it.each([
 });
 
 it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'delivers pinned navigation, scoped autosaves, closed-parent filtering and workstream-view moves in the actual App',
+  'delivers rail expansion restoration, pinned navigation, scoped autosaves, filtering and moves in the actual App',
   async () => {
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron executable is unavailable.');
@@ -39,7 +39,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       const topic = (id, title, status, parents = []) => ({ id, title, status, parents,
         body: '', topicType: 'type', workstreams: ['inbox', 'first'], focusedWorkstreams: [],
         created_at: 1, updated_at: 1, resourceVersion: 1 });
-      const state = window.__preferences = { saves: [], transfers: [], removals: [], createdWorkstreams: [], reads: [], reparents: [], nativeDrags: [],
+      const state = window.__preferences = { saves: [], topicSaves: [], transfers: [], removals: [], createdWorkstreams: [],
+        creationAttempts: [], autocompleteCalls: 0, reads: [], reparents: [], nativeDrags: [],
         workstreams: [ws('first', 'First', 'progress'), ws('inbox', 'Inbox', 'backlog'),
           ws('target', 'Target', 'progress'), ws('later', 'Later', 'backlog')],
         topics: [topic('closed', 'Closed parent', 'closed'),
@@ -47,6 +48,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           topic('menu-parent', 'Menu parent', 'open'),
           topic('menu-child', 'Menu child', 'open', ['menu-parent']),
           { ...topic('menu-orphan', 'Menu orphan', 'open'), workstreams: [] },
+          { ...topic('new-orphan', 'New orphan', 'open'), workstreams: [] },
+          { ...topic('backlog-new', 'Backlog destination', 'open'), workstreams: ['later'] },
           { ...topic('reparent', 'Reparent me', 'open'), workstreams: ['target'] }],
       };
       const client = {
@@ -65,6 +68,15 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       };
       const environment = { id: 'preferences-test', port: 7717, displayName: 'Preferences test',
         mcpUrl: 'http://127.0.0.1:7717/mcp', source: 'sandbox' };
+      const otherEnvironment = { ...environment, id: 'other-preferences-test', port: 7719,
+        displayName: 'Other preferences test', mcpUrl: 'http://127.0.0.1:7719/mcp' };
+      const environments = [environment, otherEnvironment];
+      let selectedEnvironment = environment;
+      if (sessionStorage.getItem('unseen-workstream')) {
+        sessionStorage.removeItem('unseen-workstream');
+        state.workstreams.push(ws('unseen', 'Unseen', 'progress'));
+        state.topics.push({ ...topic('unseen-topic', 'Unseen topic', 'open'), workstreams: ['unseen'] });
+      }
       localStorage.setItem('working-memory.desktop.document-tabs:v1:preferences-test', JSON.stringify({
         version: 1, tabs: [{ kind: 'workstream', identifier: 'first' }], selectedKey: 'workstream:first',
       }));
@@ -73,8 +85,12 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         getConfig: async () => ({ endpoint: '', model: '', hasApiKey: false,
           credentialStorage: 'session', humanName: '', profiles: [], routing: {} }),
         getOpenAiHealth: async () => ({ state: 'unreachable', result: 'Not configured', observedAt: Date.now() }),
-        discoverEnvironments: async () => ({ environments: [environment], selected: environment }),
-        getInstanceIdentity: async () => ({ environment: 'http://127.0.0.1:7717',
+        discoverEnvironments: async () => ({ environments, selected: selectedEnvironment }),
+        switchEnvironment: async mcpUrl => {
+          selectedEnvironment = environments.find(value => value.mcpUrl === mcpUrl);
+          return { environments, selected: selectedEnvironment };
+        },
+        getInstanceIdentity: async () => ({ environment: selectedEnvironment.mcpUrl.replace('/mcp', ''),
           passwordConfigured: true, passwordHint: '', setupAvailable: true, authenticated: true }),
         onInstanceAuthenticationChanged: () => () => {},
         onOpenResource: listener => { state.open = listener; return () => {}; },
@@ -88,7 +104,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         startResourceDrag: prepared => state.nativeDrags.push(prepared),
         getBackendHealth: async () => ({ state: 'healthy', endpoint: environment.mcpUrl,
           result: 'OK', observedAt: Date.now(), source: 'sandbox' }),
-        getActivePanel: async () => buildWorkstreamPanels({ available: true, workstreams: state.workstreams, topics: state.topics }).active,
+        getActivePanel: async () => {
+          if (sessionStorage.getItem('delay-panel')) {
+            sessionStorage.removeItem('delay-panel');
+            await new Promise(resolve => state.finishPanel = resolve);
+          }
+          return buildWorkstreamPanels({ available: true, workstreams: state.workstreams, topics: state.topics }).active;
+        },
         getChatHistory: async input => { state.scope = input; return { journals: [] }; },
         getAgentMessages: async () => [], listContainerApps: async () => [],
         getInstanceFeatures: async () => ({ hostTasks: false, search: true }),
@@ -101,8 +123,21 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           state.topics.push({ ...topic('new-child', input.title, 'open', [input.parent]), workstreams: [input.workstream] });
           return loadTopic('new-child');
         },
-        autocompleteTopic: async () => ({ workstreamTitle: 'Suggested destination' }),
+        autocompleteTopic: async () => {
+          state.autocompleteCalls++;
+          throw new Error('Transfers must not request AI autocomplete');
+        },
         createWorkstream: async title => {
+          state.creationAttempts.push(title);
+          if (!title || title.length > 120) throw new Error('Invalid workstream title length');
+          if (state.delayNextCreate) {
+            state.delayNextCreate = false;
+            await new Promise(resolve => state.finishCreate = resolve);
+          }
+          if (state.failNextCreate) {
+            state.failNextCreate = false;
+            throw new Error('Test create failed');
+          }
           const value = ws('new-' + state.createdWorkstreams.length, title, 'progress');
           state.createdWorkstreams.push(value);
           state.workstreams.push(value);
@@ -116,6 +151,16 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         },
         getInstanceAccess: async () => ({ requests: [], clients: [] }),
         startDocumentChanges: async () => {},
+        saveTopic: async (id, patch) => {
+          state.topicSaves.push({ id, patch });
+          if (state.delayNextTopicSave) {
+            state.delayNextTopicSave = false;
+            await new Promise(resolve => state.finishTopicSave = resolve);
+          }
+          const value = state.topics.find(topic => topic.id === id);
+          Object.assign(value, patch); value.resourceVersion++;
+          return loadTopic(id);
+        },
         saveWorkstream: async (id, patch) => {
           state.saves.push({ id, patch });
           if (patch.title === 'Inbox' && id !== 'inbox') throw new Error('Inbox is reserved for the Inbox workstream.');
@@ -163,7 +208,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       optimizeDeps: { include: [
         'svelte', '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
         '@lezer/highlight', '@lezer/markdown', '@codemirror/state', '@codemirror/view',
-        '@codemirror/lang-javascript', '@codemirror/lang-json', 'chrono-node', 'markdown-it', 'turndown', 'zod',
+        '@codemirror/lang-javascript', '@codemirror/lang-json', '@lezer/javascript', '@xyflow/svelte',
+        '@dagrejs/dagre', 'embla-carousel-svelte', 'embla-carousel-wheel-gestures', 'embla-carousel-class-names',
+        'chrono-node', 'markdown-it', 'turndown', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'preferences-browser-fixture',
@@ -181,13 +228,17 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     });
     try {
       await server.listen();
+      await server.transformRequest('/preferences-fixture.js');
+      await server.waitForRequestsIdle();
       const address = server.httpServer?.address();
       if (!address || typeof address === 'string') throw new Error('Preferences fixture did not bind a TCP port.');
       const script = join(directory, 'preferences-test.cjs');
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { once } = require('node:events');
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+        app.on('window-all-closed', () => {});
         app.whenReady().then(async () => {
           const window = new BrowserWindow({ show: false, width: 1400, height: 900 });
           window.webContents.on('console-message', event => console.error(event.message));
@@ -221,6 +272,52 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           }
           await window.loadURL('http://127.0.0.1:${address.port}/preferences-test.html');
           await wait('document.querySelector(".title-input")?.value === "First"');
+          const expansionKey = 'working-memory.desktop.workstream-expansion:v1:preferences-test';
+          const otherExpansionKey = 'working-memory.desktop.workstream-expansion:v1:other-preferences-test';
+          const expansion = id => \`document.querySelector('.active-rail [data-workstream="\${id}"] > .active-card-header > .active-twistie')\`;
+          const isExpanded = id => \`\${expansion(id)}?.getAttribute('aria-expanded') === 'true'\`;
+          async function toggleWorkstream(id) {
+            await evaluate(\`\${expansion(id)}.click()\`);
+          }
+          async function switchEnvironment(label) {
+            await evaluate('document.querySelector(".environment-trigger").click()');
+            await wait('!!document.querySelector(".environment-menu [role=menuitemradio]")');
+            await evaluate(\`[...document.querySelectorAll('.environment-menu [role=menuitemradio]')].find(button => button.textContent.trim() === \${JSON.stringify(label)}).click()\`);
+            await wait(\`document.querySelector('.environment-trigger strong')?.textContent === \${JSON.stringify(label)} && !!\${expansion('first')}\`);
+          }
+          assert.equal(await evaluate(isExpanded('first')), true);
+          assert.equal(await evaluate(isExpanded('target')), true);
+          assert.equal(await evaluate(\`localStorage.getItem('\${expansionKey}')\`), null, 'Startup must not persist defaults');
+          await evaluate(\`localStorage.setItem('\${expansionKey}', '{"not-loaded":false}')\`);
+          await toggleWorkstream('first');
+          await toggleWorkstream('target');
+          await toggleWorkstream('target');
+          const savedExpansion = { 'not-loaded': false, first: false, target: true };
+          assert.deepEqual(await evaluate(\`JSON.parse(localStorage.getItem('\${expansionKey}'))\`), savedExpansion);
+          await evaluate('sessionStorage.setItem("delay-panel", "true"); sessionStorage.setItem("unseen-workstream", "true")');
+          await window.loadURL('http://127.0.0.1:${address.port}/preferences-test.html');
+          await wait('typeof window.__preferences?.finishPanel === "function"');
+          assert.deepEqual(await evaluate(\`JSON.parse(localStorage.getItem('\${expansionKey}'))\`), savedExpansion,
+            'An unloaded panel must not clobber valid preferences');
+          await evaluate('window.__preferences.finishPanel()');
+          await wait('document.querySelector(".title-input")?.value === "First"');
+          assert.equal(await evaluate(isExpanded('first')), false, 'Collapse must survive renderer restart');
+          assert.equal(await evaluate(isExpanded('target')), true, 'Explicit expansion must survive renderer restart');
+          assert.equal(await evaluate(isExpanded('unseen')), true, 'Unseen In Progress workstreams retain expanded defaults');
+          assert.deepEqual(await evaluate(\`JSON.parse(localStorage.getItem('\${expansionKey}'))\`), savedExpansion);
+          await switchEnvironment('Other preferences test');
+          assert.equal(await evaluate(isExpanded('first')), true, 'Identical IDs in a different environment use their own defaults');
+          assert.equal(await evaluate(isExpanded('target')), true);
+          await toggleWorkstream('target');
+          assert.deepEqual(await evaluate(\`JSON.parse(localStorage.getItem('\${otherExpansionKey}'))\`), { target: false });
+          await switchEnvironment('Preferences test');
+          assert.equal(await evaluate(isExpanded('first')), false);
+          assert.equal(await evaluate(isExpanded('target')), true);
+          assert.deepEqual(await evaluate(\`JSON.parse(localStorage.getItem('\${expansionKey}'))\`), savedExpansion);
+          await window.loadURL('http://127.0.0.1:${address.port}/preferences-test.html');
+          await wait('document.querySelector(".title-input")?.value === "First"');
+          assert.equal(await evaluate(isExpanded('first')), false);
+          await toggleWorkstream('first');
           for (const title of ['I', 'In', 'Inb', 'Inbo', 'Inbox']) {
             await evaluate(\`{
               const input = document.querySelector('.title-input');
@@ -355,6 +452,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           }\`);
           await wait('window.__preferences.workstreams[0].title === "First retried" && ![...document.querySelectorAll("[role=alert]")].some(node => node.textContent.includes("Test save failed"))');
           await evaluate('window.__preferences.open("topic", "copy")');
+          await evaluate('document.getElementById("tab-related").click()');
           await wait('document.querySelector(".related-topics .topic-link")?.textContent.includes("Reparent me")');
           await evaluate('window.__preferences.topics.find(topic => topic.id === "reparent").workstreams = ["inbox"]');
           const membershipsBefore = await evaluate('window.__preferences.topics.find(topic => topic.id === "reparent").workstreams');
@@ -400,7 +498,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               await wait('[...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu child")');
             }
             await evaluate(\`(() => {
-              const selector = \${JSON.stringify(surface)} === 'document' ? '.tree-link' : '.active-rail .active-open';
+              const selector = \${JSON.stringify(surface)} === 'document' ? '.tree-link'
+                : \${JSON.stringify(surface)} === 'backlog' ? '.backlog-tree-surface .active-open'
+                : '.active-rail [data-workstream=target] .active-open';
               const row = [...document.querySelectorAll(selector)].find(row =>
                 row.querySelector('.tree-label, .active-label')?.textContent === \${JSON.stringify(label)} || row.textContent.includes(\${JSON.stringify(label)}));
               if (!row) throw new Error('Missing menu topic: ' + \${JSON.stringify(label)});
@@ -475,40 +575,37 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             target: 'later', topicId: 'menu-child', sourceWorkstream: 'first', move: true,
           });
           assert.deepEqual(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").workstreams'), ['target', 'later']);
-          // Copy/New Workstream cancellation and retry must not duplicate creation.
+          // Automatic transfer must neither prompt nor duplicate an in-flight destination.
+          await evaluate('window.__preferences.delayNextCreate = true; window.__preferences.failNextTransfer = true');
           await topicMenu('Menu parent');
           await transferMenu('Copy', 'New Workstream...');
-          await wait('document.querySelector("dialog[open] h2")?.textContent === "Copy to New Workstream"');
-          await wait('document.querySelector("dialog input")?.value === "Suggested destination"');
-          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Cancel").click()');
-          await wait('!document.querySelector("dialog[open]")');
-          assert.equal(await evaluate('window.__preferences.createdWorkstreams.length'), 0);
+          await wait('typeof window.__preferences.finishCreate === "function"');
+          assert.equal(await evaluate('!!document.querySelector("dialog[open], input[aria-label^=New]")'), false);
+          assert.equal(await evaluate('window.__preferences.creationAttempts[0]'), 'Menu parent Workstream');
           await topicMenu('Menu parent');
           await transferMenu('Copy', 'New Workstream...');
-          await wait('document.querySelector("dialog input")?.value === "Suggested destination"');
-          await evaluate(\`{
-            window.__preferences.failNextTransfer = true;
-            const input = document.querySelector('[aria-label="New workstream"]');
-            input.value = 'Authored destination';
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-          }\`);
-          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Copy").click()');
-          await wait('document.querySelector("dialog [role=alert]")?.textContent.includes("Retry to copy it to the same workstream")');
+          assert.equal(await evaluate('window.__preferences.creationAttempts.length'), 1);
+          await evaluate('window.__preferences.finishCreate()');
+          await wait('document.querySelector("[aria-label$=transfer][role=alert]")?.textContent.includes("Retry to copy it to the same workstream")');
           assert.equal(await evaluate('window.__preferences.createdWorkstreams.length'), 1);
-          assert.equal(await evaluate('window.__preferences.createdWorkstreams[0].title'), 'Authored destination');
-          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Retry Copy").click()');
-          await wait('!document.querySelector("dialog[open]")');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams[0].title'), 'Menu parent Workstream');
+          await evaluate('window.__preferences.failNextTransfer = true');
+          await evaluate('[...document.querySelectorAll("[aria-label$=transfer] button")].find(button => button.textContent.trim() === "Retry Copy").click()');
+          await wait('window.__preferences.transfers.filter(request => request.target === "new-0").length === 2 && document.querySelector("[aria-label$=transfer][role=alert]")');
+          await evaluate('[...document.querySelectorAll("[aria-label$=transfer] button")].find(button => button.textContent.trim() === "Dismiss").click()');
+          await topicMenu('Menu parent');
+          await transferMenu('Copy', 'New Workstream...');
+          await wait('!document.querySelector("[aria-label$=transfer]")');
           assert.equal(await evaluate('window.__preferences.createdWorkstreams.length'), 1);
-          assert.deepEqual(await evaluate('window.__preferences.transfers.slice(-2)'), [
+          assert.deepEqual(await evaluate('window.__preferences.transfers.slice(-3)'), [
+            { target: 'new-0', topicId: 'menu-parent', sourceWorkstream: 'first', move: false },
             { target: 'new-0', topicId: 'menu-parent', sourceWorkstream: 'first', move: false },
             { target: 'new-0', topicId: 'menu-parent', sourceWorkstream: 'first', move: false },
           ]);
           await topicMenu('Menu parent');
           await transferMenu('Move', 'New Workstream...');
-          await wait('document.querySelector("dialog[open] h2")?.textContent === "Move to New Workstream"');
-          await wait('document.querySelector("dialog input")?.value === "Suggested destination"');
-          await evaluate('[...document.querySelectorAll("dialog button")].find(button => button.textContent.trim() === "Move").click()');
-          await wait('!document.querySelector("dialog[open]") && ![...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu parent")');
+          await wait('!document.querySelector("[aria-label$=transfer]") && ![...document.querySelectorAll(".tree-label")].some(row => row.textContent === "Menu parent")');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams[1].title'), 'Menu parent Workstream');
           assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
             target: 'new-1', topicId: 'menu-parent', sourceWorkstream: 'first', move: true,
           });
@@ -521,6 +618,22 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await wait('window.__preferences.transfers.at(-1)?.topicId === "menu-orphan"');
           assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
             target: 'target', topicId: 'menu-orphan', sourceWorkstream: '', move: false,
+          });
+          await topicMenu('New orphan', 'backlog');
+          await transferMenu('Move', 'New Workstream...');
+          await wait('!document.querySelector("[aria-label$=transfer]") && window.__preferences.createdWorkstreams.length === 3');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams[2].title'), 'New orphan Workstream');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'new-2', topicId: 'new-orphan', sourceWorkstream: '', move: true,
+          });
+          await evaluate('document.querySelector(".backlog-tree-surface [data-workstream=later] > .active-card-header > .active-twistie[aria-expanded=false]")?.click()');
+          await evaluate('document.querySelector(".backlog-tree-surface [data-workstream=later] .active-group-header > button[aria-expanded=false]")?.click()');
+          await wait('[...document.querySelectorAll(".backlog-tree-surface [data-workstream=later] .active-label")].some(label => label.textContent === "Backlog destination")');
+          await topicMenu('Backlog destination', 'backlog');
+          await transferMenu('Copy', 'New Workstream...');
+          await wait('!document.querySelector("[aria-label$=transfer]") && window.__preferences.createdWorkstreams.length === 4');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'new-3', topicId: 'backlog-new', sourceWorkstream: 'later', move: false,
           });
           await topicMenu('Copy me', 'rail');
           await transferMenu('Copy', 'Later');
@@ -544,14 +657,72 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           assert.deepEqual(await evaluate('window.__preferences.topics.find(topic => topic.id === "menu-child").workstreams'), ['later']);
           await evaluate('[...document.querySelectorAll(".document-tab-select")].find(tab => tab.textContent.trim() === "Menu child").click()');
           await wait('window.__preferences.reads.filter(read => read.kind === "topic" && read.id === "menu-child").length > ' + readsBeforeRemoval);
+          await evaluate('window.__preferences.open("topic", "copy")');
+          await wait('document.querySelector("input[aria-label^=Topic][aria-label$=title]")?.value === "Copy me"');
+          const attemptsBeforeTitleSave = await evaluate('window.__preferences.creationAttempts.length');
+          const transfersBeforeCreateFailure = await evaluate('window.__preferences.transfers.length');
+          await evaluate(\`{
+            window.__preferences.delayNextTopicSave = true;
+            window.__preferences.failNextCreate = true;
+            const input = document.querySelector('[aria-label="Topic title"]');
+            input.value = 'Saved title';
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          }\`);
+          await topicMenu('Copy me', 'rail');
+          await transferMenu('Copy', 'New Workstream...');
+          await wait('typeof window.__preferences.finishTopicSave === "function"');
+          assert.equal(await evaluate('window.__preferences.creationAttempts.length'), attemptsBeforeTitleSave);
+          await evaluate('window.__preferences.finishTopicSave()');
+          await wait('document.querySelector("[aria-label$=transfer][role=alert]")?.textContent.includes("Test create failed")');
+          assert.equal(await evaluate('window.__preferences.creationAttempts.at(-1)'), 'Saved title Workstream');
+          assert.equal(await evaluate('window.__preferences.transfers.length'), transfersBeforeCreateFailure);
+          await evaluate('[...document.querySelectorAll("[aria-label$=transfer] button")].find(button => button.textContent.trim() === "Retry Copy").click()');
+          await wait('!document.querySelector("[aria-label$=transfer]")');
+          assert.equal(await evaluate('window.__preferences.createdWorkstreams.at(-1).title'), 'Saved title Workstream');
+          assert.deepEqual(await evaluate('window.__preferences.transfers.at(-1)'), {
+            target: 'new-4', topicId: 'copy', sourceWorkstream: 'target', move: false,
+          });
+          let cachedTreeTitle = 'Saved title';
+          for (const [title, expected, operation] of [
+            ['a'.repeat(109), 'a'.repeat(109) + ' Workstream', 'Copy'],
+            ['b'.repeat(120), 'b'.repeat(109) + ' Workstream', 'Copy'],
+            ['c'.repeat(108) + String.fromCodePoint(0x1f680) + 'tail', 'c'.repeat(108) + ' Workstream', 'Move'],
+          ]) {
+            await evaluate('window.__preferences.open("topic", "copy")');
+            await wait('!!document.querySelector("input[aria-label^=Topic][aria-label$=title]")');
+            await evaluate(\`{
+              const input = document.querySelector('[aria-label="Topic title"]');
+              input.value = \${JSON.stringify(title)};
+              input.dispatchEvent(new Event('input', { bubbles: true }));
+            }\`);
+            await wait(\`window.__preferences.topics.find(topic => topic.id === 'copy').title === \${JSON.stringify(title)}\`);
+            await evaluate('window.__preferences.open("workstream", "target")');
+            await wait('document.querySelector(".title-input")?.value === "Target"');
+            await topicMenu(cachedTreeTitle);
+            await transferMenu(operation, 'New Workstream...');
+            await wait('!document.querySelector("[aria-label$=transfer]")');
+            assert.equal(await evaluate('window.__preferences.createdWorkstreams.at(-1).title'), expected);
+            assert.equal(await evaluate('window.__preferences.createdWorkstreams.at(-1).title.length <= 120 && window.__preferences.createdWorkstreams.at(-1).title.isWellFormed()'), true);
+            assert.equal(await evaluate('window.__preferences.topics.find(topic => topic.id === "copy").title'), title);
+            assert.equal(await evaluate('window.__preferences.transfers.at(-1).move'), operation === 'Move');
+            assert.equal(await evaluate('window.__preferences.transfers.at(-1).topicId'), 'copy');
+            assert.equal(await evaluate('window.__preferences.transfers.at(-1).sourceWorkstream'), 'target');
+            cachedTreeTitle = title;
+          }
+          assert.equal(await evaluate('window.__preferences.autocompleteCalls'), 0);
+          assert.equal(await evaluate('!!document.querySelector("dialog[open], input[aria-label^=New]")'), false);
           console.log('preferences-browser: pinning, Inbox, scoped saves, visibility and native move/copy passed');
-          window.destroy(); app.exit(0);
+          const closed = once(window, 'closed'), destroyed = once(window.webContents, 'destroyed');
+          window.close(); await Promise.all([closed, destroyed]);
+          console.log('preferences-browser: native window and WebContents closed before exit');
+          app.exit(0);
         }).catch(error => { console.error(error); app.exit(1); });
       `);
       const { stdout, stderr } = await promisify(execFile)(executable, [script], {
         timeout: 60_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
       expect(stdout, stderr).toContain('preferences-browser: pinning, Inbox, scoped saves, visibility and native move/copy passed');
+      expect(stdout, stderr).toContain('preferences-browser: native window and WebContents closed before exit');
     } finally {
       await server.close();
       await rm(directory, { recursive: true, force: true });

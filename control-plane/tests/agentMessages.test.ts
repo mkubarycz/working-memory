@@ -205,7 +205,7 @@ describe('versioned automatic Alert migration', () => {
       if (deletedAt !== null) current = await client.agentMessageRestore({ id: current.id });
       current = await client.agentMessageUpdate({ id: current.id, title: 'Still preserved' });
       expect(current.description).toBe(description);
-      current = await client.agentMessageUpdate({ id: current.id, status: 'acknowledged', attention: false });
+      current = await client.agentMessageUpdate({ id: current.id, status: 'open', attention: false });
       expect(current.description).toBe(description);
       const generic = await client.updateDocument({
         id: current.id, expectedResourceVersion: current.resourceVersion, spec: { title: 'Generic edit' },
@@ -274,7 +274,7 @@ describe('versioned automatic Alert migration', () => {
     expect(() => openStore(file)).toThrow(/rolled back/);
     const db = new DatabaseSync(file);
     expect(db.prepare("SELECT count(*) AS n FROM resources WHERE kind = 'Alert'").get()).toMatchObject({ n: 2 });
-    expect(db.prepare("SELECT count(*) AS n FROM resource_migrations").get()).toMatchObject({ n: 0 });
+    expect(db.prepare("SELECT count(*) AS n FROM resource_migrations WHERE name='agent-messages'").get()).toMatchObject({ n: 0 });
     db.close();
   });
   it('rolls back an interrupted write and safely retries on next startup', () => {
@@ -379,7 +379,7 @@ describe('versioned automatic Alert migration', () => {
       expect((deleted.spec.legacy_source as { row: { resource_version: number } }).row.resource_version).toBe(2);
     } finally { await server.close(); }
   });
-  it('allows migrated actionable orphan references through actual MCP acknowledge/resolve/title edits but rejects new dangling references', async () => {
+  it('allows migrated actionable orphan references through actual MCP resolve/title edits but rejects new dangling references', async () => {
     const file = legacyDatabase([{ spec: { status: 'alert', topics: ['missing-topic', 'deleted-topic-id'] } }]);
     const db = new DatabaseSync(file);
     db.prepare(`INSERT INTO resources(id,kind,labels,spec,status,created_at,updated_at,deleted_at,resource_version)
@@ -395,7 +395,7 @@ describe('versioned automatic Alert migration', () => {
     const json = (result: unknown) => JSON.parse((result as { content: Array<{ text: string }> }).content[0].text) as DocumentEnvelope;
     try {
       let current = original;
-      for (const lifecycle of ['acknowledge', 'resolve']) {
+      for (const lifecycle of ['resolve']) {
         current = json(await call(`ws-agent-message-${lifecycle}`, { id: current.metadata.id, expectedResourceVersion: current.metadata.resourceVersion }));
         expect(current.spec.topics).toEqual(['missing-topic', 'deleted-topic-id']);
         expect(current.spec.legacy_source).toEqual(original.spec.legacy_source);
@@ -415,7 +415,7 @@ describe('versioned automatic Alert migration', () => {
 });
 
 describe('AgentMessage MCP over isolated HTTP', () => {
-  it.each(['open', 'acknowledged', 'resolved'])('a real title-only MCP patch preserves %s lifecycle and all unrelated source fields byte-identically', async (status) => {
+  it.each(['open', 'resolved'])('a real title-only MCP patch preserves %s lifecycle and all unrelated source fields byte-identically', async (status) => {
     const store = memory();
     const type = store.createDocument({ kind: 'TopicType', spec: { label: 'Topic', icon: 'circle', description: 'Topic' } });
     const topic = store.createDocument({ kind: 'Topic', spec: { title: 'Source topic', status: 'open', topicType: type.metadata.id } });
@@ -448,7 +448,7 @@ describe('AgentMessage MCP over isolated HTTP', () => {
     const incompatible = [
       create(store, message({ category: 'approval' })),
       create(store, message({ category: 'error' })),
-      create(store, message({ status: 'acknowledged' })),
+      create(store, message({ status: 'open', attention: false })),
     ];
     const server = await startServer({ port: 0, store });
     const client = new Client({ name: 'legacy-mixed-list-test', version: '1' });
@@ -528,10 +528,12 @@ describe('AgentMessage MCP over isolated HTTP', () => {
       expect(json(await call('wm-document-read', { kind: 'Alert' })).documents[0].metadata.id).toBe(created.metadata.id);
       expect(await call('ws-alert-read', { id: created.metadata.id })).toMatchObject({ isError: true });
       expect(await call('wm-document-update', { id: created.metadata.id, expectedResourceVersion: created.metadata.resourceVersion, spec: { category: 'informational' } })).toMatchObject({ isError: true });
-      let current = json(await call('ws-agent-message-acknowledge', { id: created.metadata.id, expectedResourceVersion: created.metadata.resourceVersion }));
-      expect(current.spec).toMatchObject({ status: 'acknowledged', attention: false, category: 'approval' });
+      const retired = await call('ws-agent-message-acknowledge', { id: created.metadata.id, expectedResourceVersion: created.metadata.resourceVersion });
+      expect(retired).toMatchObject({ isError: true });
+      expect(JSON.stringify(retired)).toContain('retired');
+      expect(store.getDocument({ id: created.metadata.id })).toEqual(created);
+      let current = json(await call('ws-agent-message-resolve', { id: created.metadata.id, expectedResourceVersion: created.metadata.resourceVersion }));
       expect(await call('ws-agent-message-resolve', { id: created.metadata.id, expectedResourceVersion: created.metadata.resourceVersion })).toMatchObject({ isError: true });
-      current = json(await call('ws-agent-message-resolve', { id: current.metadata.id, expectedResourceVersion: current.metadata.resourceVersion }));
       expect(current.spec.status).toBe('resolved');
       await call('ws-agent-message-delete', { id: current.metadata.id });
       expect(await call('ws-agent-message-update', { id: current.metadata.id, expectedResourceVersion: current.metadata.resourceVersion, spec: { title: 'revive?' } })).toMatchObject({ isError: true });

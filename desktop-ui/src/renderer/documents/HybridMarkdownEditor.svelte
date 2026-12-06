@@ -4,7 +4,7 @@
   import { markdown } from '@codemirror/lang-markdown';
   import { HighlightStyle, syntaxHighlighting } from '@codemirror/language';
   import { tags } from '@lezer/highlight';
-  import { Autolink } from '@lezer/markdown';
+  import { Autolink, Table } from '@lezer/markdown';
   import { Compartment, EditorState, Transaction } from '@codemirror/state';
   import {
     drawSelection,
@@ -103,12 +103,16 @@
 
   onMount(() => {
     if (!host) return;
+    const openLink = onOpenLink;
+    const resolveAndOpenLink = openLink
+      ? (href: string) => openLink(resolveMarkdownImageSource(href, attachmentBaseUrl))
+      : undefined;
     view = new EditorView({
       parent: host,
       state: EditorState.create({
         doc: value,
         extensions: [
-          markdown({ extensions: [Autolink] }),
+          markdown({ extensions: [Autolink, Table] }),
           syntaxHighlighting(HighlightStyle.define([
             { tag: tags.strong, class: 'cm-live-strong' },
             { tag: tags.emphasis, class: 'cm-live-emphasis' },
@@ -127,11 +131,11 @@
           }),
           placeholder('Write a note…'),
           livePreviewActivated,
-          liveMarkdownPreview,
+          liveMarkdownPreview(attachmentBaseUrl, resolveAndOpenLink),
           liveMarkdownTheme,
           attachmentImagePreview(attachmentBaseUrl),
-          onOpenLink
-            ? markdownLinkClicks((href) => onOpenLink(resolveMarkdownImageSource(href, attachmentBaseUrl)))
+          resolveAndOpenLink
+            ? markdownLinkClicks(resolveAndOpenLink)
             : [],
           EditorView.theme({
             '&': {

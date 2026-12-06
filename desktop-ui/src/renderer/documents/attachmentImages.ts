@@ -86,6 +86,7 @@ function buildImageDecorations(
   const decorations: Range<Decoration>[] = [];
   syntaxTree(state).iterate({
     enter(node) {
+      if (node.name === 'Table') return false;
       if (node.name !== 'Image' || selectionTouches(state, node.from, node.to)) return;
       const parsed = parseMarkdownImage(state.doc.sliceString(node.from, node.to));
       if (!parsed) return;

@@ -18,7 +18,7 @@ export function reminderTiming(message: AgentMessageVM, now = Date.now()): { tex
   if (message.dueAt === undefined || !Number.isSafeInteger(message.dueAt) || message.dueAt <= 0) {
     throw new Error('Reminder is missing a valid deadline in Unix seconds.');
   }
-  if (message.status !== 'open') return { text: message.status === 'acknowledged' ? 'Acknowledged' : 'Resolved', overdue: false };
+  if (message.status !== 'open') return { text: 'Closed', overdue: false };
   return {
     text: `Due ${formatRelativeDocumentTime(message.dueAt, now)}`,
     overdue: message.dueAt * 1000 <= now,
@@ -69,13 +69,7 @@ export function presetReminderDeadline(preset: ReminderSnoozePreset, now = Date.
 export function messageStatusActions(status: AgentMessageVM['status']): {
   label: string; status: AgentMessageVM['status'];
 }[] {
-  if (status === 'open') return [
-    { label: 'Acknowledge', status: 'acknowledged' }, { label: 'Resolve', status: 'resolved' },
-  ];
-  return [
-    ...(status === 'acknowledged' ? [{ label: 'Resolve', status: 'resolved' as const }] : []),
-    { label: 'Reopen', status: 'open' },
-  ];
+  return status === 'open' ? [{ label: 'Close card', status: 'resolved' }] : [{ label: 'Reopen', status: 'open' }];
 }
 
 export function messagesForContext(messages: AgentMessageVM[], context: ScopedChatContext | undefined,

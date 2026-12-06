@@ -138,7 +138,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
       optimizeDeps: { include: [
         'svelte', '@codemirror/commands', '@codemirror/lang-markdown', '@codemirror/language',
         '@lezer/highlight', '@lezer/markdown', '@codemirror/state', '@codemirror/view',
-        '@codemirror/lang-javascript', '@codemirror/lang-json', 'chrono-node', 'markdown-it', 'turndown', 'zod',
+        '@codemirror/lang-javascript', '@codemirror/lang-json', '@lezer/javascript', '@xyflow/svelte',
+        '@dagrejs/dagre', 'embla-carousel-svelte', 'embla-carousel-wheel-gestures', 'embla-carousel-class-names',
+        'chrono-node', 'markdown-it', 'turndown', 'zod',
       ] },
       plugins: [svelte(), {
         name: 'connection-browser-fixture',
@@ -156,14 +158,23 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     });
     try {
       await server.listen();
+      await server.transformRequest('/connection-fixture.js');
+      await server.waitForRequestsIdle();
       const address = server.httpServer?.address();
       if (!address || typeof address === 'string') throw new Error('Connection fixture did not bind a TCP port.');
       const script = join(directory, 'connection-test.cjs');
       await writeFile(script, `
         const { app, BrowserWindow } = require('electron');
         const assert = require('node:assert/strict');
+        const { once } = require('node:events');
         app.setPath('userData', ${JSON.stringify(join(directory, 'profile'))});
+        app.on('window-all-closed', () => {});
         app.whenReady().then(async () => {
+          async function closeWindow(target) {
+            const closed = once(target, 'closed'), destroyed = once(target.webContents, 'destroyed');
+            target.close(); await Promise.all([closed, destroyed]);
+            assert.equal(target.isDestroyed(), true);
+          }
           const window = new BrowserWindow({ show: false });
           window.webContents.on('console-message', event => console.error(event.message));
           const evaluate = code => window.webContents.executeJavaScript(code);
@@ -357,7 +368,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await signedOut.webContents.executeJavaScript("document.querySelectorAll('input[type=password]').length"), mode === 'setup' ? 2 : 1);
             assert.equal(await signedOut.webContents.executeJavaScript("document.querySelector('.shell')"), null);
             assert.equal(await signedOut.webContents.executeJavaScript("window.__connectionTest.streamStarts"), 0);
-            signedOut.destroy();
+            await closeWindow(signedOut);
           }
           await evaluate("window.__connectionTest.mode = 'timeout'; window.__connectionTest.heartbeat()");
           await wait("!!document.querySelector('.instance-connection-notice')");
@@ -380,9 +391,6 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           await evaluate(openObservability);
           await wait("document.body.innerText.includes('Feature status unavailable')");
           assert.equal(await evaluate("window.__connectionTest.mounts.length"), 1);
-          offline.destroy();
-          startup.destroy();
-          window.destroy();
           async function waitStartup(code, target = startup) {
             const until = Date.now() + 10_000;
             while (Date.now() < until) {
@@ -392,6 +400,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             throw new Error('Startup recovery timed out: ' + code);
           }
           console.log('connection-browser: workspace, drafts, retry, startup, revocation and environment isolation passed');
+          await Promise.all([offline, startup, window].map(closeWindow));
+          console.log('connection-browser: native windows and WebContents closed before exit');
           app.exit(0);
         }).catch(error => { console.error(error); app.exit(1); });
       `);
@@ -399,6 +409,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         timeout: 60_000, env: { ...process.env, ELECTRON_RUN_AS_NODE: '' },
       });
       expect(stdout, stderr).toContain('connection-browser: workspace, drafts, retry, startup, revocation and environment isolation passed');
+      expect(stdout, stderr).toContain('connection-browser: native windows and WebContents closed before exit');
     } finally {
       await server.close();
       await rm(directory, { recursive: true, force: true });

@@ -50,6 +50,33 @@ const noPermissions = (): InstancePermissions => ({
   tools: { create: false, read: false, update: false, delete: false, run: false },
 });
 
+it('keeps placement suggestion read-only and requires create/update for shared placement reconciliation', async () => {
+  const { access, owner, connect, store } = await fixture();
+  store.createDocument({ kind: 'TopicType', spec: { label: 'Topic', icon: 'symbol-key' } });
+  const topic = store.createDocument({ kind: 'Topic', spec: { title: 'Placement authorization' } });
+  const enrollment = access.request({ label: 'Placement reader', access: 'write', refresh: false }, '', 'test');
+  const permissions = noPermissions();
+  permissions.content.read = true;
+  access.setPermissions(owner!.token, enrollment.requestId, 'request', permissions);
+  access.decide(owner!.token, enrollment.requestId, true);
+  const issued = access.claim(enrollment.requestId, enrollment.requestSecret);
+  if (!('token' in issued)) throw new Error('Expected client credential');
+  const client = await connect(issued.token);
+  expect(value(await client.callTool({ name: 'wm-topic-suggest-placement', arguments: { id: topic.metadata.id } })))
+    .toMatchObject({ state: 'disabled' });
+  const refresh = () => client.callTool({ name: 'wm-topic-refresh-placement-card',
+    arguments: { id: topic.metadata.id, expectedResourceVersion: topic.metadata.resourceVersion } });
+  await expect(refresh()).rejects.toThrow('Additional access requested');
+  permissions.content.update = true;
+  access.setPermissions(owner!.token, issued.clientId, 'client', permissions);
+  await expect(refresh()).rejects.toThrow();
+  expect(store.listDocuments({ kind: 'AgentMessage' })).toEqual([]);
+  permissions.content.create = true;
+  access.setPermissions(owner!.token, issued.clientId, 'client', permissions);
+  expect(value(await refresh())).toMatchObject({ result: { state: 'disabled' }, message: null });
+  expect(store.getDocument({ id: topic.metadata.id })).toEqual(topic);
+});
+
 it('searches only readable kinds before ranking/limits and rechecks permissions on every call', async () => {
   const { access, owner, connect, store } = await fixture();
   new InstanceFeatureStore(store.db).write({ search: true });

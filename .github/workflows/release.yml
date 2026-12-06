@@ -23,10 +23,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '22'
       - name: Test Feedback service
@@ -64,7 +64,7 @@ jobs:
             os: ubuntu-latest
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build backend image
         env:
           VERSION: ${{ needs.version.outputs.version }}
@@ -85,7 +85,7 @@ jobs:
             exit 1
           fi
           docker save --output "$RUNNER_TEMP/image.tar" "working-memory-control-plane:$VERSION"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ci-only-backend-linux-${{ matrix.arch }}
           path: ${{ runner.temp }}/image.tar
@@ -109,12 +109,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Set up Node.js 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '22'
           cache: 'npm'
@@ -123,13 +123,13 @@ jobs:
             desktop-ui/package-lock.json
 
       - name: Download prebuilt backend image
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: ci-only-backend-linux-${{ matrix.arch }}
           path: backend-image
 
       - name: Set up embedding runtime build Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.13'
 
@@ -181,7 +181,7 @@ jobs:
         run: bash scripts/verify-mac-installers.sh desktop-ui/release
 
       - name: Upload installer artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: working-memory-installer-${{ matrix.target }}-${{ matrix.arch }}-${{ needs.version.outputs.version }}
           if-no-files-found: error
@@ -198,13 +198,13 @@ jobs:
       packages: write
     steps:
       - name: Download backend images
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: backend-images
           pattern: ci-only-backend-linux-*
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -231,7 +231,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Download installers
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: installers
           merge-multiple: true

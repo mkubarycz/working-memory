@@ -1,8 +1,9 @@
-import type { ControlPlaneClient } from '../../../shared/controlPlaneClient';
+import { ControlPlaneClient, type PlacementCardRefresh } from '../../../shared/controlPlaneClient';
 import { embeddingDashboardSchema, relatedTopicsSchema, isPrivateEmbeddingAddress, embeddingErrorMessage, type RelatedTopics } from '../../../control-plane/src/embeddingContract';
 import type { EmbeddingAction, EmbeddingDashboard } from '../shared/embeddings';
 import type { EmbeddingServiceManager } from './embeddingServiceManager';
 import { topicPlacementSchema, topicPlacementApplySchema, type TopicPlacement, type TopicPlacementApply } from '../../../control-plane/src/topicPlacementContract';
+import { placementCardRefreshInputSchema, type PlacementCardChoice } from '../../../control-plane/src/agentMessageCardContract';
 
 type Target = { endpoint: string; client: Pick<ControlPlaneClient, 'callTool'> };
 const isLocalEndpoint = (endpoint: string) => ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(endpoint).hostname);
@@ -78,6 +79,21 @@ export class LocalEmbeddings {
   }
   async placement(id: string): Promise<TopicPlacement> {
     return topicPlacementSchema.parse(await this.call(this.target(), 'wm-topic-suggest-placement', { id }));
+  }
+  async refreshPlacementCard(id: string, expectedResourceVersion: number, choice?: PlacementCardChoice): Promise<PlacementCardRefresh> {
+    const target = this.target();
+    const outcome = await target.client.callTool('wm-topic-refresh-placement-card',
+      placementCardRefreshInputSchema.parse({ id, expectedResourceVersion, ...choice }));
+    if (this.current()?.endpoint !== target.endpoint) throw new Error('Selected environment changed.');
+    if (!outcome.ok) {
+      if (/unknown tool|tool.*not found|method not found|unsupported tool/i.test(outcome.error ?? '')) {
+        throw new Error('Placement cards are unsupported by this backend. Update the selected backend.');
+      }
+      throw new Error(outcome.error || 'Placement card refresh failed.');
+    }
+    const response = ControlPlaneClient.parsePlacementCardRefresh(outcome.result);
+    if (choice && response.decision !== choice.decision) throw new Error('Update the backend to support explicit placement review choices.');
+    return response;
   }
   async applyPlacement(input: TopicPlacementApply): Promise<void> {
     await this.call(this.target(), 'wm-topic-apply-placement', topicPlacementApplySchema.parse(input));

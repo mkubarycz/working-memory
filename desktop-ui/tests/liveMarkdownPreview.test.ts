@@ -1,5 +1,5 @@
 import { markdown } from '@codemirror/lang-markdown';
-import { Autolink } from '@lezer/markdown';
+import { Autolink, Table } from '@lezer/markdown';
 import { EditorState } from '@codemirror/state';
 import { EditorView } from '@codemirror/view';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,18 +15,20 @@ import {
   type LinkPointerEvent,
 } from '../src/renderer/documents/liveMarkdownPreview';
 
+const preview = liveMarkdownPreview();
+
 describe('live Markdown preview', () => {
   function createState(doc: string, anchor = 0): EditorState {
     return EditorState.create({
       doc,
       selection: { anchor },
-      extensions: [markdown({ extensions: [Autolink] }), livePreviewActivated, liveMarkdownPreview],
+      extensions: [markdown({ extensions: [Autolink, Table] }), livePreviewActivated, preview],
     });
   }
 
   function replacements(state: EditorState): Array<[number, number]> {
     const ranges: Array<[number, number]> = [];
-    state.field(liveMarkdownPreview).between(0, state.doc.length, (from, to) => {
+    state.field(preview).between(0, state.doc.length, (from, to) => {
       if (from < to) ranges.push([from, to]);
     });
     return ranges;
@@ -46,7 +48,7 @@ describe('live Markdown preview', () => {
   it('renders the first line without exposing its syntax before activation', () => {
     const state = createState('# Heading\n\n**bold**', 2);
     const decorations: Array<{ from: number; to: number; spec: Record<string, unknown> }> = [];
-    state.field(liveMarkdownPreview).between(0, state.doc.length, (from, to, value) => {
+    state.field(preview).between(0, state.doc.length, (from, to, value) => {
       decorations.push({ from, to, spec: value.spec });
     });
 
@@ -65,7 +67,7 @@ describe('live Markdown preview', () => {
       effects: activateLivePreview.of(),
     }).state;
     const decorations: Array<{ from: number; to: number; spec: Record<string, unknown> }> = [];
-    state.field(liveMarkdownPreview).between(0, state.doc.length, (from, to, value) => {
+    state.field(preview).between(0, state.doc.length, (from, to, value) => {
       decorations.push({ from, to, spec: value.spec });
     });
 
@@ -149,7 +151,7 @@ describe('live Markdown preview', () => {
   it('identifies bullet and ordered lines for stable hanging indentation', () => {
     const state = createState('- bullet\n  2. ordered');
     const lineClasses: string[] = [];
-    state.field(liveMarkdownPreview).between(0, state.doc.length, (_from, _to, value) => {
+    state.field(preview).between(0, state.doc.length, (_from, _to, value) => {
       if (typeof value.spec.class === 'string' && value.spec.class.includes('cm-live-list-line')) {
         lineClasses.push(value.spec.class);
       }
@@ -169,6 +171,60 @@ describe('live Markdown preview', () => {
 
     expect(replacements(active)).toEqual([[8, 10]]);
   });
+
+  it('renders a pipe table as one block without changing its Markdown source', () => {
+    const doc = '| Name | Details |\n| :--- | ---: |\n| **Example** | [Docs](https://example.com) and a\\|b |\n\nTail';
+    const state = createState(doc);
+    const blocks: Array<[number, number]> = [];
+    state.field(preview).between(0, doc.length, (from, to, value) => {
+      if (value.spec.block && value.spec.widget) blocks.push([from, to]);
+    });
+
+    expect(blocks).toEqual([[0, doc.indexOf('\n\nTail')]]);
+    expect(replacements(state)).toEqual(blocks);
+    expect(state.doc.toString()).toBe(doc);
+  });
+
+  it('reveals the whole table for editing and renders it again after leaving', () => {
+    const doc = '| Name | Value |\n| --- | --- |\n| **Example** | `code` |\n\nTail';
+    const initial = createState(doc);
+    const editing = initial.update({
+      effects: activateLivePreview.of(),
+      selection: { anchor: doc.indexOf('Example') },
+    }).state;
+    expect(replacements(editing)).toEqual([]);
+    expect(editing.doc.toString()).toBe(doc);
+
+    const updated = editing.update({
+      changes: { from: doc.indexOf('Example'), to: doc.indexOf('Example') + 7, insert: 'Changed' },
+    }).state;
+    const rendered = updated.update({ selection: { anchor: updated.doc.length } }).state;
+    expect(replacements(rendered)).toEqual([[0, doc.indexOf('\n\nTail')]]);
+    expect(rendered.doc.toString()).toBe(doc.replace('Example', 'Changed'));
+
+    const boundary = rendered.update({ selection: { anchor: 0 } }).state;
+    expect(replacements(boundary)).toEqual([]);
+  });
+
+  it('leaves invalid pipe tables and fenced table examples as literal source', () => {
+    const doc = [
+      '| Missing | separator |',
+      '| Still | plain text |',
+      '',
+      '```markdown',
+      '| Name | Value |',
+      '| --- | --- |',
+      '| Example | Ready |',
+      '```',
+    ].join('\n');
+    const state = createState(doc);
+    const widgets: unknown[] = [];
+    state.field(preview).between(0, doc.length, (_from, _to, value) => {
+      if (value.spec.widget) widgets.push(value.spec.widget);
+    });
+    expect(widgets).toEqual([]);
+    expect(state.doc.toString()).toBe(doc);
+  });
 });
 
 describe('live Markdown link clicks', () => {
@@ -186,7 +242,7 @@ describe('live Markdown link clicks', () => {
     const state = EditorState.create({
       doc,
       selection: { anchor },
-      extensions: [markdown({ extensions: [Autolink] }), livePreviewActivated, liveMarkdownPreview],
+      extensions: [markdown({ extensions: [Autolink] }), livePreviewActivated, preview],
     });
     return activated ? state.update({ effects: activateLivePreview.of() }).state : state;
   }
@@ -199,7 +255,7 @@ describe('live Markdown link clicks', () => {
 
   function linkTargets(state: EditorState): string[] {
     const targets: string[] = [];
-    state.field(liveMarkdownPreview).between(0, state.doc.length, (from, to, value) => {
+    state.field(preview).between(0, state.doc.length, (from, to, value) => {
       if (String(value.spec.class ?? '').includes('cm-live-link-target')) {
         targets.push(state.doc.sliceString(from, to));
       }
@@ -210,7 +266,7 @@ describe('live Markdown link clicks', () => {
   function visibleFirstLine(state: EditorState): string {
     const line = state.doc.line(1);
     const hidden = new Set<number>();
-    state.field(liveMarkdownPreview).between(line.from, line.to, (from, to, value) => {
+    state.field(preview).between(line.from, line.to, (from, to, value) => {
       if (value.spec.atomic !== true || value.spec.widget) return;
       for (let pos = from; pos < to; pos += 1) hidden.add(pos);
     });
@@ -297,7 +353,7 @@ describe('live Markdown link clicks', () => {
   it('decorates rendered links with their resolved target as the native hover tooltip', () => {
     const state = createState();
     const titles: Array<{ text: string; title: string }> = [];
-    state.field(liveMarkdownPreview).between(0, state.doc.length, (from, to, value) => {
+    state.field(preview).between(0, state.doc.length, (from, to, value) => {
       const title = value.spec.attributes?.title;
       if (title) titles.push({ text: state.doc.sliceString(from, to), title });
     });
@@ -322,7 +378,7 @@ describe('live Markdown link clicks', () => {
     }).state;
     const titles = (state: EditorState) => {
       const values: string[] = [];
-      state.field(liveMarkdownPreview).between(0, state.doc.length, (_from, _to, value) => {
+      state.field(preview).between(0, state.doc.length, (_from, _to, value) => {
         if (value.spec.attributes?.title) values.push(value.spec.attributes.title);
       });
       return values;

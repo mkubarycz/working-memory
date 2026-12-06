@@ -3,6 +3,8 @@ import type { AgentMessage } from '../controlPlaneClient';
 export interface AgentMessageTopicReference {
   id: string;
   title: string | null;
+  topicType?: string;
+  icon?: string | null;
   unavailableReason?: string;
 }
 
@@ -23,6 +25,8 @@ export interface AgentMessageVM {
   recommendedAction: string;
   status: AgentMessage['status'];
   category: AgentMessage['category'];
+  card?: AgentMessage['card'];
+  resourceVersion?: number;
   dueAt?: number;
   severity: AgentMessage['severity'];
   attention: boolean;
@@ -48,6 +52,8 @@ export function toAgentMessageVM(message: AgentMessage): AgentMessageVM {
     recommendedAction: message.recommended_action,
     status: message.status,
     category: message.category,
+    ...(message.card ? { card: message.card } : {}),
+    resourceVersion: message.resourceVersion,
     ...(message.due_at !== undefined ? { dueAt: message.due_at } : {}),
     severity: message.severity,
     attention: message.attention,
@@ -82,7 +88,7 @@ function scopedMessagePredicate(scope: readonly string[] | AgentMessageScope): (
 
 /** Preserve complete history, scoped by authored topic ids and explicit document IDs. */
 export function compareAgentMessages(a: AgentMessage, b: AgentMessage): number {
-  const rank = { open: 0, acknowledged: 1, resolved: 2 };
+  const rank = { open: 0, resolved: 1 };
   return rank[a.status] - rank[b.status]
     || (a.status === 'open'
       ? Number(b.category === 'reminder') - Number(a.category === 'reminder')

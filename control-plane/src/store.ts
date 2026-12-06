@@ -20,6 +20,7 @@ import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { ensureSystemImportAgent, migrateAgentMessages } from './agentMessageMigration.js';
+import { migrateAgentMessageOpenClosed } from './agentMessageOpenClosedMigration.js';
 import { agentMessageSpec, persistedAgentMessageSpec, legacyToMessage, AGENT_MESSAGE_KIND } from './kinds/agentmessage/spec.js';
 import { AGENT_KIND, SYSTEM_IMPORT_AGENT_ID, agentSpec, normalizeAgentName } from './kinds/agent/spec.js';
 import { ensureHostTaskSchema } from './hostTasks.js';
@@ -374,6 +375,7 @@ export function openStore(dbFilePath: string): Store {
   ensureSchema(db);
   try {
     registerDocumentSearchFunctions(db);
+    migrateAgentMessageOpenClosed(db);
     migrateAgentMessages(db);
     migrateResourceIds(db);
     migrateLegacyAnalytics(db);
@@ -402,6 +404,7 @@ export function openStore(dbFilePath: string): Store {
   }
 
   function validateMessage(spec: Record<string, unknown>, excludeId?: string, allowLegacySource = false): Record<string, unknown> {
+    if (spec.status === 'acknowledged') throw new Error('Acknowledgement is retired. Leave the message open or resolve it to close the card.');
     const previous = excludeId ? getDocument({ id: excludeId, includeDeleted: true }) : null;
     const source = previous?.spec.legacy_source as Record<string, unknown> | undefined;
     // Only an unchanged migrated body may retain historical whitespace.
@@ -415,6 +418,12 @@ export function openStore(dbFilePath: string): Store {
       throw new Error('AgentMessage agent_name is server-owned and immutable; provide only your registered agent_id.');
     }
     parsed.agent_name = String(senderName);
+    if (parsed.card?.type === 'placement' && (parsed.topics.length !== 1 || parsed.category !== 'request')) {
+      throw new Error('Placement cards require one source Topic and the request category.');
+    }
+    if (parsed.card?.type === 'placement' && parsed.dedupe_key !== `topic-placement:${parsed.topics[0]}`) {
+      throw new Error('Placement cards require their source Topic dedupe_key.');
+    }
     if (parsed.category === 'reminder') {
       if (parsed.due_at === undefined) throw new Error('Reminder AgentMessages require due_at in Unix seconds.');
       if (!parsed.recommended_action.trim()) throw new Error('Reminder AgentMessages require a specific recommended_action.');

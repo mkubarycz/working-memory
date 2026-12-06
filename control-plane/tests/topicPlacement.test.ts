@@ -7,6 +7,11 @@ import { ControlPlaneClient, startServer } from '../../tests/authenticatedFixtur
 import { InstanceFeatureStore } from '../src/instanceFeatures';
 import { instanceToolPermissions } from '../src/instanceAuthorization';
 import { topicPlacementApplySchema, topicPlacementSchema } from '../src/topicPlacementContract';
+import { placementMeaning } from '../src/agentMessageCardContract';
+import { refreshPlacementCard } from '../src/placementCards';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 
 let store: Store;
 beforeAll(async () => { await loadKinds(); });
@@ -52,6 +57,191 @@ function authorExamples(parent: string, workstream: string, title = 'Nimbus'): A
 }
 
 describe('topic placement production MCP/client entry points', () => {
+  it('previews without writes, explicitly republishes dismissed advice, and accepts only the captured pair while retiring the active card', async () => {
+    const { server, client } = await setup();
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Cursor selection recovery' } });
+      const source = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Cursor selection disappears', body: 'Saved cursor selection disappears after restarting the editor.',
+        topicType: store.listDocuments({ kind: 'TopicType' })[0].metadata.id,
+      } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.metadata.id, 1], [ws.metadata.id, .8]]));
+      const before = store.getResourceVersion();
+      const preview = await client.topicSuggestPlacement(source.metadata.id);
+      expect(preview.suggestions[0].workstream.id).toBe(ws.metadata.id);
+      expect(store.getResourceVersion()).toBe(before);
+      expect(store.listDocuments({ kind: 'AgentMessage' })).toEqual([]);
+      const first = await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'publish', preview });
+      expect(first).toMatchObject({ decision: 'publish', message: { status: 'open' } });
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+      await client.agentMessageUpdate({ id: first.message!.id, status: 'resolved' });
+      expect((await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion)).message?.status).toBe('resolved');
+      const published = await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'publish', preview });
+      expect(published.message).toMatchObject({ status: 'open' });
+      expect(published.message!.id).not.toBe(first.message!.id);
+      const newer = store.createDocument({ kind: 'Workstream', spec: { title: 'Cursor selection disappears' } });
+      indexSimilarities(new Map([[source.metadata.id, 1], [ws.metadata.id, .8], [newer.metadata.id, .99]]));
+      const accepted = await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'accept', preview });
+      expect(accepted).toMatchObject({ decision: 'accept', message: { id: published.message!.id, status: 'resolved' } });
+      const applied = store.getDocument({ id: source.metadata.id })!;
+      expect(applied.spec.workstreams).toContain(ws.metadata.id);
+      expect(applied.spec.workstreams).not.toContain(newer.metadata.id);
+      expect(applied.spec.body).toBe(source.spec.body);
+      expect(applied.spec.status).toBe('open');
+      expect(store.listDocuments({ kind: 'AgentMessage' }).filter(message => message.spec.status === 'open')).toEqual([]);
+      await expect(client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'publish', preview })).rejects.toThrow('topic changed');
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('publishes an honest empty preview only by explicit choice, rejects empty Accept and stale target publication without partial writes', async () => {
+    const { server, client } = await setup();
+    try {
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'An independent note' } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexAll();
+      const empty = await client.topicSuggestPlacement(source.metadata.id);
+      expect(empty).toMatchObject({ state: 'ready', suggestions: [] });
+      await expect(client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'accept', preview: empty })).rejects.toThrow('no new placement');
+      expect(store.listDocuments({ kind: 'AgentMessage' })).toEqual([]);
+      const published = await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'publish', preview: empty });
+      expect(published.message).toMatchObject({ status: 'open', title: 'No placement recommended' });
+      await client.agentMessageUpdate({ id: published.message!.id, status: 'resolved' });
+      const again = await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'publish', preview: empty });
+      expect(again.message!.id).not.toBe(published.message!.id);
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Independent note collection' } });
+      const captured = topicPlacementSchema.parse({ ...empty, suggestions: [{
+        parent: null, workstream: { id: ws.metadata.id, title: 'Captured', resourceVersion: ws.metadata.resourceVersion },
+        similarity: .8, confidence: { level: 'high', reason: 'Captured evidence' }, excerpt: 'Captured', evidence: 'workstream-semantic',
+      }] });
+      store.updateDocument({ id: ws.metadata.id, expectedResourceVersion: ws.metadata.resourceVersion, spec: { ...ws.spec, title: 'Changed' } });
+      const before = store.getResourceVersion();
+      await expect(client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion, { decision: 'publish', preview: captured })).rejects.toThrow('workstream changed');
+      expect(store.getResourceVersion()).toBe(before);
+      expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+      expect(store.getDocument({ id: again.message!.id })!.spec.status).toBe('open');
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('reconciles typed shared cards atomically, retaining dismissed history and creating a new ID only for changed advice', async () => {
+    const { server, client } = await setup();
+    const other = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+    const directory = mkdtempSync(join(tmpdir(), 'working-memory-placement-environment-'));
+    const snapshot = join(directory, 'environment.sqlite');
+    try {
+      const ws = store.createDocument({ kind: 'Workstream', spec: { title: 'Cursor selection recovery' } });
+      const source = store.createDocument({ kind: 'Topic', spec: {
+        title: 'Cursor selection disappears', body: 'Saved cursor selection disappears after restarting the editor.',
+      } });
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      indexSimilarities(new Map([[source.metadata.id, 1], [ws.metadata.id, .8]]));
+      store.db.prepare('VACUUM INTO ?').run(snapshot);
+      const [first, concurrent] = await Promise.all([
+        client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion),
+        other.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion),
+      ]);
+      expect(first.result.suggestions[0]?.workstream.id).toBe(ws.metadata.id);
+      expect(first.message?.card).toMatchObject({ type: 'placement', result: { state: 'ready' } });
+      expect(concurrent.message?.id).toBe(first.message?.id);
+      const initial = first.message!;
+      expect((await client.agentMessageRead({ id: initial.id }))[0].card).toEqual(initial.card);
+      await expect(client.agentMessageCreate({
+        agent_id: initial.agent_id, title: 'Invalid slot', description: 'Typed cards must share the source slot.',
+        category: 'request', topics: [source.metadata.id], card: initial.card, dedupe_key: 'another-slot',
+      })).rejects.toThrow('Placement cards require their source Topic dedupe_key');
+      const refreshed = await other.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion);
+      expect(refreshed.message).toMatchObject({ id: initial.id, status: 'open' });
+      await Promise.all([
+        client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion),
+        other.agentMessageUpdate({ id: initial.id, expectedResourceVersion: refreshed.message!.resourceVersion, status: 'resolved' }),
+      ]);
+      const closed = await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion);
+      expect(closed.message).toMatchObject({ id: initial.id, status: 'resolved' });
+      const isolated = openStore(snapshot);
+      try {
+        const otherEnvironment = refreshPlacementCard(isolated, {
+          id: source.metadata.id, expectedResourceVersion: source.metadata.resourceVersion,
+        }, true);
+        expect(otherEnvironment.message).toMatchObject({ spec: { status: 'open', topics: [source.metadata.id] } });
+        expect(otherEnvironment.message?.metadata.id).not.toBe(initial.id);
+        expect(store.getDocument({ id: initial.id })?.spec.status).toBe('resolved');
+      } finally { isolated.close(); }
+      await other.dispose();
+      const reloaded = new ControlPlaneClient({ resolveUrl: () => `${server.url}/mcp` });
+      try {
+        expect((await reloaded.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion)).message)
+          .toMatchObject({ id: initial.id, status: 'resolved' });
+        const nextWs = store.createDocument({ kind: 'Workstream', spec: { title: 'Cursor selection recovery', closure: null } });
+        store.updateDocument({ id: ws.metadata.id, expectedResourceVersion: ws.metadata.resourceVersion,
+          spec: { ...ws.spec, status: 'closed', closure: 'Replaced' } });
+        indexSimilarities(new Map([[source.metadata.id, 1], [nextWs.metadata.id, .8]]));
+        const changed = await reloaded.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion);
+        expect(changed.message?.id).not.toBe(initial.id);
+        expect(changed.message).toMatchObject({ status: 'open', topics: [source.metadata.id] });
+        expect(changed.result.suggestions[0].workstream.id).toBe(nextWs.metadata.id);
+        expect((await client.agentMessageRead({ id: initial.id }))[0].status).toBe('resolved');
+        store.updateDocument({ id: nextWs.metadata.id, expectedResourceVersion: nextWs.metadata.resourceVersion,
+          spec: { ...nextWs.spec, status: 'closed', closure: 'No eligible destination remains' } });
+        indexAll();
+        const empty = await reloaded.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion);
+        expect(empty.result.suggestions).toEqual([]);
+        expect(empty.message).toMatchObject({ id: changed.message!.id, title: 'No placement recommended', status: 'open' });
+        expect(store.getDocument({ id: source.metadata.id })).toEqual(source);
+      } finally { await reloaded.dispose(); }
+    } finally { await client.dispose(); await other.dispose(); await server.close(); rmSync(directory, { recursive: true, force: true }); }
+  });
+
+  it('keeps disabled/pending calculations honest and read-only, rejects stale refreshes, and requires mutation permissions', async () => {
+    const { server, client } = await setup();
+    try {
+      const source = store.createDocument({ kind: 'Topic', spec: { title: 'An independent note' } });
+      const before = store.getResourceVersion();
+      expect(await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion))
+        .toMatchObject({ result: { state: 'disabled' }, message: null });
+      expect(store.getResourceVersion()).toBe(before);
+      store.db.prepare('INSERT INTO instance_embedding_settings VALUES (1, 1, 1, NULL)').run();
+      expect(await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion))
+        .toMatchObject({ result: { state: 'pending' }, message: null });
+      expect(store.getResourceVersion()).toBe(before);
+      await expect(client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion + 1)).rejects.toThrow('topic changed');
+      indexAll();
+      expect(await client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion))
+        .toMatchObject({ result: { state: 'ready', suggestions: [] }, message: null });
+      expect(store.getResourceVersion()).toBe(before);
+      expect(instanceToolPermissions('wm-topic-suggest-placement', {}, store)).toEqual([{ category: 'content', operation: 'read' }]);
+      expect(instanceToolPermissions('wm-topic-refresh-placement-card', {}, store)).toEqual([
+        { category: 'content', operation: 'read' }, { category: 'content', operation: 'create' }, { category: 'content', operation: 'update' },
+      ]);
+      const actor = store.createDocument({ kind: 'Agent', spec: { name: 'Ordinary author' } });
+      const ordinary = store.createDocument({ kind: 'AgentMessage', spec: {
+        agent_id: actor.metadata.id, title: 'Authored message', description: 'Do not replace my content.',
+        category: 'request', topics: [source.metadata.id], dedupe_key: `topic-placement:${source.metadata.id}`,
+      } });
+      expect((await client.agentMessageRead({ id: ordinary.metadata.id }))[0].card).toBeUndefined();
+      await expect(client.topicRefreshPlacementCard(source.metadata.id, source.metadata.resourceVersion))
+        .rejects.toThrow('owned by another message');
+      expect(store.getDocument({ id: ordinary.metadata.id })).toEqual(ordinary);
+    } finally { await client.dispose(); await server.close(); }
+  });
+
+  it('normalizes displayed meaning independently of freshness, names, numeric jitter and invisible alternatives', () => {
+    store = openStore(':memory:');
+    const selected = {
+      parent: null, workstream: { id: 'ws', title: 'Name', resourceVersion: 1 },
+      similarity: .8, confidence: { level: 'medium' as const, reason: 'Weights 0.80' },
+      parentConfidence: null, workstreamConfidence: { level: 'medium' as const, reason: 'Supporting evidence 0.80' },
+      parentRelationship: null, workstreamRelationship: 'proposed' as const, excerpt: 'Original evidence', evidence: 'workstream-semantic' as const,
+    };
+    const result = topicPlacementSchema.parse({ state: 'ready', sourceVersion: 1, limited: false, suggestions: [selected] });
+    expect(placementMeaning({ ...result, sourceVersion: 9, suggestions: [
+      { ...selected, similarity: .8001, workstream: { id: 'ws', title: 'Renamed', resourceVersion: 42 },
+        confidence: { level: 'medium', reason: 'Weights 0.81' } }, selected,
+    ] })).toBe(placementMeaning(result));
+    expect(placementMeaning({ ...result, suggestions: [{ ...selected, workstreamConfidence: { level: 'high', reason: 'Stronger' } }] }))
+      .not.toBe(placementMeaning(result));
+    expect(placementMeaning({ ...result, suggestions: [{ ...selected, workstream: { ...selected.workstream, id: 'other' } }] }))
+      .not.toBe(placementMeaning(result));
+  });
   it.each(['multiword', 'reverse', 'exact-title-id', 'flat-similarity', 'unrelated-children'] as const)(
     'abstains from inventing hierarchy for independent roots (%s), without changing Search, Related or stored rows', async scenario => {
       const { server, client } = await setup();

@@ -9,7 +9,7 @@ const dashboard: EmbeddingDashboard = { endpoint: null, enabled: false, paused: 
   rssBytes: null, lastInferenceMs: null, lastSuccessAtMs: null, stats: null };
 function fixture() {
   let endpoint = 'http://127.0.0.1:7717/mcp';
-  const callTool = vi.fn(async (): Promise<{ ok: true; result: EmbeddingDashboard } | { ok: false; error: string }> =>
+  const callTool = vi.fn(async (): Promise<{ ok: true; result: unknown } | { ok: false; error: string }> =>
     ({ ok: true, result: dashboard }));
   const ensure = vi.fn(async () => ({ endpoint: 'http://host.docker.internal:7716', token: 'a'.repeat(64) }));
   let minutes: number | null = null;
@@ -23,6 +23,26 @@ function fixture() {
 }
 afterEach(() => vi.restoreAllMocks());
 describe('desktop background indexing controls', () => {
+  it('uses the placement mutation explicitly and never falls back to local cards or read-only suggestion on old backends', async () => {
+    const { service, callTool } = fixture();
+    callTool.mockResolvedValueOnce({ ok: false, error: 'Unknown tool: wm-topic-refresh-placement-card' });
+    await expect(service.refreshPlacementCard('topic', 3)).rejects.toThrow('Update the selected backend');
+    expect(callTool).toHaveBeenCalledExactlyOnceWith('wm-topic-refresh-placement-card', { id: 'topic', expectedResourceVersion: 3 });
+    callTool.mockResolvedValueOnce({ ok: false, error: 'Permission denied' });
+    await expect(service.refreshPlacementCard('topic', 3)).rejects.toThrow('Permission denied');
+  });
+  it('rejects a placement response from an environment that changed while the mutation was in flight', async () => {
+    const { service, callTool, switchTo } = fixture();
+    let release!: () => void;
+    callTool.mockImplementationOnce(async () => {
+      await new Promise<void>(resolve => { release = resolve; });
+      return { ok: true, result: { result: { state: 'pending', sourceVersion: 3, limited: false, suggestions: [] }, message: null } };
+    });
+    const pending = service.refreshPlacementCard('topic', 3);
+    switchTo('http://127.0.0.1:7719/mcp');
+    release();
+    await expect(pending).rejects.toThrow('Selected environment changed');
+  });
   it('retains legacy backend controls without performing an unconditional automatic retry', async () => {
     const { service, callTool, ensure, usesWslNetworking } = fixture();
     usesWslNetworking.mockReturnValue(true);

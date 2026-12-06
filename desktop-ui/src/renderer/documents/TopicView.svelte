@@ -12,6 +12,8 @@
   import HybridMarkdownEditor from './HybridMarkdownEditor.svelte';
   import RelatedTopics from './RelatedTopics.svelte';
   import TopicPlacement from './TopicPlacement.svelte';
+  import DisclosureMenu from '../DisclosureMenu.svelte';
+  import type { PlacementCardState } from './cardConfiguration';
   import type { ActiveResourceDrag, TopicLinkReference } from '../resourceDrag';
 
   interface Props {
@@ -191,33 +193,29 @@
     new Set(topic.focusedWorkstreams.map((w) => w.id)),
   );
 
-  let bodyMode = $state<'hybrid' | 'source' | 'preview'>('hybrid');
+  let bodyMode = $state<'hybrid' | 'source' | 'preview' | 'related'>('hybrid');
   $effect(() => {
-    if (!topic.editable) bodyMode = 'preview';
+    if (!topic.editable && bodyMode !== 'related') bodyMode = 'preview';
+    else if (topic.editable && bodyMode === 'preview') bodyMode = 'hybrid';
   });
   const renderedBody = $derived(renderMarkdown(topic.body || '', attachmentBaseUrl));
 
   // Family-tree scroll cues: show top/bottom fades only when there's more to
   // scroll in that direction, so the lineage reads as scrollable.
   let scrollEl = $state<HTMLDivElement | null>(null);
-  let placementPopup = $state(false);
-  let placementDialog = $state<HTMLDialogElement>();
-  let placementSource = $state<{ id: string; resourceVersion: number; environment: string } | null>(null);
+  let placementController = $state<{ refresh: () => Promise<void> }>();
+  let placementState = $state<PlacementCardState | null>(null);
   const hasFamily = $derived(topic.parents.length > 0 || topic.children.length > 0);
-  const inlinePlacement = $derived(!draft && !!topic.id && !hasFamily);
-  $effect(() => {
-    if (placementPopup && (!placementSource || draft || !hasFamily || topic.id !== placementSource.id
-      || topic.resourceVersion !== placementSource.resourceVersion || placementEnvironment !== placementSource.environment)) {
-      placementPopup = false;
-    }
+  const initialPlacement = $derived(topic.agentMessages.find(message => message.card?.type === 'placement' && message.status !== 'resolved'));
+  const storedPlacement = $derived(initialPlacement ?? topic.agentMessages.find(message => message.card?.type === 'placement'));
+  const cardMessages = $derived.by(() => {
+    const updated = placementState?.message;
+    if (updated === null) return topic.agentMessages.filter(message => message.card?.type !== 'placement' || message.status === 'resolved');
+    const version = Math.max(0, ...topic.agentMessages.filter(message => message.card?.type === 'placement')
+      .map(message => message.resourceVersion ?? 0));
+    if (!updated || !updated.topics.includes(topic.id) || (updated.resourceVersion ?? 0) <= version) return topic.agentMessages;
+    return [...topic.agentMessages.filter(message => message.card?.type !== 'placement'), updated];
   });
-  $effect(() => {
-    if (placementPopup && placementDialog && !placementDialog.open) placementDialog.showModal();
-  });
-  function openPlacementPopup(): void {
-    placementSource = { id: topic.id, resourceVersion: topic.resourceVersion, environment: placementEnvironment };
-    placementPopup = true;
-  }
   let canUp = $state(false);
   let canDown = $state(false);
 
@@ -284,19 +282,10 @@
   {/if}
 </header>
 
-{#if !draft}
-  <div class="head-meta">
-    <span>Created {fmtTs(topic.createdAt)}</span>
-    <span class="hm-dot">·</span>
-    <span>Updated {fmtTs(topic.updatedAt)}</span>
-  </div>
-{/if}
-
-<div class="header-grid" class:with-placement={inlinePlacement}>
+<section class="topic-metadata" aria-label="Topic metadata">
 <section class="attrs" aria-label="Topic attributes">
   <div class="attr">
-    <span class="k">Status</span>
-    <span class="v">
+    <span class="v" aria-label="Status">
       {#if topic.editable}
         <select value={topic.status} onchange={onStatusChange} aria-label="Status">
           {#each STATUSES as s}
@@ -309,7 +298,6 @@
     </span>
   </div>
   <div class="attr">
-    <span class="k">Workstreams</span>
     <span class="v ws-cell">
       {#if draft && newWorkstreamTitle !== undefined}
         <input
@@ -321,6 +309,20 @@
           maxlength="120"
         />
       {/if}
+      {#if topic.workstreams.length > 1}
+        <DisclosureMenu label="Workstreams">
+          {#snippet caption()}
+            <span>{topic.workstreams[0].title}</span>
+            {#if focusedIds.has(topic.workstreams[0].id)}<span class="codicon codicon-pinned" aria-label="Focused here"></span>{/if}
+          {/snippet}
+          {#each topic.workstreams as w (w.id)}
+            <button role="menuitem" class="ws-chip" class:pinned={focusedIds.has(w.id)}
+              onclick={() => onOpenWorkstream(w.id)} title={w.id}>
+              <span>{w.title}</span>{#if focusedIds.has(w.id)}<span class="codicon codicon-pinned pin-badge" aria-label="Focused here"></span>{/if}
+            </button>
+          {/each}
+        </DisclosureMenu>
+      {:else}
       {#each topic.workstreams as w (w.id)}
         <button
           class="ws-chip"
@@ -334,7 +336,8 @@
           {/if}
         </button>
       {/each}
-      {#if topic.workstreams.length === 0 && newWorkstreamTitle === undefined}—{/if}
+      {/if}
+      {#if topic.workstreams.length === 0 && newWorkstreamTitle === undefined}<span aria-label="No workstreams">—</span>{/if}
     </span>
   </div>
   {#each extraSettings as setting (setting.label)}
@@ -344,26 +347,30 @@
     </div>
   {/each}
 </section>
+{#if !draft}
+  <div class="head-meta">
+    <DisclosureMenu label="Topic dates" title={`Updated ${fmtTs(topic.updatedAt)}`}>
+      {#snippet caption()}<span>Updated {fmtTs(topic.updatedAt)}</span>{/snippet}
+      <span role="menuitem" tabindex="0" title={`Created ${fmtTs(topic.createdAt)}`}>Created {fmtTs(topic.createdAt)}</span>
+    </DisclosureMenu>
+  </div>
+{/if}
+{#if !draft && topic.id}
+  <DisclosureMenu label="Topic actions" icon="ellipsis" disabled={saveState !== 'idle' && saveState !== 'saved'}>
+    <button role="menuitem" aria-label="Refresh placement" onclick={() => placementController?.refresh()}>
+      <span class="codicon codicon-refresh" aria-hidden="true"></span>Refresh placement
+    </button>
+  </DisclosureMenu>
+{/if}
+</section>
 
-  {#if inlinePlacement}
-    <TopicPlacement id={topic.id} title={topic.title} resourceVersion={topic.resourceVersion}
-      autoLoad={placementAutoLoad} environment={placementEnvironment}
-      saved={saveState === 'idle' || saveState === 'saved'}
-      editable={topic.editable && (saveState === 'idle' || saveState === 'saved')} {onOpenTopic} {onOpenWorkstream}
-      onBeforeApply={onBeforePlacementApply} onApplied={onTopicAdded} />
-  {:else}
+{#snippet relatedPanel()}
   <aside class="family" aria-label="Family tree">
     <div class="family-heading">
     <h2 class="family-title">
       <span class="codicon codicon-type-hierarchy"></span>
       Family tree
     </h2>
-    {#if !draft && topic.id}
-      <button class="suggest-placement placement-action-button" disabled={saveState !== 'idle' && saveState !== 'saved'}
-        aria-label="Suggest parent / workstream" title="Suggest parent / workstream" onclick={openPlacementPopup}>
-        <span class="codicon codicon-type-hierarchy" aria-hidden="true"></span>
-      </button>
-    {/if}
     </div>
     <div class="family-scroll" bind:this={scrollEl} onscroll={updateScrollCues}>
       {#if topic.parents.length > 0}
@@ -411,23 +418,26 @@
       <span class="codicon codicon-chevron-down fam-fade-chevron"></span>
     </div>
   </aside>
+  {#if showRelatedTopics && !draft && topic.id}
+    <RelatedTopics id={topic.id} resourceVersion={topic.resourceVersion} {onOpenTopic} {attachmentBaseUrl}
+      bind:activeDrag {onAddChild} onAdded={onTopicAdded} />
   {/if}
-</div>
+{/snippet}
 
-{#if placementPopup && !draft && topic.id && hasFamily}
-  <dialog class="popup-dialog placement-dialog" bind:this={placementDialog} aria-label="Suggest parent and workstream"
-    oncancel={event => { event.preventDefault(); placementPopup = false; }}>
-    <TopicPlacement id={topic.id} title={topic.title} resourceVersion={topic.resourceVersion}
-      autoLoad environment={placementEnvironment} saved={saveState === 'idle' || saveState === 'saved'}
-      editable={topic.editable && (saveState === 'idle' || saveState === 'saved')} {onOpenTopic} {onOpenWorkstream}
-      onBeforeApply={onBeforePlacementApply}
-      onClose={() => { placementPopup = false; }}
-      onApplied={async () => { await onTopicAdded?.(); placementPopup = false; }} />
-  </dialog>
+{#if !draft && topic.id}
+  <TopicPlacement bind:this={placementController} bind:operation={placementState}
+    id={topic.id} title={topic.title} resourceVersion={topic.resourceVersion}
+    autoLoad={placementAutoLoad && !hasFamily} environment={placementEnvironment}
+    initialResult={initialPlacement?.card?.type === 'placement' ? initialPlacement.card.result : undefined}
+    storedMessage={storedPlacement}
+    storedMessageIds={topic.agentMessages.filter(message => message.card?.type === 'placement').map(message => message.id)}
+    saved={saveState === 'idle' || saveState === 'saved'} editable={topic.editable}
+    {onOpenTopic} {onOpenWorkstream} onBeforeApply={onBeforePlacementApply} onApplied={onTopicAdded}
+    onUpdated={onTopicAdded} />
 {/if}
 
-<AgentMessageCallouts agentMessages={topic.agentMessages} {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl}
-  {revealMessageId} {onMessageRevealed} />
+<AgentMessageCallouts agentMessages={cardMessages} {placementState} {onOpenTopic} {onOpenWorkstream}
+  {onSetAgentMessageStatus} {onRecordDecision} {onSnooze} {attachmentBaseUrl} {revealMessageId} {onMessageRevealed} />
 
 <section class="body-section" aria-label="Topic body">
   <div class="tab-panel">
@@ -458,8 +468,11 @@
           Source
         </button>
       {:else}
-        <span class="tab active" id="tab-preview">Preview</span>
+        <button type="button" class="tab" class:active={bodyMode === 'preview'} id="tab-preview"
+          role="tab" aria-selected={bodyMode === 'preview'} aria-controls="tabpanel-body" onclick={() => bodyMode = 'preview'}>Preview</button>
       {/if}
+      <button type="button" class="tab" class:active={bodyMode === 'related'} id="tab-related"
+        role="tab" aria-selected={bodyMode === 'related'} aria-controls="tabpanel-body" onclick={() => bodyMode = 'related'}>Related</button>
     </div>
     <div
       class="tab-content"
@@ -467,7 +480,9 @@
       role="tabpanel"
       aria-labelledby={`tab-${bodyMode}`}
     >
-      {#if topic.editable && bodyMode === 'hybrid'}
+      {#if bodyMode === 'related'}
+        {@render relatedPanel()}
+      {:else if topic.editable && bodyMode === 'hybrid'}
         <HybridMarkdownEditor
           value={topic.body}
           {attachmentBaseUrl}
@@ -500,12 +515,8 @@
   </div>
 </section>
 
-{#if showRelatedTopics && !draft && topic.id}
-  <RelatedTopics id={topic.id} resourceVersion={topic.resourceVersion} {onOpenTopic} {attachmentBaseUrl}
-    bind:activeDrag {onAddChild} onAdded={onTopicAdded} />
-{/if}
-
 <style>
+  .topic-metadata { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 20px; margin: 8px 0; }
   .head {
     display: flex;
     align-items: center;
@@ -524,9 +535,6 @@
     color: var(--vscode-descriptionForeground);
   }
 
-  .hm-dot {
-    opacity: 0.5;
-  }
 
   .type-icon {
     font-size: 1.4em;
@@ -603,17 +611,18 @@
 
   .attrs {
     display: flex;
-    flex-direction: column;
+    flex-direction: row;
+    flex-wrap: wrap;
+    align-items: baseline;
     gap: 12px;
-    padding: 10px 14px;
-    overflow-y: auto;
+    padding: 0;
     background: var(--vscode-editor-background);
   }
 
   .attr {
     display: flex;
-    flex-direction: column;
-    gap: 4px;
+    align-items: baseline;
+    gap: 6px;
   }
 
   .attr .k {
@@ -839,35 +848,7 @@
     max-width: 100%;
   }
 
-  /* Header grid: the attributes table + the family-tree column read as ONE
-     bordered table — the 1px gap over a border-colored background draws the
-     seams as gridlines. The family column spans the full height of the attrs
-     rows (grid stretch). Collapses to a single column when the editor is narrow. */
-  .header-grid {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1px;
-    background: var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
-    border: 1px solid var(--vscode-widget-border, rgba(128, 128, 128, 0.35));
-    border-radius: 6px;
-    overflow: hidden;
-    align-items: stretch;
-    max-height: 160px;
-  }
-
   .family-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
-  .suggest-placement { margin-left: auto; }
-
-  @media (min-width: 720px) {
-    .header-grid { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
-    .header-grid.with-placement { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); max-height: none; }
-  }
-
-  @media (max-width: 719px) {
-    .header-grid {
-      max-height: none;
-    }
-  }
 
   .family {
     position: relative;

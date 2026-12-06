@@ -62,6 +62,8 @@ import { EmbeddingIndexer } from './embeddingIndexer.js';
 import { embeddingStats, nextEmbeddingWork, relatedTopics, submitEmbeddings } from './topicEmbeddings.js';
 import { topicPlacementInputSchema, topicPlacementApplySchema } from './topicPlacementContract.js';
 import { suggestTopicPlacement, applyTopicPlacement } from './topicPlacement.js';
+import { placementCardRefreshInputSchema } from './agentMessageCardContract.js';
+import { refreshPlacementCard } from './placementCards.js';
 import type { PermissionSelection } from './instancePermissions.js';
 import { registerInstanceTaskTools } from './instanceToolsMcp.js';
 import { topicSpecWithDefaults, validateTopicReferences } from './kinds/topic/references.js';
@@ -520,6 +522,15 @@ export function createMcpServer(
     try {
       if (!features.read().search) throw new Error('Search is turned off. Enable it in Settings > Features.');
       return asText(applyTopicPlacement(store, input));
+    } catch (error) { return asError((error as Error).message); }
+  });
+  server.registerTool('wm-topic-refresh-placement-card', {
+    title: 'Topic: Refresh Placement Card',
+    description: 'Automatically reconcile shared advisory cards, or explicitly publish/accept a captured ready preview. Automatic unchanged dismissal stays closed. Publish deliberately shows a card, including empty advice; Accept applies captured version-guarded placement and retires an active card. Never changes Topic lifecycle. Use read-only wm-topic-suggest-placement for manual preview.',
+    inputSchema: placementCardRefreshInputSchema,
+  }, async input => {
+    try {
+      return asText(refreshPlacementCard(store, input, features.read().search && !!embeddings?.isEnabled()));
     } catch (error) { return asError((error as Error).message); }
   });
   server.registerTool('wm-semantic-status', {

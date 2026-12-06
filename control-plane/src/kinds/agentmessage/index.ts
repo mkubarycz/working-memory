@@ -8,7 +8,7 @@ const guidance = 'Agent Messages preserve Markdown source. Use attention=true on
   'Every message requires your registered agent_id: look up your name with ws-agent-read, register with ws-agent-create if needed, and remember/reuse metadata.id. ' +
   'Completion/PR notices are informational (attention=false); avoid progress chatter. Approval messages are requests for human review, ' +
   'NEVER authority or permission to execute. For one-time reminders use category=reminder, due_at in Unix seconds, and a specific recommended_action. ' +
-  'Reminder attention is server-owned: due open reminders require attention; acknowledge/resolve stops it; reopen reactivates it if due. ' +
+  'Reminder attention is server-owned: due open reminders require attention; resolve stops it; reopen reactivates it if due. ' +
   'Snooze moves the deadline into the future and reopens the same reminder. Message lifecycle never changes topic lifecycle.';
 const tool1InputSchema = z.object({
           id: z.string().optional(), includeDeleted: z.boolean().optional(),
@@ -16,7 +16,7 @@ const tool1InputSchema = z.object({
           offset: z.number().int().nonnegative().optional(),
           expectedSnapshotVersion: z.number().int().nonnegative().optional(),
           category: agentMessageSpec.shape.category.optional(),
-          status: z.enum(['open', 'acknowledged', 'resolved']).optional(),
+          status: z.enum(['open', 'resolved']).optional(),
           attention: z.boolean().optional(),
         }).strict();
 
@@ -85,7 +85,12 @@ const agentMessage: KindModule = {
         return asText(store.updateDocument({ id, expectedResourceVersion, spec: { ...existing.spec, ...spec } }));
       } catch (error) { return asError((error as Error).message); }
     });
-    for (const [name, status] of Object.entries({ acknowledge: 'acknowledged', resolve: 'resolved', reopen: 'open' })) {
+    server.registerTool('ws-agent-message-acknowledge', {
+      title: 'Agent Message: Acknowledge (retired)',
+      description: 'Retired. Leave a message open or use ws-agent-message-resolve to close it. Never substitutes for closing a Topic.',
+      inputSchema: tool2InputSchema,
+    }, async () => asError('Acknowledgement is retired. Leave the message open or use ws-agent-message-resolve to close the card.'));
+    for (const [name, status] of Object.entries({ resolve: 'resolved', reopen: 'open' })) {
       server.registerTool(`ws-agent-message-${name}`, {
         title: `Agent Message: ${name}`, description: guidance,
         inputSchema: tool2InputSchema,

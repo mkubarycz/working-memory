@@ -1,9 +1,30 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  parseWorkstreamExpansion,
   setNodeAndChildrenExpanded,
   setSubtreeExpanded,
   type ExpandableTreeNode,
 } from '../src/renderer/treeExpansion';
+
+describe('parseWorkstreamExpansion', () => {
+  it('keeps explicit expanded and collapsed choices, ignoring invalid entries', () => {
+    expect(parseWorkstreamExpansion('{"open":true,"closed":false,"invalid":"false"}'))
+      .toEqual({ open: true, closed: false });
+    expect(parseWorkstreamExpansion(null)).toEqual({});
+  });
+
+  it('reports corrupt preferences and falls back to default expansion', () => {
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      for (const value of ['{', 'null', '[]', 'false']) {
+        expect(parseWorkstreamExpansion(value)).toEqual({});
+      }
+      expect(warning).toHaveBeenCalledTimes(4);
+    } finally {
+      warning.mockRestore();
+    }
+  });
+});
 
 const tree: ExpandableTreeNode = {
   id: 'workstream',

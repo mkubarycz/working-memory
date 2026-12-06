@@ -86,6 +86,29 @@ describe('canonical AgentMessage shared client', () => {
       .toMatchObject({ status: 'open', deleted_at: 300 });
   });
 
+  const placementResult = { state: 'ready' as const, sourceVersion: 1, limited: false, suggestions: [] };
+  const placementEnvelope = { ...envelope, spec: {
+    ...envelope.spec, agent_name: 'Working Memory placement', title: 'Placement suggestion',
+    category: 'request', severity: 'info', attention: false, relations: [],
+    dedupe_key: 'topic-placement:topic-one', card: { type: 'placement', result: placementResult },
+  } };
+
+  it.each([0, 300])('omits deleted placement cards from refresh responses: %s', async deletedAt => {
+    callTool.mockResolvedValue(text({ result: placementResult,
+      message: { ...placementEnvelope, metadata: { ...envelope.metadata, deletedAt } } }));
+    expect(await client().topicRefreshPlacementCard('topic-one', 1))
+      .toEqual({ result: placementResult, message: null });
+  });
+
+  it('retains a live placement card and the explicit review decision', async () => {
+    callTool.mockResolvedValue(text({ result: placementResult, decision: 'publish',
+      message: { ...placementEnvelope, metadata: { ...envelope.metadata, deletedAt: null } } }));
+    expect(await client().topicRefreshPlacementCard('topic-one', 1,
+      { decision: 'publish', preview: placementResult }))
+      .toMatchObject({ result: placementResult, decision: 'publish',
+        message: { id: 'message-1', status: 'open', deleted_at: null, card: { type: 'placement' } } });
+  });
+
   it.each([
     { ...envelope.metadata, deletedAt: '300' },
     { ...envelope.metadata, deletedAt: -1 },

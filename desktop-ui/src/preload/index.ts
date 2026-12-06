@@ -30,6 +30,7 @@ const api: DesktopApi = {
   setEmbeddingRetention: minutes => invoke('embeddings:retention', minutes),
   getRelatedTopics: id => invoke('embeddings:related', id),
   suggestTopicPlacement: id => invoke('topic:suggest-placement', id),
+  refreshPlacementCard: (id, version, choice) => invoke('topic:refresh-placement-card', id, version, choice),
   applyTopicPlacement: input => invoke('topic:apply-placement', input),
   getDesktopBuildInfo: () => invoke('desktop:build-info'),
   getInstanceIdentity: () => invoke('instance:identity'),

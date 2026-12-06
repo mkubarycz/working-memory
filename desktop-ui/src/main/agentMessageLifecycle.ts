@@ -22,8 +22,9 @@ export async function updateAgentMessageStatus(
   id: unknown,
   status: unknown,
 ): Promise<void> {
+  if (status === 'acknowledged') throw new Error('Acknowledgement is retired. Leave the message open or close it.');
   if (typeof id !== 'string' || !id.trim()
-    || typeof status !== 'string' || !['open', 'acknowledged', 'resolved'].includes(status)) {
+    || typeof status !== 'string' || !['open', 'resolved'].includes(status)) {
     throw new Error('Invalid agent message lifecycle request.');
   }
 

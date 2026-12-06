@@ -48,9 +48,9 @@ describe('canonical AgentMessage client', () => {
   it('obtains the canonical resource version when the caller omits it', async () => {
     const { client, call } = clientWith(envelope);
     call.mockResolvedValueOnce(result({ count: 1, messages: [envelope] }));
-    await client.agentMessageUpdate({ id: 'message-1', status: 'acknowledged' });
+    await client.agentMessageUpdate({ id: 'message-1', status: 'resolved' });
     expect(call.mock.calls[1]).toEqual(['ws-agent-message-update', {
-      id: 'message-1', expectedResourceVersion: 3, spec: { status: 'acknowledged' },
+      id: 'message-1', expectedResourceVersion: 3, spec: { status: 'resolved' },
     }]);
   });
 

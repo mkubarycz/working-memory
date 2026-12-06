@@ -67,14 +67,14 @@ describe('AgentMessage desktop plumbing', () => {
     await expect(listAgentMessages({ agentMessageRead } as never, input)).rejects.toThrow('Invalid');
     expect(agentMessageRead).not.toHaveBeenCalled();
   });
-  it('retains old acknowledged/resolved messages and scopes only the relevant history', () => {
+  it('retains closed messages and scopes only the relevant history', () => {
     const messages: AgentMessage[] = [
       { ...message, id: 'resolved', status: 'resolved', updated_at: 1 },
-      { ...message, id: 'acknowledged', status: 'acknowledged' },
+      { ...message, id: 'closed-history', status: 'resolved' },
       message, { ...message, id: 'unrelated', topics: ['other'] },
     ];
     expect(buildAgentMessageVMs(messages, ['one'], Number.MAX_SAFE_INTEGER).map((item) => item.id))
-      .toEqual(['message-1', 'acknowledged', 'resolved']);
+      .toEqual(['message-1', 'closed-history', 'resolved']);
     expect(buildAgentMessageVMs(messages, ['one'])[2].dimmed).toBe(true);
   });
 
@@ -98,18 +98,22 @@ describe('AgentMessage desktop plumbing', () => {
     expect(agentMessageBubbleForTopics([
       message, message,
       { ...message, id: 'info', attention: false, severity: 'error' },
-      { ...message, id: 'ack', status: 'acknowledged', severity: 'error' },
       { ...message, id: 'resolved', status: 'resolved', severity: 'error' },
       { ...message, id: 'error', severity: 'error' },
     ], ['one', 'two'])).toEqual({ count: 2, severity: 'error' });
   });
 
-  it.each(['open', 'acknowledged', 'resolved'])('IPC lifecycle %s updates only the canonical message', async (status) => {
+  it.each(['open', 'resolved'])('IPC lifecycle %s updates only the canonical message', async (status) => {
     const agentMessageUpdate = vi.fn().mockResolvedValue(message);
     await updateAgentMessageStatus({ agentMessageUpdate } as never, message.id, status);
     expect(agentMessageUpdate.mock.calls).toEqual([[{
       id: message.id, status, ...(status !== 'open' ? { attention: false } : {}),
     }]]);
+  });
+  it('rejects retired acknowledgement rather than pretending to perform it', async () => {
+    const agentMessageUpdate = vi.fn();
+    await expect(updateAgentMessageStatus({ agentMessageUpdate } as never, message.id, 'acknowledged')).rejects.toThrow('retired');
+    expect(agentMessageUpdate).not.toHaveBeenCalled();
   });
 
   it.each(['closed', 'alert', '', null, 1])('rejects invalid IPC lifecycle %j', async (status) => {

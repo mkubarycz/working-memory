@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { topicDropMoves } from '../src/renderer/resourceDrag';
 import {
+  newWorkstreamTitleForTopic,
   transferTopicToNewWorkstream,
   planTopicTransfer,
   topicTransferRefreshTargets,
@@ -23,6 +24,17 @@ describe('topic transfer drag planning', () => {
   });
 
   describe('moving to a new workstream', () => {
+    it.each([
+      ['Topic title', 'Topic title'],
+      ['a'.repeat(109), 'a'.repeat(109)],
+      ['a'.repeat(120), 'a'.repeat(109)],
+      ['a'.repeat(108) + '\u{1F680}' + 'b'.repeat(10), 'a'.repeat(108)],
+      ['a'.repeat(107) + '\u{1F680}' + 'b'.repeat(11), 'a'.repeat(107) + '\u{1F680}'],
+    ])('names the destination from the topic without splitting a surrogate pair: %s', (title, prefix) => {
+      expect(newWorkstreamTitleForTopic(title)).toBe(prefix + ' Workstream');
+      expect(newWorkstreamTitleForTopic(title).length).toBeLessThanOrEqual(120);
+    });
+
     function draft(move = true): NewWorkstreamTransferDraft {
       return { id: 'parent', sourceWorkstream: 'source', title: 'Edited workstream name', targetWorkstream: '', move };
     }

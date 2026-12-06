@@ -31,7 +31,7 @@ describe('topic header rendering', () => {
     parents: [], children: [], workstreams: [], focusedWorkstreams: [], agentMessages: [],
   };
 
-  it.each([true, false])('keeps dates but omits the ID and leading separator (editable: %s)', (editable) => {
+  it.each([true, false])('shows Updated with Created in a disclosure, omits visible metadata captions and keeps accessible status (editable: %s)', (editable) => {
     const html = renderTopic({ ...topic, editable });
     const metadata = /<div class="head-meta[^"]*"[^>]*>([\s\S]*?)<\/div>/.exec(html)?.[1];
     expect(metadata).toBeDefined();
@@ -39,8 +39,11 @@ describe('topic header rendering', () => {
     const text = metadata!.replace(/<[^>]*>/g, '').trim();
     expect(text).toContain(`Created ${formatDocumentTimestamp(topic.createdAt)}`);
     expect(text).toContain(`Updated ${formatDocumentTimestamp(topic.updatedAt)}`);
-    expect(text).toMatch(/^Created /);
-    expect(text.match(/·/g)).toHaveLength(1);
+    expect(text).toMatch(/^Updated /);
+    expect(metadata).toContain('popover="manual"');
+    expect(html).not.toContain('class="k">Status');
+    expect(html).not.toContain('class="k">Workstreams');
+    expect(html).toContain('aria-label="Status"');
     expect(html).toContain(topic.title);
   });
 
