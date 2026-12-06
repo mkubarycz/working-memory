@@ -256,7 +256,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
             await click('Topic actions');await wait('document.querySelector(".menu-items:popover-open [aria-label=\\\\\\"Refresh placement\\\\\\"]")');
             await click('Refresh placement');await wait('document.querySelector(".placement-review:modal")');
           }
-          async function protectedControlDrag(label,phase,interaction='drag',wheelPoint){
+          async function protectedControlDrag(label,phase,interaction='drag',wheelPoint,releaseAfterResize=false){
             const target=button(label,'document.querySelector(".agent-message.placement-card")');
             const dx=interaction==='click'?0:22;
             await evaluate('window.__attachPlacementCapture()');
@@ -281,14 +281,25 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
             const release=phase==='right-pinned-close'
               ?await evaluate('({...window.__placementResize.controls['+JSON.stringify(label)+'],reInits:window.__placementResize.reInits,shrinking:window.__placementResize.shrinking,currentShrinking:document.querySelector(".agent-message-viewport").classList.contains("shrinking-details"),actionsBusy:window.__placementResize.actionsBusy,rowBlocked:window.__placementResize.rowBlocked,menuBlocked:window.__placementResize.menuBlocked,menuOpen:window.__placementResize.menuOpen})')
               :await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{hit:e.contains(document.elementFromPoint('+(before.x+22)+','+before.y+')),right:r.right,top:r.top,reInits:window.__placementReInits,shrinking:false};})()');
-            await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:before.x+dx,y:before.y,button:'left',buttons:0,clickCount:1});
+            let releasePoint={x:before.x+dx,y:before.y};
+            if(releaseAfterResize){
+              await evaluate('new Promise((resolve,reject)=>{let timer;const root=document.querySelector(".agent-message-viewport");const finish=()=>{if(!root.querySelector(".header-controls[aria-busy=true]")){observer.disconnect();clearTimeout(timer);resolve();}};const observer=new MutationObserver(finish);observer.observe(root,{subtree:true,attributes:true,attributeFilter:["aria-busy"]});timer=setTimeout(()=>{observer.disconnect();reject(new Error("Actions did not restore before the held release"));},7000);finish();})');
+              releasePoint=await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect(),x=r.right-4,y=r.top+r.height/2;return{x,y,enabled:!e.disabled,hit:e.contains(document.elementFromPoint(x,y))};})()');
+              assert.ok(releasePoint.enabled&&releasePoint.hit,'The held release must target the same now-enabled control');
+              await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:releasePoint.x,y:releasePoint.y,button:'left',buttons:1});
+            }
+            await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:releasePoint.x,y:releasePoint.y,button:'left',buttons:0,clickCount:1});
             await frames();
             const result=await evaluate('({applied:window.__review.applied.length,status:window.__review.messages.find(message=>message.card?.type==="placement").status,captures:window.__placementClickCapture.slice('+before.captures+'),targets:window.__placementMouseTargets.slice('+before.targets+')})');
-            console.log('Placement control drag protection: '+JSON.stringify({label,phase,interaction,before,release,...result}));
+            console.log('Placement control drag protection: '+JSON.stringify({label,phase,interaction,releaseAfterResize,before,release,releasePoint,...result}));
             if(phase!=='right-pinned-close')assert.ok(release.hit,'The genuine mouse release must still hit the action button, not miss it incidentally: '+JSON.stringify({label,phase,before,release}));
             if(phase==='right-pinned-close'){
               assert.ok(result.targets.some(mouse=>mouse.type==='pointerdown'&&mouse.trusted&&mouse.inCarousel&&mouse.actionsBusy),'The real native press must begin while row actions are unavailable: '+JSON.stringify({label,before,release,...result}));
               assert.ok(release.shrinking&&release.reInits>before.afterMoveReInit&&Math.abs(release.right-before.right)<1&&Math.abs(release.top-before.top)<1,'Exercise a stable right-pinned button with a native resize reset while held: '+JSON.stringify({before,release}));
+            }
+            if(releaseAfterResize){
+              assert.ok(result.targets.some(mouse=>mouse.type==='mouseup'&&mouse.trusted&&mouse.inPlacement&&mouse.label===label),'The real held release must reach its original control after resizing');
+              assert.ok(result.captures.filter(click=>click.label===label&&click.trusted&&click.detail>0).every(click=>click.prevented),'Any click from an unavailable press must remain suppressed after controls restore');
             }
             assert.equal(result.applied,0,'Dragging must not Accept');
             assert.equal(result.status,'open','Dragging must not Close');
@@ -475,14 +486,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
             await evaluate('document.querySelector(".message-title").click()');await settled();
             await evaluate('window.__review.addStandard();const base=window.__review.messages[0];window.__review.messages.unshift(...[1,2,3].map(index=>({...base,id:"drag-standard-"+index,resourceVersion:++window.__review.revision})))');
             await wait('document.querySelectorAll(".agent-message-tile").length===5');await settled();
-            for(const [label,interaction] of [['Close card','drag'],['Accept','drag'],['More card actions','drag'],['Accept','click'],['Close card','click'],['More card actions','click']]){
+            for(const [label,interaction,releaseAfterResize] of [['Close card','drag'],['Accept','drag'],['More card actions','drag'],['Accept','click'],['Close card','click'],['More card actions','click'],['Close card','drag',true],['Accept','drag',true]]){
               await evaluate('window.__placementApi.scrollTo(4,true)');await settled();
               await evaluate('document.querySelector(".agent-message.placement-card .message-title").click()');await wait('document.querySelector(".agent-message.placement-card .message-title").getAttribute("aria-expanded")==="true"');await settled();
               const menuPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message.placement-card summary").getBoundingClientRect();return{x:r.left+r.width/2,y:r.top+r.height/2};})()');
               for(const type of ['mousePressed','mouseReleased'])await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type,...menuPoint,button:'left',buttons:type==='mousePressed'?1:0,clickCount:1});
               await wait('document.querySelector(".agent-message.placement-card .menu-items:popover-open")');
               const wheelPoint=await evaluate('(()=>{const r=document.querySelector(".agent-message-viewport").getBoundingClientRect();return{x:r.left+100,y:r.top+15};})()');
-              await protectedControlDrag(label,'right-pinned-close',interaction,wheelPoint);await settled();
+              await protectedControlDrag(label,'right-pinned-close',interaction,wheelPoint,releaseAfterResize);await settled();
               assert.ok(!await evaluate('!!document.querySelector(".agent-message-tile.expanded")'));
               assert.ok(await evaluate('[...document.querySelectorAll(".header-controls > button")].every(button=>!button.disabled)&&!document.querySelector(".agent-message.placement-card details").inert'),'Actions restore after actual disclosure completion');
               const reInits=await evaluate('window.__placementReInits');await frames();

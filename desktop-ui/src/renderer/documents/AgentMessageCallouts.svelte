@@ -233,10 +233,14 @@
   function collapseDragTarget(target: EventTarget | null): boolean {
     return nativeDragTarget(target) && !(target instanceof Element && target.closest('button:not(.message-title),a'));
   }
+  function pointerPressed(event: PointerEvent): void {
+    if (!event.isTrusted || !event.isPrimary || event.button !== 0) return;
+    // Disabled controls can suppress mousedown but still emit pointerdown.
+    suppressDragClick = actionsBusy && !(event.target instanceof Element && event.target.closest('.message-title'));
+  }
   function mousePressed(event: MouseEvent): void {
     if (!event.isTrusted) return;
     cancelMouse();
-    suppressDragClick = false;
     if (event.button !== 0) return;
     if (nativeDragTarget(event.target) && !collapseDragTarget(event.target)) {
       controlPress = { x: event.clientX, y: event.clientY };
@@ -326,7 +330,7 @@
   <section class="agent-message-callouts" aria-label="Agent messages">
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions (the focusable carousel viewport provides arrow-key navigation) -->
     <div class="agent-message-viewport" role="region" aria-roledescription="carousel" aria-label="Agent message carousel" aria-busy={!carousel}
-      tabindex="0" onkeydown={keyboard} onwheelcapture={wheel} onmousedowncapture={mousePressed} onclickcapture={draggedClick}
+      tabindex="0" onkeydown={keyboard} onwheelcapture={wheel} onpointerdowncapture={pointerPressed} onmousedowncapture={mousePressed} onclickcapture={draggedClick}
       use:emblaCarouselSvelte={{ options, plugins }} onemblaInit={initialized}>
       <div class="agent-message-slider">
         {#each activeMessages as message (message.id)}

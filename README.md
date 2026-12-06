@@ -1328,6 +1328,8 @@ This is a temporary interaction policy, not a fix for the underlying hit-testing
 uncertainty. The title and carousel navigation remain active; non-title
 background clicks are ignored during this interval to prevent blocked action
 clicks from reopening details.
+Presses begun while actions are unavailable do not activate them when released
+after resizing finishes.
 Collapsed cards share the tallest natural layout height; painted width and height
 shrink together with the modest scale and never exceed that layout. The native
 layout gap is 10px; painted gaps naturally range from 10px to 24.4px rather than

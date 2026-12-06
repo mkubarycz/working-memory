@@ -125,7 +125,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
         window.__transportMoving=false;
         event.detail.on('scroll',()=>{snapshot();window.__transportMoving=true;queueMicrotask(()=>window.__observeMotion?.());});
         event.detail.on('reInit',()=>{snapshot();window.__transportMoving=false;});
-        event.detail.on('resize',()=>{snapshot();queueMicrotask(()=>window.__observeMotion?.());});
+        event.detail.on('resize',()=>{snapshot();queueMicrotask(()=>window.__observeMotion?.('resize'));});
         event.detail.on('settle',()=>queueMicrotask(()=>{window.__transportMoving=false;}));
         event.detail.on('select',()=>{
           snapshot();
@@ -270,11 +270,17 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             await evaluate(\`(()=>{let started,startFailed;window.__motionStarted=new Promise((resolve,reject)=>{started=resolve;startFailed=reject;});window.__motion=new Promise((resolve,reject)=>{
               const samples=[],start=performance.now(),track=document.querySelector(".agent-message-slider");
               const observeRender=['input','jump'].includes(\${JSON.stringify(control)});
+              const nativeRaf=window.requestAnimationFrame;let activeFrame=null;
+              window.requestAnimationFrame=callback=>nativeRaf.call(window,time=>{
+                activeFrame=time;
+                try{callback(time);}finally{queueMicrotask(()=>{activeFrame=null;});}
+              });
               window.__motionActionDone=false;
               const animation=\${JSON.stringify(control)}==='hitch'?track.animate([{translate:'0px'},{translate:'-240px'}],{duration:200,easing:'linear',fill:'forwards'}):null;
               let attempts=0,finished=false,baselineFrozen=false;
               const finish=error=>{
                 if(finished)return;finished=true;clearTimeout(deadline);
+                window.requestAnimationFrame=nativeRaf;
                 if(error)error.message+=' '+JSON.stringify({elapsed:performance.now()-start,inputDone:window.__motionActionDone,moving:window.__transportMoving,
                   packets:window.__wheelPackets?.length,gestures:window.__nativeGestures?.slice(-4),
                   animations:document.getAnimations().map(animation=>({state:animation.playState,time:animation.currentTime})),
@@ -289,7 +295,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
               const read=(frameTime,callbackTime,legacyX)=>{
                 const root=document.querySelector(".agent-message-viewport"),viewport=root.getBoundingClientRect();
                 const slides=[...root.querySelectorAll(".agent-message-tile")].map(e=>{const card=e.querySelector(".agent-message"),r=card.getBoundingClientRect(),slot=e.getBoundingClientRect(),transform=getComputedStyle(card).transform;return{id:e.dataset.messageId,left:r.left,right:r.right,top:r.top,bottom:r.bottom,width:r.width,height:r.height,layoutWidth:card.offsetWidth,layoutHeight:card.offsetHeight,scale:transform==="none"?1:new DOMMatrixReadOnly(transform).a,slotLeft:slot.left,slotRight:slot.right,expanded:e.classList.contains("expanded")};});
-                return{t:document.timeline.currentTime,frameTime,callbackTime,wallTime:performance.now(),legacyX,
+                return{t:document.timeline.currentTime,frameTime,rafTime:activeFrame,callbackTime,wallTime:performance.now(),legacyX,
                   animationTime:animation?.currentTime,animationStart:animation?.startTime,animationPending:animation?.pending,
                   translate:animation?getComputedStyle(track).translate:undefined,
                   viewport:{left:Math.max(0,viewport.left),right:Math.min(innerWidth,viewport.right),top:Math.max(0,viewport.top),bottom:Math.min(innerHeight,viewport.bottom)},slides,
@@ -308,8 +314,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                 }
                 samples.push(observation);return true;
               };
-              const capture=(frameTime,callbackTime,legacyX,rendered=false)=>{
-                const observation={...read(frameTime,callbackTime,legacyX),rendered},first=!samples.length;
+              const capture=(frameTime,callbackTime,legacyX,rendered=false,renderPhase='raf')=>{
+                const observation={...read(frameTime,callbackTime,legacyX),rendered,renderPhase},first=!samples.length;
                 observe(observation,rendered);
                 if(first){
                   const release=()=>{baselineFrozen=true;started(true);};
@@ -323,9 +329,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                   }
                 }
               };
-              window.__observeMotion=observeRender?()=>{
-                if(finished)return;
-                try{capture(document.timeline.currentTime,performance.now(),undefined,true);}
+              window.__observeMotion=observeRender?(phase='scroll')=>{
+                // Native scroll can render synchronously in an input task, before a frame is presented.
+                const frame=phase==='resize'?document.timeline.currentTime:activeFrame;
+                if(finished||frame===null)return;
+                try{capture(frame,performance.now(),undefined,true,phase);}
                 catch(error){finish(error);}
               }:null;
               const schedule=()=>{
@@ -574,7 +582,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                 const tail=samples.slice(-10);
                 const peak=Math.max(...evidence.packets.map(packet=>Math.abs(packet.x)));
                 const post=ready?samples.filter(sample=>sample.wallTime>=ready.at):[];
-                let postRate=0,untrackedSteps=0;
+                let postRate=0,untrackedSteps=0,worstStep=null;
                 for(let i=1;i<post.length;i++){
                   const before=post[i-1],after=post[i],edges=before.slides.flatMap(slide=>['left','right'].map(edge=>({id:slide.id,edge})))
                     .filter(({id,edge})=>[before,after].every(sample=>{
@@ -582,7 +590,15 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                       return slide[edge]>=sample.viewport.left&&slide[edge]<=sample.viewport.right&&slide.bottom>sample.viewport.top&&slide.top<sample.viewport.bottom;
                     }));
                   if(!edges.length)untrackedSteps++;
-                  for(const {id,edge} of edges)postRate=Math.max(postRate,Math.max(0,Math.abs(after.slides.find(slide=>slide.id===id)[edge]-before.slides.find(slide=>slide.id===id)[edge])-12)/Math.max(1,after.t-before.t));
+                  for(const {id,edge} of edges){
+                    const a=before.slides.find(slide=>slide.id===id),b=after.slides.find(slide=>slide.id===id);
+                    const delta=b[edge]-a[edge],rate=Math.max(0,Math.abs(delta)-12)/Math.max(1,after.t-before.t);
+                    if(rate>postRate){
+                      postRate=rate;
+                      const timing=sample=>({t:sample.t,frameTime:sample.frameTime,rafTime:sample.rafTime,renderPhase:sample.renderPhase,wallTime:sample.wallTime,rendered:sample.rendered,progress:sample.progress});
+                      worstStep={id,edge,delta,nativeDelta:-(after.progress-before.progress)*range,before:timing(before),after:timing(after)};
+                    }
+                  }
                 }
                 const checks={ready:!!ready,shrinkBeforeNative:!!ready&&gestures.every(gesture=>gesture.start>=ready.at),
                   packets:evidence.packets.length>0&&evidence.packets.every(packet=>packet.trusted&&packet.mode===0),
@@ -599,7 +615,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                   stable:tail.length===10&&tail.every(sample=>Math.abs(sample.progress-last.progress)*range<1),
                   noAnimation:!await evaluate('document.getAnimations().some(animation=>animation.playState==="running")')};
                 const pixels=packets=>packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0);
-                const report={id,direction,checks,ready,gestures,postReInit,postRate,untrackedSteps,
+                const report={id,direction,checks,ready,gestures,postReInit,postRate,worstStep,untrackedSteps,
                   packetBudget:{total:{count:evidence.packets.length,pixels:pixels(evidence.packets)},
                     before:{count:evidence.packets.length-remaining.length,pixels:pixels(evidence.packets)-pixels(remaining)},
                     after:{count:remaining.length,pixels:pixels(remaining),missing:missing.map(packet=>packet.ordinal)}},
