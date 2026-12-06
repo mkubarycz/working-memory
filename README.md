@@ -852,6 +852,9 @@ as new messages. Empty results are shown honestly without inventing a recommenda
 Removing a placement message from the refreshed Topic collection clears its visible
 card without reopening the Topic. An authoritative refresh with no message also
 clears unchanged cached advice; late pre-removal responses cannot restore it.
+Closed history or another selected card does not mask deletion. A newly published
+ID is not treated as removed until it has appeared in the Topic collection.
+Unrelated closed-history updates do not override an authoritative no-message response.
 Newly published advice appears immediately while the Topic collection catches up.
 Explicit publish/accept choices still finish if their old card disappears while
 waiting; completion does not restore a removed record from a stale response.

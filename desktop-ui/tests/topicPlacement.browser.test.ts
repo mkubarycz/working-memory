@@ -17,6 +17,14 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
   { scenario: 'choice-new', name: 'completes explicit new placement publication after old stored advice disappears' },
   { scenario: 'choice-accept', name: 'completes explicit placement acceptance after its stored advice disappears' },
   { scenario: 'choice-stale', name: 'completes explicit placement publication without resurrecting a removed same-ID response' },
+  { scenario: 'collection-history', name: 'tracks placement membership removal with closed history and fences a late reply' },
+  { scenario: 'collection-other', name: 'tracks placement membership removal while another open card stays selected' },
+  { scenario: 'collection-optimistic', name: 'tracks placement membership without discarding an unobserved optimistic publication' },
+  { scenario: 'collection-status', name: 'tracks placement membership without treating closure and history selection as deletion' },
+  { scenario: 'authority-add', name: 'preserves null placement authority when unrelated closed history is added and removed' },
+  { scenario: 'authority-remove', name: 'preserves null placement authority when pre-existing closed history is removed' },
+  { scenario: 'authority-version', name: 'preserves null placement authority until a genuinely newer selected version arrives' },
+  { scenario: 'authority-id', name: 'preserves null placement authority until a genuinely new selected record arrives' },
 ])('$name',
   async ({ scenario }) => {
     const executable: unknown = createRequire(import.meta.url)('electron');
@@ -333,7 +341,80 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
               await publish();
               assert.deepEqual(await visible(),['placement-1']);
               assert.equal(await evaluate('window.__review.updates'),1,'Publication awaits the update callback');
-              if(scenario.startsWith('choice-')){
+              if(scenario.startsWith('authority-')){
+                const addHistory=()=>evaluate('(()=>{const s=window.__review,m=JSON.parse(JSON.stringify(s.messages[0]));m.id="history-2";m.status="resolved";m.resourceVersion=++s.revision;s.messages.push(m);})()');
+                if(scenario==='authority-remove')await addHistory();
+                await evaluate('window.__review.nullRefresh=true;window.__review.auto=true');
+                await wait('window.__review.automatic===1&&window.__review.inFlight===0');
+                await frames();assert.deepEqual(await visible(),[],'A validated null response hides unchanged stale parent advice');
+                const before=await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic,updates:window.__review.updates,selectedVersion:window.__review.messages[0].resourceVersion})');
+                await evaluate('window.__topicWitness=document.querySelector(".title-input")');
+                if(scenario==='authority-add'||scenario==='authority-remove'){
+                  if(scenario==='authority-add'){
+                    await addHistory();await frames();
+                    assert.deepEqual(await visible(),[],'Unrelated history addition must not promote unchanged selected advice over null authority');
+                  }
+                  await evaluate('void(window.__review.messages=window.__review.messages.filter(m=>m.id!=="history-2"))');await frames();
+                  assert.deepEqual(await visible(),[],'Unrelated history removal must not reset authoritative null to uninitialized state');
+                  assert.deepEqual(await evaluate('window.__review.messages.map(m=>({id:m.id,status:m.status,resourceVersion:m.resourceVersion}))'),
+                    [{id:'placement-1',status:'open',resourceVersion:before.selectedVersion}],'The selected stale parent record is unchanged');
+                }else{
+                  await evaluate('(()=>{const s=window.__review,m=JSON.parse(JSON.stringify(s.messages[0]));m.resourceVersion=++s.revision;m.card.result.suggestions[0].workstream.title="Genuinely new incoming advice";'+(scenario==='authority-id'?'m.id="placement-new";':'')+'s.messages=[m];})()');
+                  await frames();
+                  assert.deepEqual(await visible(),[scenario==='authority-id'?'placement-new':'placement-1'],'A genuinely new incoming ID/version overrides null authority');
+                  assert.ok(await evaluate('document.querySelector(".compact-placement").innerText.includes("Genuinely new incoming advice")'));
+                }
+                assert.equal(await evaluate('document.querySelector(".title-input")===window.__topicWitness'),true,'Authority updates do not remount the Topic');
+                assert.deepEqual(await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic,updates:window.__review.updates})'),
+                  {version:before.version,writes:before.writes,automatic:before.automatic,updates:before.updates},'Input-only authority updates initiate no writes, refreshes or reconciliation callbacks');
+              }else if(scenario.startsWith('collection-')){
+                if(scenario==='collection-history'||scenario==='collection-status'){
+                  await click('Close card');await wait('!document.querySelector(".agent-message")');
+                }else await evaluate('window.__review.newPublication=true');
+                if(scenario==='collection-optimistic')await evaluate('window.__review.deferCollection=true');
+                await publish();
+                assert.deepEqual(await visible(),scenario==='collection-other'?['placement-1','placement-2']:['placement-2']);
+                if(scenario==='collection-history'||scenario==='collection-status'){
+                  await evaluate('Object.assign(window.__review,{auto:true,holdRefresh:true,phase:'+JSON.stringify(scenario==='collection-status'?'pending':'ready')+',clock:'+JSON.stringify(scenario==='collection-status')+'});void 0');
+                  await wait('window.__review.refreshReleases.length===1');
+                }
+                const before=await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic})');
+                await evaluate('window.__topicWitness=document.querySelector(".title-input")');
+                if(scenario==='collection-status'){
+                  await evaluate('window.workingMemory.setAgentMessageStatus("placement-2","resolved")');await frames();
+                  assert.deepEqual(await evaluate('window.__review.messages.map(m=>({id:m.id,status:m.status}))'),
+                    [{id:'placement-1',status:'resolved'},{id:'placement-2',status:'resolved'}],'Closure retains both historical record IDs');
+                  await evaluate('window.__review.refreshReleases.shift()()');
+                  await wait('window.__review.inFlight===0');
+                  await wait('document.querySelector(".placement-operation")?.innerText.includes("waiting for indexing")');
+                  assert.equal(await evaluate('document.querySelector(".placement-operation").innerText.includes("Automatic checks stopped")'),false,'Selection falling back to history must not cancel a valid pending check');
+                  await evaluate('window.__review.advance(2000)');
+                  await wait('window.__review.automatic === '+(before.automatic+1));
+                }else{
+                  const removed=scenario==='collection-optimistic'?'placement-1':'placement-2';
+                  await evaluate('void(window.__review.messages=window.__review.messages.filter(m=>m.id!=='+JSON.stringify(removed)+'))');await frames();
+                  assert.deepEqual(await visible(),scenario==='collection-optimistic'?['placement-2']:scenario==='collection-other'?['placement-1']:[],
+                    'Authoritative membership removal clears that observed card, not an unobserved optimistic record');
+                  if(scenario==='collection-history'){
+                    assert.equal(await evaluate('document.querySelector(".placement-operation")'),null,'Deletion clears the obsolete operation despite history fallback');
+                    await evaluate('window.__review.refreshReleases.shift()()');
+                    await wait('window.__review.inFlight===0');await frames();
+                    assert.deepEqual(await visible(),[],'A late reply cannot restore the deleted newer card over closed history');
+                    assert.deepEqual(await evaluate('window.__review.messages.map(m=>({id:m.id,status:m.status}))'),
+                      [{id:'placement-1',status:'resolved'}],'Closed history is retained without changes');
+                  }else if(scenario==='collection-optimistic'){
+                    assert.equal(await evaluate('window.__review.messages.length'),0,'The optimistic record has not appeared in the parent collection');
+                    assert.equal(await evaluate('window.__review.updates'),2,'Explicit publication completed reconciliation');
+                    await evaluate('window.__review.messages=window.__review.deferredMessages;window.__review.deferredMessages=[]');await frames();
+                    assert.deepEqual(await visible(),['placement-2']);
+                    await evaluate('window.__review.messages=[]');await frames();
+                    assert.deepEqual(await visible(),[],'Once observed in the collection, the new ID is authoritative on removal');
+                  }
+                }
+                assert.equal(await evaluate('document.querySelector(".title-input")===window.__topicWitness'),true,'Membership updates do not remount the Topic');
+                assert.deepEqual(await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic})'),
+                  {...before,automatic:before.automatic+(scenario==='collection-status'?1:0)},'Membership synchronization does not write; valid pending recovery alone retries');
+              }else if(scenario.startsWith('choice-')){
                 await evaluate('Object.assign(window.__review,{holdChoice:true,deferCollection:'+JSON.stringify(scenario!=='choice-accept')+',newPublication:'+JSON.stringify(scenario==='choice-new')+'});void 0');
                 await headerReview();await wait(popup+'.querySelector(".placement-relation")');
                 await popupClick(scenario==='choice-accept'?'Accept':'Minimize');

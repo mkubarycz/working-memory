@@ -12,13 +12,13 @@
 
   let { id, title, resourceVersion, editable, autoLoad = false, environment = '', saved = true,
     onOpenTopic, onOpenWorkstream, onBeforeApply, onApplied, operation = $bindable<PlacementCardState | null>(null),
-    initialResult, storedMessage, onUpdated }: {
+    initialResult, storedMessage, storedMessageIds, onUpdated }: {
     id: string; title: string; resourceVersion: number; editable: boolean;
     autoLoad?: boolean; environment?: string; saved?: boolean;
     onOpenTopic?: (id: string) => void; onOpenWorkstream?: (id: string) => void;
     onApplied?: () => Promise<void>; onBeforeApply?: (id: string) => void;
     operation?: PlacementCardState | null; initialResult?: TopicPlacement;
-    storedMessage?: AgentMessageVM; onUpdated?: () => Promise<void>;
+    storedMessage?: AgentMessageVM; storedMessageIds?: readonly string[]; onUpdated?: () => Promise<void>;
   } = $props();
   let result = $state<TopicPlacement | null>(null);
   let message = $state<AgentMessageVM | null | undefined>(undefined);
@@ -40,6 +40,8 @@
   const retryDelays = [2000, 4000, 8000, 16000, 30000];
   const requestContext = $derived(JSON.stringify([id, resourceVersion, environment, saved, visible, autoLoad]));
   const storedRevision = $derived(storedMessage ? `${storedMessage.id}:${storedMessage.resourceVersion}:${storedMessage.status}` : '');
+  const collectionIds = $derived(storedMessageIds ?? (storedMessage ? [storedMessage.id] : []));
+  const collectionRevision = $derived(JSON.stringify([id, environment, collectionIds]));
   const captured = $derived(result ?? initialResult ?? null);
   const active = $derived(message === undefined ? storedMessage : message);
   const acceptDisabledReason = $derived(disabledReason(captured)
@@ -55,7 +57,9 @@
   let requestSettled = Promise.resolve();
   let generation = 0;
   let removalGeneration = 0;
-  let previousStoredMessage: AgentMessageVM | undefined;
+  let previousMessageIds: readonly string[] = [];
+  let collectionSource = { id, environment };
+  let previousStoredRevision = '';
   let choiceRemovals: Set<string> | undefined;
 
   function disabledReason(value: TopicPlacement | null): string {
@@ -88,7 +92,6 @@
     const current = ++generation;
     return untrack(() => {
       result = initialResult ?? null; message = undefined; error = ''; notice = ''; loading = false; checksStopped = false;
-      previousStoredMessage = storedMessage;
       if (applying && choiceSource && (choiceSource.id !== id || choiceSource.environment !== environment)) applying = false;
       if (reviewSource && (reviewSource.id !== id || reviewSource.environment !== environment)) {
         reviewing = false; preview = null; previewLoading = false; applying = false;
@@ -105,16 +108,27 @@
   });
   $effect(() => {
     void storedRevision;
+    void collectionRevision;
     untrack(() => {
       const incoming = storedMessage;
-      if (previousStoredMessage && !incoming) {
-        choiceRemovals?.add(previousStoredMessage.id);
+      const nextIds = new Set(collectionIds);
+      const sameCollection = collectionSource.id === id && collectionSource.environment === environment;
+      const selectedChanged = !sameCollection || storedRevision !== previousStoredRevision;
+      const removedIds = sameCollection
+        ? previousMessageIds.filter(messageId => !nextIds.has(messageId)) : [];
+      previousMessageIds = [...nextIds];
+      collectionSource = { id, environment };
+      previousStoredRevision = storedRevision;
+      if (removedIds.length) {
+        for (const messageId of removedIds) choiceRemovals?.add(messageId);
         removalGeneration++; clearRecovery();
-        result = null; message = null; loading = false;
+        if (message && removedIds.includes(message.id)) {
+          result = null; message = incoming ? undefined : null;
+        }
+        loading = false;
         error = ''; notice = ''; checksStopped = true;
       }
-      previousStoredMessage = incoming;
-      if (incoming?.card?.type === 'placement' && incoming.topics.includes(id)
+      if (selectedChanged && incoming?.card?.type === 'placement' && incoming.topics.includes(id)
         && (incoming.resourceVersion ?? 0) > (message?.resourceVersion ?? 0)) {
         result = incoming.card.result;
         message = incoming;

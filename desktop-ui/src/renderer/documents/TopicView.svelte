@@ -430,6 +430,7 @@
     autoLoad={placementAutoLoad && !hasFamily} environment={placementEnvironment}
     initialResult={initialPlacement?.card?.type === 'placement' ? initialPlacement.card.result : undefined}
     storedMessage={storedPlacement}
+    storedMessageIds={topic.agentMessages.filter(message => message.card?.type === 'placement').map(message => message.id)}
     saved={saveState === 'idle' || saveState === 'saved'} editable={topic.editable}
     {onOpenTopic} {onOpenWorkstream} onBeforeApply={onBeforePlacementApply} onApplied={onTopicAdded}
     onUpdated={onTopicAdded} />

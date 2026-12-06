@@ -266,6 +266,31 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             }
             return {speed,landmarks};
           }
+          function nativeMotionCoupling(samples,range){
+            let rawRate=0,unexpectedRate=0,couplingError=0,untrackedSteps=0,worstStep=null;
+            for(let i=1;i<samples.length;i++){
+              const before=samples[i-1],after=samples[i],edges=before.slides.flatMap(slide=>['left','right'].map(edge=>({id:slide.id,edge})))
+                .filter(({id,edge})=>[before,after].every(sample=>{
+                  const slide=sample.slides.find(value=>value.id===id);
+                  return slide[edge]>=sample.viewport.left&&slide[edge]<=sample.viewport.right&&slide.bottom>sample.viewport.top&&slide.top<sample.viewport.bottom;
+                }));
+              if(!edges.length)untrackedSteps++;
+              for(const {id,edge} of edges){
+                const a=before.slides.find(slide=>slide.id===id),b=after.slides.find(slide=>slide.id===id);
+                const delta=b[edge]-a[edge],nativeDelta=-(after.progress-before.progress)*range;
+                const expected=nativeDelta+(edge==='right'?b.layoutWidth*b.scale-a.layoutWidth*a.scale:0);
+                const error=Math.abs(delta-expected),dt=Math.max(1,after.t-before.t);
+                const rate=Math.max(0,Math.abs(delta)-12)/dt;
+                rawRate=Math.max(rawRate,rate);unexpectedRate=Math.max(unexpectedRate,Math.max(0,error-12)/dt);
+                if(error>couplingError){
+                  couplingError=error;
+                  const timing=sample=>({t:sample.t,frameTime:sample.frameTime,rafTime:sample.rafTime,renderPhase:sample.renderPhase,wallTime:sample.wallTime,rendered:sample.rendered,progress:sample.progress});
+                  worstStep={id,edge,delta,nativeDelta,expected,error,rawRate:rate,before:timing(before),after:timing(after)};
+                }
+              }
+            }
+            return{rawRate,unexpectedRate,couplingError,untrackedSteps,worstStep};
+          }
           async function recordMotion(action,control='input'){
             await evaluate(\`(()=>{let started,startFailed;window.__motionStarted=new Promise((resolve,reject)=>{started=resolve;startFailed=reject;});window.__motion=new Promise((resolve,reject)=>{
               const samples=[],start=performance.now(),track=document.querySelector(".agent-message-slider");
@@ -451,6 +476,8 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             }else{
               assert.ok(dragged>available+Math.min(240,available),'ONE active native gesture must pass the one-viewport ceiling by at least another compact card, not sum several clipped gestures: '+JSON.stringify({dragged,available,travel,gestures}));
               assert.ok(travel>available+1,'A vigorous native flick must traverse beyond one viewport, not be clipped or snap back: '+JSON.stringify({travel,available,netAfterRelease,selected:last.selected}));
+              const coupling=nativeMotionCoupling(samples,range);
+              assert.ok(coupling.couplingError<1&&coupling.unexpectedRate<6,'Fast native flick geometry must follow actual native progress without an extra jump: '+JSON.stringify(coupling));
             }
             assert.ok(Math.abs(last.snaps[last.selected]-last.progress)*range<1,'Flick must finish at its selected settled native snap');
             assert.ok(!last.wheelDragging&&!last.dragging&&!await evaluate('window.__transportMoving'),'Flick completion must release native and synthetic dragging');
@@ -582,31 +609,15 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                 const tail=samples.slice(-10);
                 const peak=Math.max(...evidence.packets.map(packet=>Math.abs(packet.x)));
                 const post=ready?samples.filter(sample=>sample.wallTime>=ready.at):[];
-                let postRate=0,untrackedSteps=0,worstStep=null;
-                for(let i=1;i<post.length;i++){
-                  const before=post[i-1],after=post[i],edges=before.slides.flatMap(slide=>['left','right'].map(edge=>({id:slide.id,edge})))
-                    .filter(({id,edge})=>[before,after].every(sample=>{
-                      const slide=sample.slides.find(value=>value.id===id);
-                      return slide[edge]>=sample.viewport.left&&slide[edge]<=sample.viewport.right&&slide.bottom>sample.viewport.top&&slide.top<sample.viewport.bottom;
-                    }));
-                  if(!edges.length)untrackedSteps++;
-                  for(const {id,edge} of edges){
-                    const a=before.slides.find(slide=>slide.id===id),b=after.slides.find(slide=>slide.id===id);
-                    const delta=b[edge]-a[edge],rate=Math.max(0,Math.abs(delta)-12)/Math.max(1,after.t-before.t);
-                    if(rate>postRate){
-                      postRate=rate;
-                      const timing=sample=>({t:sample.t,frameTime:sample.frameTime,rafTime:sample.rafTime,renderPhase:sample.renderPhase,wallTime:sample.wallTime,rendered:sample.rendered,progress:sample.progress});
-                      worstStep={id,edge,delta,nativeDelta:-(after.progress-before.progress)*range,before:timing(before),after:timing(after)};
-                    }
-                  }
-                }
+                const coupling=nativeMotionCoupling(post,range);
+                const postRate=coupling.rawRate,untrackedSteps=coupling.untrackedSteps,worstStep=coupling.worstStep;
                 const checks={ready:!!ready,shrinkBeforeNative:!!ready&&gestures.every(gesture=>gesture.start>=ready.at),
                   packets:evidence.packets.length>0&&evidence.packets.every(packet=>packet.trusted&&packet.mode===0),
                   fullPixelBudget:evidence.packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0)===flickTrace.reduce((sum,packet)=>sum+packet.delta,0),
                   burstAndDecay:peak>Math.abs(evidence.packets[0]?.x)&&Math.abs(evidence.packets.at(-1)?.x)<peak,
                   nativePhases:(!remaining.length||gestures.length>0)&&gestures.every((gesture,i)=>Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),
                   delivery:missing.length===0,noPostReadyReInit:postReInit.length===0,
-                  postCompactMotion:post.length>1&&untrackedSteps===0&&postRate<6,
+                  postCompactMotion:post.length>1&&untrackedSteps===0&&coupling.couplingError<1&&coupling.unexpectedRate<6,
                   direction:!!ready&&(forward.length?forward.some(snap=>Math.abs(snap-last.progress)*range<1)
                     &&(ready.firstLeft-last.slides[0].left)*direction>0:last.slides.every(slide=>slide.left>=last.viewport.left-1&&slide.right<=last.viewport.right+1)),
                   compact:last.slides.every(slide=>!slide.expanded&&slide.layoutWidth===240),
@@ -615,7 +626,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
                   stable:tail.length===10&&tail.every(sample=>Math.abs(sample.progress-last.progress)*range<1),
                   noAnimation:!await evaluate('document.getAnimations().some(animation=>animation.playState==="running")')};
                 const pixels=packets=>packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0);
-                const report={id,direction,checks,ready,gestures,postReInit,postRate,worstStep,untrackedSteps,
+                const report={id,direction,checks,ready,gestures,postReInit,postRate,coupling,worstStep,untrackedSteps,
                   packetBudget:{total:{count:evidence.packets.length,pixels:pixels(evidence.packets)},
                     before:{count:evidence.packets.length-remaining.length,pixels:pixels(evidence.packets)-pixels(remaining)},
                     after:{count:remaining.length,pixels:pixels(remaining),missing:missing.map(packet=>packet.ordinal)}},
@@ -962,6 +973,9 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             assert.ok(visibleMotion(hitched).speed<6,'Frame-aligned visible motion must tolerate a bounded main-thread hitch: '+JSON.stringify(hitched.map(({slides,...timing})=>({...timing,slides:slides.map(({id,left,right,width})=>({id,left,right,width}))}))));
             const jumped=await recordMotion(async()=>{},'jump');
             const jumpRate=visibleMotion(jumped).speed;
+            const jumpRange=jumped[0].slides.at(-1).slotRight-jumped[0].slides[0].slotLeft-(jumped[0].viewport.right-jumped[0].viewport.left);
+            const jumpCoupling=nativeMotionCoupling(jumped,jumpRange);
+            assert.ok(jumpCoupling.couplingError>700&&jumpCoupling.unexpectedRate>6,'Native coupling checks must reject the real persistent 720px DOM jump: '+JSON.stringify(jumpCoupling));
             console.log('Visible jump negative control: '+JSON.stringify({jumpRate}));
             assert.ok(Math.abs(jumped[1].slides[0].left-jumped[0].slides[0].left-720)<1,'A same-frame update must not overwrite the baseline or erase the next-frame jump');
             assert.ok(jumpRate>=6,'A deliberate visible positional jump must still fail the unchanged motion limit');
