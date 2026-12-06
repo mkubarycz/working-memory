@@ -44,6 +44,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
     const fixture = `<script>
       import AgentMessageCallouts from '/src/renderer/documents/AgentMessageCallouts.svelte';
       import AgentMessageCard from '/src/renderer/documents/AgentMessageCard.svelte';
+      import WheelGestures from 'wheel-gestures';
       import '/src/renderer/style.css';
       document.addEventListener('emblaInit',event=>{
         const root=event.detail.rootNode(),snapshot=()=>{
@@ -66,6 +67,13 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
           window.__wheelPackets=[];
           window.__nativeGestures=[];
           window.__nativeApi=event.detail;
+          if(${scenario === 'flick'}){
+            // Native boundary release can precede the wheel source's adaptive quiet timeout.
+            const observer=WheelGestures({preventWheelAction:false,reverseSign:[true,true,false]});
+            window.__wheelSourcePhase={ending:true,at:performance.now()};
+            observer.on('wheel',state=>{window.__wheelSourcePhase={ending:state.isEnding,momentum:state.isMomentum,at:performance.now()};});
+            observer.observe(root);
+          }
           const openingProbe=${scenario === 'flick-opening'},packetIds=new WeakMap();
           const observeReady=()=>{
             const evidence=window.__opening;if(!evidence||evidence.ready)return;
@@ -453,6 +461,11 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             console.log('Precise native replay timing: '+JSON.stringify({direction,packets:flickTrace.length,intendedSpan:scheduled-started,elapsed:performance.now()-started}));
           }
           async function completedFlick(direction){
+            if(scenario==='flick'){
+              const phase=await evaluate('window.__wheelSourcePhase');
+              await wait('window.__wheelSourcePhase.ending');
+              console.log('Independent native flick source readiness: '+JSON.stringify({direction,phase,ready:await evaluate('window.__wheelSourcePhase')}));
+            }
             await evaluate('window.__wheelPackets=[];window.__nativeGestures=[]');
             const samples=await recordMotion(()=>preciseFlick(direction));
             const packets=await evaluate('window.__wheelPackets');
@@ -460,7 +473,7 @@ async function runNativeScenario(scenario: NativeScenario): Promise<void> {
             const range=last.slides.at(-1).slotRight-last.slides[0].slotLeft-available;
             const travel=(first.slides[0].left-last.slides[0].left)*direction;
             const gestures=await evaluate('window.__nativeGestures');
-            assert.ok(gestures.length>0&&gestures.every((gesture,i)=>Number.isFinite(gesture.start)&&Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),'Every native pointer phase must release in order: '+JSON.stringify(gestures));
+            assert.ok(gestures.length>0&&gestures.every((gesture,i)=>Number.isFinite(gesture.start)&&Number.isFinite(gesture.end)&&gesture.end>=gesture.start&&(!i||gesture.start>=gestures[i-1].end)),'Every native pointer phase must release in order: '+JSON.stringify({direction,gestures,packets:packets.length,pixels:packets.reduce((sum,packet)=>sum+Math.abs(packet.x),0),first,last,sourcePhase:scenario==='flick'?await evaluate('window.__wheelSourcePhase'):undefined}));
             const dragged=Math.max(...gestures.map(gesture=>direction===1?gesture.startLeft-gesture.minLeft:gesture.maxLeft-gesture.startLeft));
             assert.ok(range>available*3,'Flick regression needs a real range beyond the plugin one-viewport ceiling');
             assert.ok(packets.length>0&&packets.every(packet=>packet.mode===0&&packet.trusted&&packet.x*direction>0),'Observe actual trusted native precise pixel wheel packets: '+JSON.stringify(packets.slice(0,4)));
