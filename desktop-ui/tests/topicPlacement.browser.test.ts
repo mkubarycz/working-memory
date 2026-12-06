@@ -82,6 +82,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
             inPlacement:!!button?.closest('.agent-message.placement-card')&&root.contains(button),
             target:mouse.target.tagName,targetClass:String(mouse.target.className),x:mouse.clientX,y:mouse.clientY,
             trusted:mouse.isTrusted,at:performance.now(),reInits:window.__placementReInits,
+            buttons:mouse.buttons,progress:event.detail.scrollProgress(),
             inCarousel:root.contains(mouse.target),actionsBusy:!!root.querySelector('.header-controls[aria-busy=true]'),
             resizeAt:window.__placementResize?.at,scrollLeft:root.scrollLeft,shrinking:root.classList.contains('shrinking-details')});
         },true);
@@ -271,7 +272,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
             let before;
             if(phase==='right-pinned-close'){
               await evaluate('(()=>{window.__placementControlReady=new Promise((resolve,reject)=>{const pending={label:'+JSON.stringify(label)+',dx:'+dx+',resolve};pending.timer=setTimeout(()=>{if(window.__placementInput===pending)window.__placementInput=null;reject(new Error("Timed out waiting for an actual busy resize: "+JSON.stringify(window.__placementResize)));},7000);window.__placementInput=pending;});})()');
-              window.webContents.sendInputEvent({type:'mouseWheel',...wheelPoint,deltaX:120,deltaY:0,wheelTicksX:1,hasPreciseScrollingDeltas:false,canScroll:true});
+              // Keep the original control visible after resizing; inward continuation moves this last card offscreen.
+              window.webContents.sendInputEvent({type:'mouseWheel',...wheelPoint,deltaX:releaseAfterResize?-120:120,deltaY:0,wheelTicksX:releaseAfterResize?-1:1,hasPreciseScrollingDeltas:false,canScroll:true});
               before=await evaluate('window.__placementControlReady');
             }else{
               before=await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect();return{x:r.left+4,y:r.top+r.height/2,right:r.right,top:r.top,reInits:window.__placementReInits,captures:window.__placementClickCapture.length,targets:window.__placementMouseTargets.length};})()');
@@ -292,9 +294,11 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
             let releasePoint={x:before.x+dx,y:before.y};
             if(releaseAfterResize){
               await evaluate('new Promise((resolve,reject)=>{let timer;const root=document.querySelector(".agent-message-viewport");const finish=()=>{if(!root.querySelector(".header-controls[aria-busy=true]")){observer.disconnect();clearTimeout(timer);resolve();}};const observer=new MutationObserver(finish);observer.observe(root,{subtree:true,attributes:true,attributeFilter:["aria-busy"]});timer=setTimeout(()=>{observer.disconnect();reject(new Error("Actions did not restore before the held release"));},7000);finish();})');
-              releasePoint=await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect(),x=r.right-4,y=r.top+r.height/2;return{x,y,enabled:!e.disabled,hit:e.contains(document.elementFromPoint(x,y))};})()');
+              releasePoint=await evaluate('(()=>{const e='+target+',r=e.getBoundingClientRect(),x=r.right-4,y=r.top+r.height/2,api=window.__placementApi,nodes=api.slideNodes(),range=nodes.at(-1).getBoundingClientRect().right-nodes[0].getBoundingClientRect().left-api.rootNode().clientWidth;return{x,y,enabled:!e.disabled,hit:e.contains(document.elementFromPoint(x,y)),range,selected:api.selectedScrollSnap(),lastIndex:api.scrollSnapList().length-1,snapError:Math.abs(api.scrollProgress()-api.scrollSnapList().at(-1))*range};})()');
               assert.ok(releasePoint.enabled&&releasePoint.hit,'The held release must target the same now-enabled control');
+              assert.ok(releasePoint.range>0&&releasePoint.selected===releasePoint.lastIndex&&releasePoint.snapError<1,'Outward input must leave the held control at the legal settled native end: '+JSON.stringify(releasePoint));
               await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseMoved',x:releasePoint.x,y:releasePoint.y,button:'left',buttons:1});
+              await frames();
             }
             await window.webContents.debugger.sendCommand('Input.dispatchMouseEvent',{type:'mouseReleased',x:releasePoint.x,y:releasePoint.y,button:'left',buttons:0,clickCount:1});
             await frames();
@@ -306,8 +310,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
               assert.ok(release.shrinking&&release.reInits>before.afterMoveReInit&&Math.abs(release.right-before.right)<1&&Math.abs(release.top-before.top)<1,'Exercise a stable right-pinned button with a native resize reset while held: '+JSON.stringify({before,release}));
             }
             if(releaseAfterResize){
-              assert.ok(result.targets.some(mouse=>mouse.type==='mouseup'&&mouse.trusted&&mouse.inPlacement&&mouse.label===label),'The real held release must reach its original control after resizing');
-              assert.ok(result.captures.filter(click=>click.label===label&&click.trusted&&click.detail>0).every(click=>click.prevented),'Any click from an unavailable press must remain suppressed after controls restore');
+              assert.ok(result.targets.some(mouse=>mouse.type==='mouseup'&&mouse.trusted&&mouse.inPlacement&&mouse.label===label),'The real held release must reach its original control after resizing: '+JSON.stringify({label,phase,interaction,releaseAfterResize,before,release,releasePoint,...result}));
+              assert.ok(result.captures.filter(click=>click.label===label&&click.trusted&&click.detail>0).every(click=>click.prevented),'Any click from an unavailable press must remain suppressed after controls restore: '+JSON.stringify({label,releasePoint,...result}));
             }
             assert.equal(result.applied,0,'Dragging must not Accept');
             assert.equal(result.status,'open','Dragging must not Close');
