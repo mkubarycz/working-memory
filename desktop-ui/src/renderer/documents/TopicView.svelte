@@ -210,6 +210,7 @@
   const storedPlacement = $derived(initialPlacement ?? topic.agentMessages.find(message => message.card?.type === 'placement'));
   const cardMessages = $derived.by(() => {
     const updated = placementState?.message;
+    if (updated === null) return topic.agentMessages.filter(message => message.card?.type !== 'placement' || message.status === 'resolved');
     const version = Math.max(0, ...topic.agentMessages.filter(message => message.card?.type === 'placement')
       .map(message => message.resourceVersion ?? 0));
     if (!updated || !updated.topics.includes(topic.id) || (updated.resourceVersion ?? 0) <= version) return topic.agentMessages;

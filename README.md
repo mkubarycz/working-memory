@@ -849,6 +849,12 @@ reloading or switching desktops. Changed targets or material displayed confidenc
 create a new card after dismissal, not a resurrection. Incidental versions, timestamps,
 renames and score jitter do not cause recurrence. Pending retries are not persisted
 as new messages. Empty results are shown honestly without inventing a recommendation.
+Removing a placement message from the refreshed Topic collection clears its visible
+card without reopening the Topic. An authoritative refresh with no message also
+clears unchanged cached advice; late pre-removal responses cannot restore it.
+Newly published advice appears immediately while the Topic collection catches up.
+Explicit publish/accept choices still finish if their old card disappears while
+waiting; completion does not restore a removed record from a stale response.
 Manual review uses read-only `wm-topic-suggest-placement` and does not create or
 update a card. **Accept** applies exactly the captured, version-guarded recommendation
 and retires any active placement card. **Minimize** and the review popup's **Close**

@@ -1,4 +1,4 @@
-import { it } from 'vitest';
+import { expect, it } from 'vitest';
 import { createServer } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 import { createRequire } from 'node:module';
@@ -8,9 +8,17 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
-it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
-  'reviews placement without writes, publishes only explicit choices, and delivers compact cards, menus, footer previews and metadata navigation',
-  async () => {
+it.skipIf(process.platform === 'linux' && !process.env.DISPLAY).each([
+  { scenario: 'review', name: 'reviews placement without writes, publishes only explicit choices, and delivers compact cards, menus, footer previews and metadata navigation' },
+  { scenario: 'removal', name: 'synchronizes placement removal without remounting or writes and fences late responses' },
+  { scenario: 'null', name: 'synchronizes authoritative null placement refresh over unchanged stored advice' },
+  { scenario: 'newer', name: 'synchronizes null placement refresh without discarding newer incoming advice' },
+  { scenario: 'publication', name: 'synchronizes immediate placement publication before collection catch-up and subsequent removal' },
+  { scenario: 'choice-new', name: 'completes explicit new placement publication after old stored advice disappears' },
+  { scenario: 'choice-accept', name: 'completes explicit placement acceptance after its stored advice disappears' },
+  { scenario: 'choice-stale', name: 'completes explicit placement publication without resurrecting a removed same-ID response' },
+])('$name',
+  async ({ scenario }) => {
     const executable: unknown = createRequire(import.meta.url)('electron');
     if (typeof executable !== 'string') throw new Error('Electron is unavailable.');
     const directory = await mkdtemp(join(tmpdir(), 'working-memory-placement-review-'));
@@ -76,7 +84,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         parent:'parent',parentTitle:'Suggested parent',target:'target',targetTitle:'Delivery',targetVersion:7,
         messages:[],next:1,revision:20,applied:[],saves:[],nav:[],reports:[],hold:false,releases:[],failPublish:false,
         memberships:[{id:'alpha',title:'Alpha',agentMessageCount:0,agentMessageSeverity:null}],focused:[],
-        clock:false,inFlight:0,maxInFlight:0
+        clock:false,inFlight:0,maxInFlight:0,holdRefresh:false,refreshReleases:[],nullRefresh:false,
+        deferCollection:false,deferredMessages:[],updates:0,holdChoice:false,choiceReleases:[],newPublication:false
       });
       window.__review=state;
       Object.defineProperty(document,'hidden',{get:()=>state.hidden});
@@ -105,6 +114,8 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
         }]:[]});
       const publish=(id,value,force)=>{
         let current=state.messages.findLast(m=>m.environment===state.environment&&m.topics[0]===id&&m.card?.type==='placement');
+        if(force&&state.newPublication)current=undefined;
+        if(state.deferCollection&&current)current=$state.snapshot(current);
         if(!force&&current?.status==='resolved'&&placementMeaning(current.card.result)===placementMeaning(value))return current;
         if(!force&&!current&&!value.suggestions.length)return null;
         if(!force&&current?.status==='resolved'&&!value.suggestions.length)return current;
@@ -114,8 +125,9 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             category:'request',severity:'info',status:'open',attention:false,recommended_action:'Review the captured advice',
             topics:[id],relations:[],dedupe_key:'topic-placement:'+id,created_by:'system',created_at:10,updated_at:10,
             resourceVersion:++state.revision,environment:state.environment,card:{type:'placement',result:value}};
-          state.messages.push(current);
+          (state.deferCollection?state.deferredMessages:state.messages).push(current);
         }else{current.card={type:'placement',result:value};current.resourceVersion=++state.revision;}
+        if(state.deferCollection&&!state.deferredMessages.some(message=>message.id===current.id))state.deferredMessages.push(current);
         return current;
       };
       window.workingMemory={
@@ -136,12 +148,15 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           if(!choice){
             if(state.phase==='error')throw new Error('Automatic placement unavailable');
             state.automatic++;const value=result();
-            return {result:value,message:value.state==='ready'?$state.snapshot(publish(id,value,false)):null};
+            const response={result:value,message:!state.nullRefresh&&value.state==='ready'?$state.snapshot(publish(id,value,false)):null};
+            if(state.holdRefresh){state.holdRefresh=false;await new Promise(r=>state.refreshReleases.push(r));}
+            return response;
           }
           state.writes++;
           const value=choice.preview;
           if(state.failPublish)throw new Error('Permission denied while publishing');
           if(value.suggestions.some(s=>s.workstream.resourceVersion!==state.targetVersion))throw new Error('Conflict: the workstream changed');
+          let response;
           if(choice.decision==='accept'){
             if(!value.suggestions.length)throw new Error('No recommendation to accept');
             state.applied.push($state.snapshot(value.suggestions[0]));
@@ -149,9 +164,10 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               m.status='resolved';m.resourceVersion=++state.revision;
             }
             state.version++;
-            return {result:value,message:null,decision:'accept'};
-          }
-          return {result:value,message:$state.snapshot(publish(id,value,true)),decision:'publish'};
+            response={result:value,message:null,decision:'accept'};
+          }else response={result:value,message:$state.snapshot(publish(id,value,true)),decision:'publish'};
+          if(state.holdChoice){state.holdChoice=false;await new Promise(r=>state.choiceReleases.push(r));}
+          return response;
           }finally{state.inFlight--;}
         },
         setAgentMessageStatus:async(id,status)=>{
@@ -186,7 +202,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
           placementEnvironment={state.environment} showRelatedTopics
           onSaveTopic={patch=>{state.saves.push(patch);if(patch.body!==undefined)state.body=patch.body;}}
           onOpenTopic={openTopic} onOpenWorkstream={openWorkstream} onSetAgentMessageStatus={status}
-          onSnooze={snooze} onApplied={async()=>{}} onTopicAdded={async()=>{}}/>
+          onSnooze={snooze} onApplied={async()=>{}} onTopicAdded={async()=>{state.updates++;}}/>
       {:else}
         <WorkstreamView ws={{kind:'workstream',id:'ws',title:'Workstream',status:'progress',editable:true,
           createdAt:1,updatedAt:2,resourceVersion:1,closure:null,topics:[],tree:[],agentMessages:messages}}
@@ -214,11 +230,13 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
     try {
       await vite.listen();
       await vite.transformRequest('/review.svelte');
+      await vite.waitForRequestsIdle();
       const address = vite.httpServer?.address();
       if (!address || typeof address === 'string') throw new Error('Fixture did not bind.');
       const script = join(directory, 'review.cjs');
       await writeFile(script, `
         const{app,BrowserWindow}=require('electron');const assert=require('node:assert/strict');const{once}=require('node:events');
+        const scenario=${JSON.stringify(scenario)};
         app.setPath('userData',${JSON.stringify(join(directory,'profile'))});
         app.whenReady().then(async()=>{
           const window=new BrowserWindow({show:false,width:1000,height:800,useContentSize:true,webPreferences:{offscreen:true,backgroundThrottling:false}});
@@ -283,6 +301,7 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
               assert.ok(result.captures.some(click=>click.label===label&&click.detail>0&&click.trusted&&click.prevented&&click.phase===1),'The later same-root capture witness must run after drag suppression, allowing native cleanup: '+JSON.stringify({label,phase,before,release,...result}));
             }
           }
+          let exitCode=0;
           try{
             await window.loadURL('about:blank');
             window.webContents.debugger.attach('1.3');
@@ -292,6 +311,85 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'),false);
             await wait('document.getElementById("tab-source")');
             assert.deepEqual(await evaluate('({width:innerWidth,height:innerHeight})'),{width:1000,height:800});
+            if(scenario!=='review'){
+              const visible=()=>evaluate('[...document.querySelectorAll(".agent-message.placement-card")].map(card=>card.dataset.agentMessageId)');
+              const publish=async()=>{
+                await headerReview();await wait(popup+'.querySelector(".placement-relation")');
+                await popupClick('Minimize');await wait('!document.querySelector(".placement-review")');
+                await settled();
+              };
+              if(scenario==='publication')await evaluate('window.__review.deferCollection=true');
+              await publish();
+              assert.deepEqual(await visible(),['placement-1']);
+              assert.equal(await evaluate('window.__review.updates'),1,'Publication awaits the update callback');
+              if(scenario.startsWith('choice-')){
+                await evaluate('Object.assign(window.__review,{holdChoice:true,deferCollection:'+JSON.stringify(scenario!=='choice-accept')+',newPublication:'+JSON.stringify(scenario==='choice-new')+'});void 0');
+                await headerReview();await wait(popup+'.querySelector(".placement-relation")');
+                await popupClick(scenario==='choice-accept'?'Accept':'Minimize');
+                await wait('window.__review.choiceReleases.length===1');
+                const before=await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic})');
+                await evaluate('window.__review.messages=[]');await frames();
+                assert.deepEqual(await visible(),[],'Old stored advice disappears while the choice is pending');
+                const pendingProtected=await evaluate(button('Accept',popup)+'.title==="Wait for the current placement operation."&&[...document.querySelectorAll(".placement-review .popup-actions button")].every(button=>button.disabled)');
+                await evaluate('window.__review.choiceReleases.shift()()');
+                await wait('window.__review.inFlight===0');await frames();
+                assert.equal(await evaluate('document.querySelector(".placement-review")'),null,'A validated explicit choice must complete and close its preview despite stored removal');
+                assert.equal(await evaluate('window.__review.updates'),2,'The completed explicit choice must invoke reconciliation');
+                assert.ok(pendingProtected,'The explicit mutation remains applying until it settles, despite stored removal');
+                assert.equal(await evaluate('window.__review.messages.length'),0,'The authoritative parent collection has not caught up');
+                assert.deepEqual(await visible(),scenario==='choice-new'?['placement-2']:[],'New record publication is immediate; an old same-ID snapshot cannot resurrect deleted advice');
+                assert.equal(await evaluate('window.__review.applied.length'),scenario==='choice-accept'?1:0);
+                assert.deepEqual(await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic})'),before,'Removal and completion initiate no additional writes or refreshes');
+              }else{
+              if(scenario==='publication'){
+                assert.equal(await evaluate('window.__review.messages.length'),0,'Published advice appears before parent reload');
+                await evaluate('window.__review.messages=window.__review.deferredMessages;window.__review.deferredMessages=[]');
+                await frames();assert.deepEqual(await visible(),['placement-1']);
+                await evaluate('window.__review.targetTitle="Newly published destination"');
+                await publish();
+                assert.equal(await evaluate('window.__review.messages[0].card.result.suggestions[0].workstream.title'),'Delivery');
+                assert.ok(await evaluate('document.querySelector(".compact-placement").innerText.includes("Newly published destination")'),'Newer publication overrides the stale collection immediately');
+                await evaluate('window.__review.messages=window.__review.deferredMessages;window.__review.deferredMessages=[]');
+                await frames();assert.deepEqual(await visible(),['placement-1']);
+              }else{
+                await evaluate('window.__review.nullRefresh='+JSON.stringify(scenario!=='removal')+';window.__review.holdRefresh=true;window.__review.auto=true');
+                await wait('window.__review.refreshReleases.length===1');
+              }
+              const before=await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic,updates:window.__review.updates})');
+              await evaluate('window.__topicWitness=document.querySelector(".title-input")');
+              if(scenario==='removal'||scenario==='publication'){
+                await evaluate('window.__review.messages=[]');await frames();
+                assert.deepEqual(await visible(),[],'Authoritative removal must clear the cached card immediately');
+                assert.equal(await evaluate('document.querySelector(".placement-operation")'),null,'Removal clears the obsolete operation');
+                if(scenario==='removal'){
+                  await evaluate('window.__review.refreshReleases.shift()()');
+                  await wait('window.__review.inFlight===0');await frames();
+                  assert.deepEqual(await visible(),[],'A late pre-removal response must not resurrect the card');
+                }
+              }else{
+                if(scenario==='newer'){
+                  await evaluate('(()=>{const s=window.__review,m=JSON.parse(JSON.stringify(s.messages[0]));m.resourceVersion=++s.revision;m.card.result.suggestions[0].workstream.title="New incoming destination";s.messages=[m];})()');
+                  await frames();
+                }
+                await evaluate('window.__review.refreshReleases.shift()()');
+                await wait('window.__review.inFlight===0');await frames();
+                if(scenario==='null'){
+                  assert.equal(await evaluate('window.__review.messages.length'),1,'The parent collection has not caught up');
+                  assert.deepEqual(await visible(),[],'Authoritative null must override unchanged stale stored advice');
+                  assert.equal(await evaluate('window.__review.updates'),before.updates+1,'Removal requests parent reconciliation');
+                }else{
+                  assert.deepEqual(await visible(),['placement-1']);
+                  assert.ok(await evaluate('document.querySelector(".compact-placement").innerText.includes("New incoming destination")'),'A genuinely newer incoming record wins over a null response started earlier');
+                }
+              }
+              assert.equal(await evaluate('document.querySelector(".title-input")===window.__topicWitness'),true,'The Topic is not remounted');
+              assert.deepEqual(await evaluate('({version:window.__review.version,writes:window.__review.writes,automatic:window.__review.automatic})'),
+                {version:before.version,writes:before.writes,automatic:before.automatic},'Synchronization does not write or initiate another refresh');
+              }
+              assert.equal(await evaluate('window.__review.saves.length'),0);
+              assert.equal(await evaluate('window.__review.status'),'open');
+              assert.equal(await evaluate('window.__review.body'),'# Stored **Markdown**');
+            }else{
             assert.equal(await evaluate('document.querySelector(".topic-metadata").innerText.match(/Status|Workstreams/)'),null);
             assert.equal(await evaluate('document.querySelector(".topic-metadata select[aria-label=Status]")!==null'),true);
             assert.equal(await evaluate('document.querySelector(".head-meta").innerText.startsWith("Updated")'),true);
@@ -497,14 +595,22 @@ it.skipIf(process.platform === 'linux' && !process.env.DISPLAY)(
             assert.equal(await evaluate('document.getElementById("tab-related")!==null'),true);
             assert.equal(await evaluate('window.__review.saves.length'),0);
             assert.equal(await evaluate('window.__review.body'),'# Stored **Markdown**');
-            window.webContents.debugger.detach();
-            const closed=once(window,'closed'),destroyed=once(window.webContents,'destroyed');window.close();await Promise.all([closed,destroyed]);app.exit(0);
-          }catch(error){console.error(error);window.destroy();app.exit(1);}
+            }
+            console.log('PLACEMENT_SCENARIO_COMPLETE:'+scenario);
+          }catch(error){console.error(error);exitCode=1;}
+          finally{
+            if(window.webContents.debugger.isAttached())window.webContents.debugger.detach();
+            const closed=once(window,'closed'),destroyed=once(window.webContents,'destroyed');
+            window.close();await Promise.all([closed,destroyed]);
+            console.log('PLACEMENT_TEARDOWN_COMPLETE');app.exit(exitCode);
+          }
         });
       `);
       const env = { ...process.env, ELECTRON_RUN_AS_NODE: '' };
       const { stdout } = await promisify(execFile)(executable, [script], { env, timeout: 50000 });
       console.info(stdout.trim());
+      expect(stdout).toContain('PLACEMENT_SCENARIO_COMPLETE:'+scenario);
+      expect(stdout).toContain('PLACEMENT_TEARDOWN_COMPLETE');
     } finally { await vite.close(); await rm(directory, { recursive: true, force: true }); }
   }, 60000,
 );

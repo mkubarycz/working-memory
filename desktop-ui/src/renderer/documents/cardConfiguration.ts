@@ -18,7 +18,8 @@ export const CARD_CONFIGURATION = {
 
 export interface PlacementCardState {
   result: TopicPlacement | null;
-  message: AgentMessageVM | null;
+  // Undefined defers to the collection; null is an authoritative absence.
+  message: AgentMessageVM | null | undefined;
   loading: boolean;
   applying: boolean;
   error: string;

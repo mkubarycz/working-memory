@@ -21,7 +21,7 @@
     storedMessage?: AgentMessageVM; onUpdated?: () => Promise<void>;
   } = $props();
   let result = $state<TopicPlacement | null>(null);
-  let message = $state<AgentMessageVM | null>(null);
+  let message = $state<AgentMessageVM | null | undefined>(undefined);
   let loading = $state(false);
   let applying = $state(false);
   let error = $state('');
@@ -41,7 +41,7 @@
   const requestContext = $derived(JSON.stringify([id, resourceVersion, environment, saved, visible, autoLoad]));
   const storedRevision = $derived(storedMessage ? `${storedMessage.id}:${storedMessage.resourceVersion}:${storedMessage.status}` : '');
   const captured = $derived(result ?? initialResult ?? null);
-  const active = $derived(message ?? storedMessage);
+  const active = $derived(message === undefined ? storedMessage : message);
   const acceptDisabledReason = $derived(disabledReason(captured)
     || (!active || active.status === 'resolved' ? 'This card is closed. Review placement from the Topic header.' : ''));
   const reviewAcceptReason = $derived(disabledReason(preview));
@@ -54,6 +54,9 @@
   });
   let requestSettled = Promise.resolve();
   let generation = 0;
+  let removalGeneration = 0;
+  let previousStoredMessage: AgentMessageVM | undefined;
+  let choiceRemovals: Set<string> | undefined;
 
   function disabledReason(value: TopicPlacement | null): string {
     if (loading || previewLoading || applying) return 'Wait for the current placement operation.';
@@ -84,7 +87,8 @@
     void requestContext;
     const current = ++generation;
     return untrack(() => {
-      result = initialResult ?? null; message = null; error = ''; notice = ''; loading = false; checksStopped = false;
+      result = initialResult ?? null; message = undefined; error = ''; notice = ''; loading = false; checksStopped = false;
+      previousStoredMessage = storedMessage;
       if (applying && choiceSource && (choiceSource.id !== id || choiceSource.environment !== environment)) applying = false;
       if (reviewSource && (reviewSource.id !== id || reviewSource.environment !== environment)) {
         reviewing = false; preview = null; previewLoading = false; applying = false;
@@ -103,6 +107,13 @@
     void storedRevision;
     untrack(() => {
       const incoming = storedMessage;
+      if (previousStoredMessage && !incoming) {
+        choiceRemovals?.add(previousStoredMessage.id);
+        removalGeneration++; clearRecovery();
+        result = null; message = null; loading = false;
+        error = ''; notice = ''; checksStopped = true;
+      }
+      previousStoredMessage = incoming;
       if (incoming?.card?.type === 'placement' && incoming.topics.includes(id)
         && (incoming.resourceVersion ?? 0) > (message?.resourceVersion ?? 0)) {
         result = incoming.card.result;
@@ -111,7 +122,7 @@
     });
   });
   $effect(() => {
-    operation = { result: captured, message: active ?? null, loading: loading || previewLoading, applying, error, notice,
+    operation = { result: captured, message: active, loading: loading || previewLoading, applying, error, notice,
       checksStopped, autoLoad, editable, saved, acceptDisabledReason, refresh, apply, report };
   });
   $effect(() => {
@@ -122,8 +133,9 @@
     if (loading || applying || reviewing || !saved || !visible) return;
     clearRecovery();
     const current = ++generation, topicId = id, version = resourceVersion, sourceEnvironment = environment;
+    const removal = removalGeneration, storedVersion = storedMessage?.resourceVersion ?? 0;
     const automatic = autoLoad;
-    const isCurrent = () => current === generation && id === topicId && resourceVersion === version
+    const isCurrent = () => current === generation && removal === removalGeneration && id === topicId && resourceVersion === version
       && environment === sourceEnvironment && autoLoad === automatic && saved && visible && !reviewing;
     loading = true; error = ''; notice = '';
     if (attempt === 0) { result = null; checksStopped = false; }
@@ -133,10 +145,11 @@
       if (!response || !isCurrent()) return;
       if (response.result.sourceVersion !== version) throw new Error('The Topic changed. Refresh placement again.');
       const updated = response.message ? toAgentMessageVM(response.message) : null;
-      if (storedMessage?.card?.type === 'placement' && (storedMessage.resourceVersion ?? 0) > (updated?.resourceVersion ?? 0)) {
+      if (storedMessage?.card?.type === 'placement'
+        && (storedMessage.resourceVersion ?? 0) > (updated ? updated.resourceVersion ?? 0 : storedVersion)) {
         result = storedMessage.card.result; message = storedMessage; return;
       }
-      const changed = updated?.resourceVersion !== message?.resourceVersion;
+      const changed = updated?.id !== active?.id || updated?.resourceVersion !== active?.resourceVersion;
       result = response.result; message = updated;
       if (changed) await onUpdated?.();
       if (!isCurrent()) return;
@@ -176,6 +189,8 @@
       return;
     }
     const topicId = id, sourceEnvironment = environment;
+    const removedIds = new Set<string>();
+    choiceRemovals = removedIds;
     const sameSource = () => id === topicId && environment === sourceEnvironment;
     choiceSource = { id: topicId, environment: sourceEnvironment };
     applying = true; error = ''; previewError = ''; clearRecovery(); ++generation;
@@ -185,8 +200,10 @@
       if (!response || !sameSource()) return;
       if (response.decision !== decision) throw new Error('Update the backend to support explicit placement review choices.');
       if (decision === 'publish' && response.message?.status !== 'open') throw new Error('The backend did not publish a visible placement card.');
-      message = response.message ? toAgentMessageVM(response.message) : null;
-      result = decision === 'accept' ? null : response.result;
+      if (!response.message || !removedIds.has(response.message.id)) {
+        message = response.message ? toAgentMessageVM(response.message) : null;
+        result = decision === 'accept' ? null : response.result;
+      }
       reviewing = false; preview = null; previewLoading = false;
       if (decision === 'accept') await onApplied?.();
       else await onUpdated?.();
@@ -195,7 +212,10 @@
         const text = cause instanceof Error ? cause.message : String(cause);
         if (fromPreview && reviewing) previewError = text; else error = text;
       }
-    } finally { if (sameSource()) applying = false; }
+    } finally {
+      if (choiceRemovals === removedIds) choiceRemovals = undefined;
+      if (sameSource()) applying = false;
+    }
   }
   async function apply(): Promise<void> { await choose('accept', captured, false); }
   function cancelReview(): void { reviewing = false; previewLoading = false; preview = null; ++generation; }
